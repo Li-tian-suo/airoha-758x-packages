@@ -1,0 +1,19 @@
+# References and vendor sources stay outside the clean-room tree.
+reference_readonly/
+reference/
+.sources/
+airoha_sdk/
+*.o
+*.a
+*.so
+*.elf
+*.bin
+*.map
+*.d
+build/
+output/
+target/
+__pycache__/
+*.pyc
+*.swp
+.DS_Store

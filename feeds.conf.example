@@ -1,0 +1,3 @@
+# Add to OpenWrt / ImmortalWrt (Linux 6.18+) feeds.conf.default:
+# During private stealth validation, point to your private SSH Git org; flip to HTTPS on public GPL-2.0 launch.
+src-git airoha git@github.com:crysister/airoha-packages.git
