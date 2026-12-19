@@ -48,10 +48,11 @@ struct airoha_soc_bus_export {
 					    u32 meta1, void *ctx), void *ctx);
 	void (*qdma1_rx_unregister)(void *ctx);
 
-	/* PPE tc/flowtable setup delegate & WAN/GDM2 MAC programming for pon0. */
+	/* PPE tc/flowtable setup delegate, WAN/GDM2 MAC programming & full SRAM+DRAM T-CONT eviction. */
 	int (*ppe_setup_tc)(struct net_device *netdev, int type,
 			    void *type_data);
 	int (*set_xpon_mac_addr)(const uint8_t *addr);
+	int (*ppe_evict_tcont)(u8 tcont_channel, u32 *evicted);
 
 	/* RCU-protected xPON dataplane table. Read via airoha_get_xpon_dp_ops(). */
 	struct airoha_xpon_dp_ops __rcu *xpon_dp_ops;

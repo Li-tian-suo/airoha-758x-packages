@@ -268,6 +268,149 @@ NPU_HOT static void npu_poll_mbox(uint32_t hart)
     }
 }
 
+
+/*
+ * PSE FP_NPU (Port 6) / NPUv2 HOSTADPT (0x1ec0d000) DMA RX ring poller.
+ * Ring 0 (+0x180) feeds the tunnel hart; Ring 1 (+0x190) feeds the M2U/SQM
+ * hart (on 2-hart AN7552, Hart 1 polls both rings without cross-hart races).
+ */
+#define NPU_HOSTADPT_BASE        0x1EC0D000u
+#define NPU_HOSTADPT_RX_BASE(r)  (0x0180u + ((r) * 0x10u))
+#define NPU_HOSTADPT_RX_CNT(r)   (0x0184u + ((r) * 0x10u))
+#define NPU_HOSTADPT_RX_DMA(r)   (0x0188u + ((r) * 0x10u))
+#define NPU_HOSTADPT_RX_CPU(r)   (0x018Cu + ((r) * 0x10u))
+#define NPU_HOSTADPT_DSCP_BYTES  24u
+#define NPU_HOSTADPT_BUDGET      8u
+#define NPU_HOSTADPT_HEADROOM    128u
+#define NPU_HOSTADPT_MAX_FRAME   3500u
+
+struct npu_hostadpt_rx_dscp {
+    uint32_t pkt_ctrl;
+    uint32_t pkt_info;
+    uint32_t vend_spec;
+    uint32_t pkt_addr;
+    uint32_t skb_lo;
+    uint32_t skb_hi;
+};
+
+static int npu_paddr_is_dram_or_shmem(uint32_t paddr, uint32_t span)
+{
+    if (paddr < NPU_HOSTADPT_HEADROOM || paddr > (UINT32_MAX - span))
+        return 0;
+    if (paddr >= 0x1E900000u && (paddr + span) <= 0x1E910000u)
+        return 1;
+    if (paddr >= 0x09000000u && paddr < 0x80000000u)
+        return 0;
+    return 1;
+}
+
+NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
+{
+    uintptr_t hbase = NPU_HOSTADPT_BASE;
+    uint32_t ring_paddr = npu_mmio_r32(hbase + NPU_HOSTADPT_RX_BASE(ring));
+    uint32_t max_cnt;
+    uint32_t dma_idx;
+    uint32_t cpu_idx;
+    uint32_t budget = NPU_HOSTADPT_BUDGET;
+
+    if (ring_paddr == 0u || (ring_paddr & 0x3u) != 0u)
+        return;
+    max_cnt = npu_mmio_r32(hbase + NPU_HOSTADPT_RX_CNT(ring));
+    if (max_cnt == 0u || max_cnt > 4096u)
+        return;
+    if (!npu_paddr_is_dram_or_shmem(ring_paddr, max_cnt * NPU_HOSTADPT_DSCP_BYTES))
+        return;
+
+    dma_idx = npu_mmio_r32(hbase + NPU_HOSTADPT_RX_DMA(ring));
+    cpu_idx = npu_mmio_r32(hbase + NPU_HOSTADPT_RX_CPU(ring));
+    if (dma_idx >= max_cnt)
+        return;
+
+    while (budget--) {
+        uint32_t next_idx = (cpu_idx + 1u) % max_cnt;
+        uintptr_t dptr;
+        volatile struct npu_hostadpt_rx_dscp *d;
+        uint32_t ctrl, info, vend, paddr, plen;
+
+        if (next_idx == dma_idx)
+            break;
+
+        dptr = NPU_HOST_DMA_XLAT(ring_paddr + (next_idx * NPU_HOSTADPT_DSCP_BYTES));
+        npu_dcache_inv_range(dptr, 32u);
+        npu_fence_r_rw();
+        d = (volatile struct npu_hostadpt_rx_dscp *)dptr;
+
+        ctrl = d->pkt_ctrl;
+        if ((ctrl & 1u) == 0u)
+            break;
+
+        plen = (ctrl >> 1) & 0x3FFFu;
+        info = d->pkt_info;
+        vend = d->vend_spec;
+        paddr = d->pkt_addr;
+
+        if (plen > 0u && plen <= NPU_HOSTADPT_MAX_FRAME &&
+            npu_paddr_is_dram_or_shmem(paddr, plen)) {
+            uintptr_t bptr = NPU_HOST_DMA_XLAT(paddr);
+            uint8_t *orig_data = (uint8_t *)bptr;
+            struct npu_pkt_desc pkt;
+            uint32_t i;
+            int handled = 0;
+
+            npu_dcache_inv_range(bptr - NPU_HOSTADPT_HEADROOM,
+                                 plen + NPU_HOSTADPT_HEADROOM);
+            npu_fence_r_rw();
+
+            pkt.data = orig_data;
+            pkt.len = (uint16_t)plen;
+            pkt.src_fport = (uint8_t)((info >> 21) & 0x1Fu);
+            pkt.dst_fport = (uint8_t)((info >> 16) & 0x1Fu);
+            pkt.stag_or_gem = (uint16_t)(vend & 0xFFFFu);
+            pkt.tunnel_id = (uint8_t)((vend >> 16) & 0xFFu);
+            pkt.channel = (uint8_t)((vend >> 24) & 0x1Fu);
+            pkt.qid = (uint8_t)((vend >> 29) & 0x07u);
+
+            for (i = 0; i < g_hart_app_count[hart]; i++) {
+                const struct npu_hart_app *app = g_hart_apps[hart][i];
+
+                if (!app || !app->on_packet)
+                    continue;
+                if (app->on_packet(hart, &pkt) == NPU_RPC_OK)
+                    handled = 1;
+            }
+
+            if (handled) {
+                npu_dcache_clean_inv_range((uintptr_t)pkt.data, pkt.len);
+                /* Emit in-place tunnel transforms onto pkt_out egress ring. */
+                if (pkt.data != orig_data || pkt.len != (uint16_t)plen)
+                    npu_pkt_emit(hart, &pkt);
+            }
+        }
+
+        d->pkt_ctrl = ctrl & ~1u;
+        npu_fence_rw_w();
+        npu_dcache_clean_inv_range(dptr, 32u);
+        npu_fence_rw_io();
+        cpu_idx = next_idx;
+        npu_mmio_w32(hbase + NPU_HOSTADPT_RX_CPU(ring), cpu_idx);
+    }
+}
+
+NPU_HOT static void npu_poll_packets(uint32_t hart)
+{
+#if defined(SOC_AN7552)
+    if (hart == 1u) {
+        npu_poll_hostadpt_ring(hart, 0u);
+        npu_poll_hostadpt_ring(hart, 1u);
+    }
+#else
+    if (hart == 4u)
+        npu_poll_hostadpt_ring(hart, 0u);
+    else if (hart == 5u)
+        npu_poll_hostadpt_ring(hart, 1u);
+#endif
+}
+
 static void npu_bind_apps(uint32_t hart)
 {
     const struct npu_hart_app *const *p;
@@ -343,6 +486,7 @@ void npu_hart_main(uint32_t hart)
         hb++;
         npu_sh.hart_heartbeat[hart] = hb;
         npu_poll_mbox(hart);
+        npu_poll_packets(hart);
         if (hart == 0u)
             npu_notify_drain();
         for (i = 0; i < g_hart_app_count[hart]; i++) {

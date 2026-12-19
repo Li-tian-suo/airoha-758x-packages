@@ -1,0 +1,174 @@
+SPDX-License-Identifier: GPL-2.0-only
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt Airoha Maintainer <dev@openwrt.org>
+Date: Sat, 19 Dec 2026 09:20:00 +0800
+Subject: [PATCH] net: airoha: fix standalone PPE L2B init, PPE2 SRAM index, and GDM3 LAN role
+
+On AN7581 boards running without the mainline NPU firmware (standalone PPE):
+1. Program REG_PPE_BIND_LIMIT0 (0x22c), REG_PPE_BIND_LIMIT1 (0x230),
+   REG_PPE_UNBIND_AGE (0x238), and REG_PPE_TB_CFG aging/scan bits. Leaving
+   the bind limits at 0 prevents the PPE from learning any UNBIND/BIND
+   entries. Leave PPE_FLOW_CFG_L2_BRIDGE_MASK (BIT(15)) cleared because
+   OpenWrt's bridge flowtable (nf_flow_table_offload) installs IPv4/IPv6 5T
+   rules rather than addr_type==0 L2B rules; enabling BIT(15) diverts
+   bridged traffic to L2B entries where ppe->l2_flows is empty.
+2. Clear AIROHA_FOE_IB1_BIND_TTL on L2-bridged IPv4/IPv6 5T offloads
+   (same bridge master for ingress/egress and non-router source MAC) so
+   hardware-offloaded bridge forwarding preserves IP TTL / hop limit.
+3. Subtract PPE_SRAM_NUM_ENTRIES when programming REG_PPE_RAM_CTRL(1) for
+   PPE2 SRAM entries (>= 8192) instead of passing the global table hash.
+4. Propagate errors from airoha_ppe_flush_sram_entries() instead of
+   shadowing err (upstream v7.2 fix).
+5. Do not auto-promote GDM3/GDM4 ports to AIROHA_PRIV_F_WAN (and GDM2
+   loopback) during airoha_dev_init() when xpon_mac (airoha,an7581-xpon-mac)
+   is enabled and owns GDM2; otherwise lan2 (GDM3) is placed on QDMA1/PPE2
+   and PPE offload targets FE_PSE_PORT_GDM2 instead of FE_PSE_PORT_GDM3.
+
+Signed-off-by: OpenWrt Airoha Maintainer <dev@openwrt.org>
+---
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -271,6 +271,7 @@
+ #define PPE_FLOW_CFG_IP4_HASH_FLOW_LABEL_MASK	BIT(18)
+ #define PPE_FLOW_CFG_IP4_NAT_FRAG_MASK		BIT(17)
+ #define PPE_FLOW_CFG_IP_PROTO_BLACKLIST_MASK	BIT(16)
++#define PPE_FLOW_CFG_L2_BRIDGE_MASK		BIT(15)
+ #define PPE_FLOW_CFG_IP4_DSLITE_MASK		BIT(14)
+ #define PPE_FLOW_CFG_IP4_NAPT_MASK		BIT(13)
+ #define PPE_FLOW_CFG_IP4_NAT_MASK		BIT(12)
+@@ -286,6 +287,7 @@
+ 
+ #define REG_PPE_TB_CFG(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x21c)
+ #define PPE_SRAM_TB_NUM_ENTRY_MASK		GENMASK(26, 24)
++#define PPE_TB_CFG_SCAN_MODE_MASK		GENMASK(17, 16)
+ #define PPE_TB_CFG_KEEPALIVE_MASK		GENMASK(13, 12)
+ #define PPE_TB_CFG_AGE_TCP_FIN_MASK		BIT(11)
+ #define PPE_TB_CFG_AGE_UDP_MASK			BIT(10)
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -221,6 +221,33 @@
+ 		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+ 				PPE_FLOW_CFG_IP6_6RD_MASK);
+ 		if (ppe->standalone) {
++			airoha_fe_rmw(eth, REG_PPE_TB_CFG(i),
++				      PPE_TB_CFG_SCAN_MODE_MASK |
++				      PPE_TB_CFG_AGE_TCP_FIN_MASK |
++				      PPE_TB_CFG_AGE_UDP_MASK |
++				      PPE_TB_CFG_AGE_TCP_MASK |
++				      PPE_TB_CFG_AGE_UNBIND_MASK |
++				      PPE_TB_CFG_AGE_NON_L4_MASK,
++				      FIELD_PREP(PPE_TB_CFG_SCAN_MODE_MASK, 1) |
++				      PPE_TB_CFG_AGE_TCP_FIN_MASK |
++				      PPE_TB_CFG_AGE_UDP_MASK |
++				      PPE_TB_CFG_AGE_TCP_MASK |
++				      PPE_TB_CFG_AGE_UNBIND_MASK |
++				      PPE_TB_CFG_AGE_NON_L4_MASK);
++			airoha_fe_wr(eth, REG_PPE_BIND_LIMIT0(i),
++				     FIELD_PREP(PPE_BIND_LIMIT0_HALF_MASK, 0x3fff) |
++				     FIELD_PREP(PPE_BIND_LIMIT0_QUARTER_MASK, 0x3fff));
++			airoha_fe_wr(eth, REG_PPE_BIND_LIMIT1(i),
++				     FIELD_PREP(PPE_BIND_LIMIT1_NON_L4_MASK, 1) |
++				     FIELD_PREP(PPE_BIND_LIMIT1_FULL_MASK, 0x3fff));
++			airoha_fe_wr(eth, REG_PPE_UNBIND_AGE(i),
++				     FIELD_PREP(PPE_UNBIND_AGE_MIN_PACKETS_MASK, 30) |
++				     FIELD_PREP(PPE_UNBIND_AGE_DELTA_MASK, 3));
++			/* Keep PPE_FLOW_CFG_L2_BRIDGE_MASK cleared so bridged
++			 * IPv4/IPv6 flows match nf_flow_table 5T entries.
++			 */
++			airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
++					PPE_FLOW_CFG_L2_BRIDGE_MASK);
+ 			airoha_fe_set(eth, REG_PPE_PPE_FLOW_CFG(i),
+ 				      PPE_FLOW_CFG_IP4_DSLITE_MASK |
+ 				      PPE_FLOW_CFG_IP4_NAPT_MASK |
+@@ -850,12 +877,13 @@
+ 	if (hash < sram_num_entries) {
+ 		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
+ 		bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
++		u32 sram_idx = ppe2 ? hash - PPE_SRAM_NUM_ENTRIES : hash;
+ 		struct airoha_eth *eth = ppe->eth;
+ 		u32 val;
+ 		int i;
+ 
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
+-			     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
++			     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, sram_idx) |
+ 			     PPE_SRAM_CTRL_REQ_MASK);
+ 		if (read_poll_timeout_atomic(airoha_fe_rr, val,
+ 					     val & PPE_SRAM_CTRL_ACK_MASK,
+@@ -905,6 +933,7 @@
+ {
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+ 	bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
++	u32 sram_idx = ppe2 ? hash - PPE_SRAM_NUM_ENTRIES : hash;
+ 	u32 *ptr = (u32 *)hwe, val;
+ 	int i;
+ 
+@@ -913,7 +942,7 @@
+ 
+ 	wmb();
+ 	airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
+-		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
++		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, sram_idx) |
+ 		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
+ 
+ 	return read_poll_timeout_atomic(airoha_fe_rr, val,
+@@ -1449,6 +1478,22 @@
+ 	if (err)
+ 		return err;
+ 
++	/* Preserve IP TTL / hop limit on L2-bridged 5T flowtable offloads. */
++	if (offload_type != PPE_PKT_TYPE_BRIDGE && odev) {
++		struct net_device *idev, *in_br, *out_br;
++
++		rcu_read_lock();
++		idev = dev_get_by_index_rcu(dev_net(odev),
++					    meta.key->ingress_ifindex);
++		in_br = idev ? netdev_master_upper_dev_get_rcu(idev) : NULL;
++		out_br = netif_is_bridge_master(odev) ?
++			 odev : netdev_master_upper_dev_get_rcu(odev);
++		if (in_br && in_br == out_br && netif_is_bridge_master(in_br) &&
++		    !ether_addr_equal(data.eth.h_source, in_br->dev_addr))
++			hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++		rcu_read_unlock();
++	}
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+ 		struct flow_match_ports ports;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2575,6 +2575,24 @@
+ 		airoha_qdma_stop(cur_qdma);
+ }
+ 
++static bool airoha_xpon_owns_gdm2(struct airoha_eth *eth)
++{
++	struct device_node *np;
++	bool avail;
++
++	if (eth->ports[AIROHA_GDM2_IDX - 1])
++		return false;
++
++	np = of_find_compatible_node(NULL, NULL, "airoha,an7581-xpon-mac");
++	if (!np)
++		return false;
++
++	avail = of_device_is_available(np);
++	of_node_put(np);
++
++	return avail;
++}
++
+ static int airoha_dev_init(struct net_device *netdev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+@@ -2583,7 +2601,8 @@
+ 	switch (port->id) {
+ 	case AIROHA_GDM3_IDX:
+ 	case AIROHA_GDM4_IDX:
+-		if (airoha_get_wan_gdm_dev(dev->eth))
++		if (airoha_get_wan_gdm_dev(dev->eth) ||
++		    airoha_xpon_owns_gdm2(dev->eth))
+ 			break;
+ 		fallthrough;
+ 	case AIROHA_GDM2_IDX:

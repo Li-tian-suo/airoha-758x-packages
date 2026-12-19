@@ -635,22 +635,192 @@ static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 	return -ENOENT;
 }
 
+static bool xpon_has_serial(const struct airoha_xpon_dev *p)
+{
+	const u8 *s = p->auth.serial;
+
+	return s[0] || s[1] || s[2] || s[3] || s[4] || s[5] || s[6] || s[7];
+}
+
+/*
+ * Push an upstream PLOAM message into the GPON (3 words / 12B) or XG(S)-PON
+ * (12 words / 48B) PLOAMU hardware TX FIFO. Caller holds p->lock.
+ */
+static int xpon_ploamu_send_locked(struct airoha_xpon_dev *p, bool is_xg,
+				   const u8 *buf, u32 words)
+{
+	void __iomem *fifo = is_xg ? (p->xgpon + XPON_XG_PLOAMU_FIFO) :
+				     (p->gpon + XPON_GPON_PLOAMU_FIFO);
+	void __iomem *wdata = is_xg ? (p->xgpon + XPON_XG_PLOAMU_WDATA) :
+				      (p->gpon + XPON_GPON_PLOAMU_WDATA);
+	u32 avail = readl(fifo) & XPON_PLOAMU_FIFO_AVAIL_MASK;
+	u32 i;
+
+	if (avail < words)
+		return -ENOSPC;
+
+	for (i = 0; i < words; i++) {
+		u32 w = ((u32)buf[i * 4 + 0] << 24) |
+			((u32)buf[i * 4 + 1] << 16) |
+			((u32)buf[i * 4 + 2] << 8) |
+			(u32)buf[i * 4 + 3];
+
+		writel(w, wdata);
+	}
+	wmb();
+	return 0;
+}
+
+static void xpon_ploamu_tx_sn_locked(struct airoha_xpon_dev *p, bool is_xg)
+{
+	u8 m[48] = { 0 };
+	u16 rnd;
+
+	if (!xpon_has_serial(p))
+		return;
+	get_random_bytes(&rnd, sizeof(rnd));
+
+	if (is_xg) {
+		/* ITU-T G.987.3 / G.9807.1 Serial_Number_ONU (0x01): unassigned 0x03ff */
+		m[0] = 0x03;
+		m[1] = 0xff;
+		m[2] = XPON_PLOAMU_MSG_SERIAL_NUMBER;
+		m[3] = 0;
+		memcpy(&m[4], p->auth.serial, 8);
+		m[12] = (rnd >> 8) & 0xff;
+		m[13] = rnd & 0xff;
+		m[16] = 0x05; /* ONU management + dying-gasp capability */
+		xpon_ploamu_send_locked(p, true, m, 12U);
+	} else {
+		/* ITU-T G.984.3 Serial_Number_ONU (0x01): broadcast ONU-ID 0xff */
+		m[0] = 0xff;
+		m[1] = XPON_PLOAMU_MSG_SERIAL_NUMBER;
+		memcpy(&m[2], p->auth.serial, 8);
+		m[10] = (rnd >> 8) & 0xff;
+		m[11] = (rnd & 0xfc) | 0x01;
+		xpon_ploamu_send_locked(p, false, m, 3U);
+	}
+}
+
+static void xpon_ploamu_tx_reg_locked(struct airoha_xpon_dev *p, bool is_xg,
+				      u8 seq_no)
+{
+	u8 m[48] = { 0 };
+	const char *cred = p->auth.password[0] ? p->auth.password : p->auth.loid;
+	size_t clen = strlen(cred);
+
+	if (is_xg) {
+		/* ITU-T G.987.3 / G.9807.1 Registration (0x02): 36-byte Reg-ID */
+		m[0] = (p->onu_id >> 8) & 0x03;
+		m[1] = p->onu_id & 0xff;
+		m[2] = XPON_PLOAMU_MSG_REGISTRATION;
+		m[3] = seq_no;
+		if (clen > 0)
+			memcpy(&m[4], cred, min_t(size_t, clen, 36U));
+		xpon_ploamu_send_locked(p, true, m, 12U);
+	} else {
+		/* ITU-T G.984.3 Password (0x02): 10-byte password field */
+		m[0] = p->onu_id & 0xff;
+		m[1] = XPON_PLOAMU_MSG_REGISTRATION;
+		if (clen > 0)
+			memcpy(&m[2], cred, min_t(size_t, clen, 10U));
+		xpon_ploamu_send_locked(p, false, m, 3U);
+	}
+}
+
+static void xpon_ploamu_tx_ack_locked(struct airoha_xpon_dev *p, bool is_xg,
+				      u8 dm_id, u8 seq_no, const u8 *dm_raw)
+{
+	u8 m[48] = { 0 };
+
+	if (is_xg) {
+		m[0] = (p->onu_id >> 8) & 0x03;
+		m[1] = p->onu_id & 0xff;
+		m[2] = XPON_PLOAMU_MSG_ACKNOWLEDGE;
+		m[3] = seq_no;
+		m[4] = 0x00; /* Completion code: OK */
+		m[5] = dm_id;
+		xpon_ploamu_send_locked(p, true, m, 12U);
+	} else {
+		m[0] = p->onu_id & 0xff;
+		m[1] = XPON_PLOAMU_MSG_ACKNOWLEDGE;
+		m[2] = dm_id;
+		if (dm_raw)
+			memcpy(&m[3], &dm_raw[2], 9U);
+		xpon_ploamu_send_locked(p, false, m, 3U);
+	}
+}
+
+static void xpon_ploamu_tx_key_report_locked(struct airoha_xpon_dev *p,
+					     bool is_xg, u8 seq_no, u8 key_idx)
+{
+	u32 key[4];
+	u8 raw_key[16];
+	u8 m[48] = { 0 };
+	int i;
+
+	get_random_bytes(key, sizeof(key));
+	for (i = 0; i < 4; i++) {
+		raw_key[i * 4 + 0] = (key[i] >> 24) & 0xff;
+		raw_key[i * 4 + 1] = (key[i] >> 16) & 0xff;
+		raw_key[i * 4 + 2] = (key[i] >> 8) & 0xff;
+		raw_key[i * 4 + 3] = key[i] & 0xff;
+	}
+
+	if (is_xg) {
+		u32 slot = (key_idx == 2U) ? 1U : 0U;
+		u32 vld;
+
+		for (i = 0; i < 4; i++)
+			writel(key[i], p->xgpon + XPON_XG_AES_UC_IDX0_KEY0 +
+				       slot * 0x10U + i * 4U);
+		wmb();
+		vld = readl(p->xgpon + XPON_XG_AES_KEY_VLD);
+		vld |= slot ? XPON_XG_AES_UC_IDX1_VLD : XPON_XG_AES_UC_IDX0_VLD;
+		writel(vld, p->xgpon + XPON_XG_AES_KEY_VLD);
+
+		m[0] = (p->onu_id >> 8) & 0x03;
+		m[1] = p->onu_id & 0xff;
+		m[2] = XPON_PLOAMU_MSG_KEY_REPORT;
+		m[3] = seq_no;
+		m[4] = 0x00; /* Report_Type = New key */
+		m[5] = slot ? 2U : 1U;
+		m[6] = 0x00; /* Fragment_Number = 0 */
+		memcpy(&m[8], raw_key, 16U);
+		xpon_ploamu_send_locked(p, true, m, 12U);
+	} else {
+		for (i = 0; i < 4; i++)
+			writel(key[i], p->gpon + XPON_GPON_AES_SHADOW_KEY0 + i * 4U);
+		wmb();
+		/* G.984.3 Encryption_Key (0x05) carries 128-bit key across frag 0 & 1 */
+		m[0] = p->onu_id & 0xff;
+		m[1] = XPON_PLOAMU_MSG_KEY_REPORT;
+		m[2] = p->ploam_seq;
+		m[3] = 0;
+		memcpy(&m[4], &raw_key[0], 8U);
+		xpon_ploamu_send_locked(p, false, m, 3U);
+
+		m[3] = 1;
+		memcpy(&m[4], &raw_key[8], 8U);
+		xpon_ploamu_send_locked(p, false, m, 3U);
+		p->ploam_seq++;
+	}
+}
+
 static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 {
 	void __iomem *fifo = (is_xg ? p->xgpon + XPON_XG_PLOAMD_FIFO :
 				      p->gpon + XPON_GPON_PLOAMD_FIFO);
 	void __iomem *rdata = (is_xg ? p->xgpon + XPON_XG_PLOAMD_RDATA :
 				       p->gpon + XPON_GPON_PLOAMD_RDATA);
-	/* XG(S)-PON PLOAM down messages occupy 13 words (52 bytes, gpon_ploam.h
-	 * line 51); G.984 GPON messages occupy 3 words (12 bytes). */
 	const u32 words = is_xg ? 13U : 3U;
 	int msg;
 
 	for (msg = 0; msg < 16; msg++) {
 		u8 b[52];
 		u32 status;
-		u16 alloc_id;
-		u8 type;
+		u16 alloc_id = 0, assigned_onu = 0;
+		u8 msg_id, seq = 0, type = 0;
 		u32 i;
 
 		status = readl(fifo);
@@ -666,18 +836,50 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 		}
 
 		if (is_xg) {
-			/* dest[2], msg_id, seq, alloc_id_m, alloc_id_l, type */
-			p->ploam_state = b[2];
+			msg_id = b[2];
+			seq = b[3];
 			alloc_id = ((u16)b[4] << 8) | b[5];
 			type = b[6];
 		} else {
-			/* dest, msg_id, alloc_id_m, [alloc_id_l:4], type */
-			p->ploam_state = b[1];
+			msg_id = b[1];
 			alloc_id = ((u16)b[2] << 4) | ((b[3] >> 4) & 0x0f);
 			type = b[4];
 		}
+		p->ploam_state = msg_id;
 
-		switch (p->ploam_state) {
+		switch (msg_id) {
+		case XPON_PLOAM_MSG_OVERHEAD_PROFILE:
+			if (p->line_state == 0)
+				xpon_ploamu_tx_sn_locked(p, is_xg);
+			break;
+		case XPON_PLOAM_MSG_ASSIGN_ONU_ID:
+			if (is_xg) {
+				if (xpon_has_serial(p) &&
+				    memcmp(&b[6], p->auth.serial, 8) != 0)
+					break;
+				assigned_onu = (((u16)b[4] << 8) | b[5]) & 0x03ffU;
+				writel(assigned_onu | XPON_XG_ONU_ID_VLD,
+				       p->xgpon + XPON_XG_ONU_ID);
+			} else {
+				if (xpon_has_serial(p) &&
+				    memcmp(&b[3], p->auth.serial, 8) != 0)
+					break;
+				assigned_onu = b[2];
+				writel(assigned_onu | XPON_GPON_ONU_ID_VLD,
+				       p->gpon + XPON_GPON_ONU_ID);
+			}
+			p->onu_id = assigned_onu;
+			p->line_state = 1; /* O3/O4 ranging & registration */
+			break;
+		case XPON_PLOAM_MSG_REQ_REGISTRATION:
+			xpon_ploamu_tx_reg_locked(p, is_xg, seq);
+			break;
+		case XPON_PLOAM_MSG_RANGING_TIME:
+			if (p->line_state < 2)
+				p->line_state = 2; /* O5 operational */
+			if (is_xg)
+				xpon_ploamu_tx_ack_locked(p, true, msg_id, seq, b);
+			break;
 		case XPON_PLOAM_MSG_ASSIGN_ALLOC_ID:
 			if (type == XPON_PLOAM_ALLOC_ASSIGN) {
 				if (xpon_ploam_assign_locked(p, alloc_id))
@@ -690,17 +892,25 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 						 "Deassign_Alloc-ID %u failed\n",
 						 alloc_id);
 			}
+			xpon_ploamu_tx_ack_locked(p, is_xg, msg_id, seq, b);
 			break;
-		case XPON_PLOAM_MSG_ASSIGN_ONU_ID:
-			p->line_state = 1;
+		case XPON_PLOAM_MSG_ENC_PORT_ID:
+		case XPON_PLOAM_MSG_CFG_PORT_ID:
+		case XPON_PLOAM_MSG_KEY_SWITCH_TIME:
+			xpon_ploamu_tx_ack_locked(p, is_xg, msg_id, seq, b);
+			break;
+		case XPON_PLOAM_MSG_KEY_CONTROL:
+			xpon_ploamu_tx_key_report_locked(p, is_xg, seq,
+							 is_xg ? b[5] : 1U);
 			break;
 		case XPON_PLOAM_MSG_DEACTIVATE_ONU:
 		case XPON_PLOAM_MSG_DISABLE_SN:
 			if (p->line_state == 2)
 				xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
-						   p->ploam_state, 0);
+						   msg_id, 0);
 			p->line_state = 0;
 			p->ploam_state = 0;
+			p->onu_id = 0;
 			break;
 		default:
 			break;

@@ -3,32 +3,11 @@
  * Module-local verified register definitions for the Airoha 10G xPON MAC.
  *
  * The vendor SDK maps the whole 0x1fb60000 block and places the three MAC
- * engines at fixed offsets (private/xpon_10g/inc/gpon/gpon_reg.h:51 and
- * epon/epon_reg.h:42 both ioremap 0x1fb60000):
+ * engines at fixed offsets:
  *   GPON block  = 0x1fb64000 (base + 0x4000)
  *   XG(S) block = 0x1fb65000 (base + 0x5000)
  *   EPON block  = 0x1fb66000 (base + 0x6000)
  * Offsets below are relative to the corresponding MAC block pointer.
- *
- * GPON:
- *   private/xpon_1g/inc/gpon/gpon_mac_reg_c_header_en7521.h
- *     struct layout lines 2407-2482; field definitions lines 235-665,
- *     1080-1125; interrupt bit positions lines 2724-... (ploamd bit0,
- *     ploamu bit1, aes_key_switch_done bit7).
- * XG(S):
- *   private/xpon_10g/inc/gpon/xgpon_mac_reg_c_header.h
- *     struct layout lines 3995-4100; TCONT/GEM fields lines 1185-1332;
- *     AES/PLOAM fields lines 960-1050, 1490-1547; interrupt bits lines
- *     4656-4681.
- * EPON:
- *   private/xpon_10g/inc/epon/xepon_mac_c_header_en7581.h
- *     struct layout lines 3944-3951; e_glb_cfg bits lines 55-130;
- *     e_glb_sts1 bits lines 4657-4661; e_int_status bits lines 4666-4695.
- *
- * [Note for lead] The shared airoha_hw_extra.h reports the EPON stop-done
- * status at base+0x0004 with bits 28/30.  The EN7581 header above puts
- * e_glb_cfg2 at 0x6004 and e_glb_sts1 at 0x6008, with txmbi/txmpi stop
- * status at bits 26/28.  The SDK-verified EN7581 locations are used here.
  */
 #ifndef AIROHA_XPON_REGS_H
 #define AIROHA_XPON_REGS_H
@@ -38,12 +17,12 @@
 #endif
 #endif
 
-/* ---- MBI/MPI stop bits (GPON 0x4160 and XG(S) 0x5004 differ on MBI_TX_STOP_DONE!) ---- */
+/* ---- MBI/MPI stop bits (GPON 0x4160 and XG(S) 0x5004 differ on MBI_TX_STOP_DONE) ---- */
 #define XPON_MBI_RX_STOP		BIT(0)
 #define XPON_MBI_TX_STOP		BIT(8)
-#define XPON_GPON_MBI_TX_STOP_DONE	BIT(9)  /* gpon_mac_reg_c_header_en7521.h REG_G_MBI_MPI_STOP */
+#define XPON_GPON_MBI_TX_STOP_DONE	BIT(9)
 #define XPON_MBI_RX_STOP_DONE		BIT(14)
-#define XPON_XG_MBI_TX_STOP_DONE	BIT(15) /* xgpon_mac_reg_c_header.h MBI_MPI_STOP */
+#define XPON_XG_MBI_TX_STOP_DONE	BIT(15)
 #define XPON_MBI_TX_STOP_DONE		XPON_XG_MBI_TX_STOP_DONE
 #define XPON_MPI_RX_STOP		BIT(16)
 #define XPON_MPI_TX_STOP		BIT(24)
@@ -55,6 +34,7 @@
 #define XPON_MAC_TX_DONE_BITS		XPON_XG_MAC_TX_DONE_BITS
 
 /* ---- PLOAM FIFO / interrupt bits, shared layout by offset ---- */
+#define XPON_PLOAMU_FIFO_AVAIL_MASK	0xffU
 #define XPON_PLOAMD_FIFO_USED_MASK	0xffU
 #define XPON_INT_PLOAMD_RECV		BIT(0)
 #define XPON_INT_PLOAMU_SEND		BIT(1)
@@ -78,12 +58,14 @@
 #define XPON_GPON_AES_ACTIVE_KEY0	0x0064U
 #define XPON_GPON_AES_SHADOW_KEY0	0x0074U
 #define XPON_GPON_AES_KEY_SWITCH	0x0084U
-#define XPON_GPON_MBI_MPI_STOP		0x0160U /* AIROHA_GPON_MAC_DRAIN_REG */
+#define XPON_GPON_MBI_MPI_STOP		0x0160U
 #define XPON_GPON_VENDOR_ID		0x00B0U
 #define XPON_GPON_VS_SN			0x00B4U
 #define XPON_GPON_TCONT_16_31_CFG	0x0180U
 #define XPON_GPON_TCONT_16_31_STS	0x0184U
+#define XPON_GPON_PLOAMU_CTRL		0x03C4U
 
+#define XPON_GPON_ONU_ID_VLD		BIT(8)
 #define XPON_GPON_TCONT_ID_MASK		0x0fffU
 #define XPON_GPON_TCONT_VLD		BIT(15)
 #define XPON_GPON_TCONT16_CMD		BIT(31)
@@ -103,13 +85,13 @@
 
 /* ---- XG-PON / XGS-PON engine ---- */
 #define XPON_XG_SW_RST			0x0000U
-/* Bit 0 is active-low (sw_rst_n): 1 = released, 0 = held in reset. */
 #define XPON_XG_SW_RST_N		BIT(0)
 #define XPON_XG_SW_RST_EN		XPON_XG_SW_RST_N
 #define XPON_XG_MBI_MPI_STOP_V2		0x0004U
 #define XPON_XG_VENDOR_ID		0x000CU
 #define XPON_XG_VS_SN			0x0010U
 #define XPON_XG_ONU_ID			0x0014U
+#define XPON_XG_ONU_ID_VLD		BIT(16)
 #define XPON_XG_INT_ENABLE		0x0040U
 #define XPON_XG_INT_STATUS		0x0044U
 #define XPON_XG_AES_KEY_CTRL		0x0200U
@@ -165,7 +147,6 @@
 #define XPON_EPON_RXMBI_STOP		BIT(9)
 #define XPON_EPON_TXMPI_STOP		BIT(12)
 #define XPON_EPON_RXMPI_STOP		BIT(13)
-/* AN7581 e_glb_sts1 fields: txmbi_stop_sts bit 26, txmpi_stop_sts bit 28. */
 #define XPON_EPON_TXMBI_STOP_DONE	BIT(26)
 #define XPON_EPON_TXMPI_STOP_DONE	BIT(28)
 #define XPON_EPON_TX_STOP_BITS		(XPON_EPON_TXMBI_STOP | XPON_EPON_TXMPI_STOP)
@@ -174,17 +155,27 @@
 #define XPON_EPON_INT_LLID_MASK		(0xffU << 1)
 #define XPON_EPON_INT_MPCP_TIMEOUT	BIT(14)
 
-/* ---- PLOAM message id / alloc-id type (SDK gpon_ploam_raw.h) ---- */
+/* ---- ITU-T G.984 & G.987/G.9807 downstream PLOAM message IDs ---- */
+#define XPON_PLOAM_MSG_OVERHEAD_PROFILE	0x01
 #define XPON_PLOAM_MSG_ASSIGN_ONU_ID	0x03
+#define XPON_PLOAM_MSG_RANGING_TIME	0x04
 #define XPON_PLOAM_MSG_DEACTIVATE_ONU	0x05
 #define XPON_PLOAM_MSG_DISABLE_SN	0x06
+#define XPON_PLOAM_MSG_ENC_PORT_ID	0x08
+#define XPON_PLOAM_MSG_REQ_REGISTRATION	0x09 /* G.984 Request_Password / XG Request_Registration */
 #define XPON_PLOAM_MSG_ASSIGN_ALLOC_ID	0x0a
+#define XPON_PLOAM_MSG_KEY_CONTROL	0x0d /* G.984 Request_Key / XG Key_Control */
+#define XPON_PLOAM_MSG_CFG_PORT_ID	0x0e
+#define XPON_PLOAM_MSG_KEY_SWITCH_TIME	0x13
 #define XPON_PLOAM_ALLOC_ASSIGN		0x01
 #define XPON_PLOAM_ALLOC_DEASSIGN	0xff
 
-/* OMCI frames are not Ethernet-encapsulated on the PON; user space uses
- * this reserved EtherType on the ponX raw socket to request the OMCI GEM
- * with the OAM + nodrop flags (see README DT/ABI notes). */
+/* ---- ITU-T G.984 & G.987/G.9807 upstream PLOAMU message IDs ---- */
+#define XPON_PLOAMU_MSG_SERIAL_NUMBER	0x01
+#define XPON_PLOAMU_MSG_REGISTRATION	0x02 /* G.984 Password / XG Registration */
+#define XPON_PLOAMU_MSG_KEY_REPORT	0x05 /* G.984 Encryption_Key / XG Key_Report */
+#define XPON_PLOAMU_MSG_ACKNOWLEDGE	0x09
+
 #define XPON_OMCI_ETHERTYPE		0x88e5
 
 #endif /* AIROHA_XPON_REGS_H */

@@ -3,7 +3,7 @@
 //
 // Sync persisted DPI rules into kmod-airoha-dpi (/proc/net/airoha_dpi, top-byte
 // ct->mark 0xff000000), maintain inet airoha_qos_v2 DSCP remarking rules, and arm
-// the fw4 early-packet DPI offload gate cleanly on OpenWrt AN7581.
+// the fw4 early-packet DPI offload gate cleanly on OpenWrt Airoha SoCs.
 
 'use strict';
 
@@ -14,6 +14,10 @@ const DPI_PROC = '/proc/net/airoha_dpi';
 const DPI_JSON = '/etc/airoha-qos-v2/dpi.json';
 const NFT_FILE = '/tmp/airoha-qos-v2.nft';
 const NFT_TABLE = 'airoha_qos_v2';
+
+function valid_app_name(name) {
+	return type(name) == 'string' && match(name, /^[A-Za-z0-9_.-]{1,31}$/) != null;
+}
 
 function nft_bin() {
 	if (access('/usr/sbin/nft', 'x')) return '/usr/sbin/nft';
@@ -56,6 +60,9 @@ function load_rules() {
 		for (let r in arr) {
 			if (type(r) != 'object' || !r.app)
 				continue;
+			let app = '' + r.app;
+			if (!valid_app_name(app))
+				continue;
 			let aid = (r.app_id != null && int(r.app_id) >= 1 && int(r.app_id) <= 255)
 				? int(r.app_id) : null;
 			if (aid != null && !used_ids[aid]) {
@@ -64,7 +71,7 @@ function load_rules() {
 				aid = null;
 			}
 			push(out, {
-				app: '' + r.app,
+				app: app,
 				app_id: aid,
 				rate_kbps: r.rate_kbps != null ? int(r.rate_kbps) : 0,
 				dscp: r.dscp != null ? int(r.dscp) : 0
@@ -99,42 +106,66 @@ function sync_proc(rules) {
 		return false;
 	write_proc('clear\n');
 	for (let r in rules) {
-		if (r.app_id != null && r.app_id >= 1 && r.app_id <= 255)
+		if (r.app_id != null && r.app_id >= 1 && r.app_id <= 255 && valid_app_name(r.app))
 			write_proc(sprintf('add %d %s\n', r.app_id, r.app));
 	}
 	return true;
 }
 
+function find_flowtable_rule(nft, chain_name) {
+	let dump = read_cmd(sprintf('%s -a list chain inet fw4 %s', nft, chain_name));
+	if (dump == '') return null;
+
+	for (let line in split(dump, '\n')) {
+		let verb = null;
+		if (index(line, 'flow offload @ft') >= 0)
+			verb = 'offload';
+		else if (index(line, 'flow add @ft') >= 0)
+			verb = 'add';
+		if (!verb) continue;
+
+		let hm = match(line, /#\s*handle\s+([0-9]+)\s*$/);
+		if (!hm) continue;
+
+		let cm = match(line, /comment\s+"([A-Za-z0-9_.:!-]+)"/);
+		return {
+			chain: chain_name,
+			handle: hm[1],
+			verb: verb,
+			has_l4proto: (index(line, 'l4proto') >= 0),
+			has_min_pkts: (index(line, 'ct packets >= 4') >= 0),
+			comment: cm ? cm[1] : null
+		};
+	}
+	return null;
+}
+
 function apply_fw4_gate(want_gate) {
 	let nft = nft_bin();
 	if (!nft) return;
-	let fwd = read_cmd(nft + ' -a list chain inet fw4 forward');
-	if (fwd == '') return;
+
+	// Check dedicated chain offload_ft first (Airoha fw4 patch 011), then vanilla forward.
+	let target = find_flowtable_rule(nft, 'offload_ft') ||
+		     find_flowtable_rule(nft, 'forward');
+	if (!target) return;
 
 	let acct_on = trim(readfile('/proc/sys/net/netfilter/nf_conntrack_acct') || '') == '1';
-	let handle = null, has_min_pkts = false;
-	for (let line in split(fwd, '\n')) {
-		if (index(line, 'flow add @ft') < 0) continue;
-		let hm = match(line, /#\s*handle\s+([0-9]+)\s*$/);
-		if (hm) {
-			handle = hm[1];
-			has_min_pkts = (index(line, 'ct packets >= 4') >= 0);
-			break;
-		}
-	}
-	if (!handle) return;
+	let need_gate = want_gate && acct_on;
+	if (need_gate == target.has_min_pkts)
+		return;
 
-	if (want_gate && acct_on && !has_min_pkts) {
-		system([nft, 'replace', 'rule', 'inet', 'fw4', 'forward', 'handle', handle,
-			'meta', 'l4proto', '{', 'tcp,', 'udp', '}',
-			'ct', 'packets', '>=', '4',
-			'flow', 'add', '@ft', 'counter']);
-	}
-	else if (!want_gate && has_min_pkts) {
-		system([nft, 'replace', 'rule', 'inet', 'fw4', 'forward', 'handle', handle,
-			'meta', 'l4proto', '{', 'tcp,', 'udp', '}',
-			'flow', 'add', '@ft', 'counter']);
-	}
+	let cmd = [nft, 'replace', 'rule', 'inet', 'fw4', target.chain, 'handle', target.handle];
+	if (target.has_l4proto || target.chain == 'forward')
+		push(cmd, 'meta', 'l4proto', '{', 'tcp,', 'udp', '}');
+	if (need_gate)
+		push(cmd, 'ct', 'packets', '>=', '4');
+	push(cmd, 'flow', target.verb, '@ft');
+	if (target.chain == 'forward')
+		push(cmd, 'counter');
+	if (target.comment)
+		push(cmd, 'comment', sprintf('"%s"', target.comment));
+
+	system(cmd);
 }
 
 function apply_nft(cfg, rules) {
@@ -155,7 +186,7 @@ function apply_nft(cfg, rules) {
 	];
 
 	for (let r in rules) {
-		if (r.app_id == null || r.app_id < 1 || r.app_id > 255)
+		if (r.app_id == null || r.app_id < 1 || r.app_id > 255 || !valid_app_name(r.app))
 			continue;
 		let mask_val = sprintf('0x%02x000000', r.app_id);
 		if (cfg.nft_dscp && r.dscp >= 0 && r.dscp <= 63) {

@@ -1,0 +1,221 @@
+SPDX-License-Identifier: GPL-2.0-only
+From: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+Date: Sat, 19 Dec 2026 20:45:00 +0900
+Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPON LLID etype and multi-SoC GDM2 guard
+
+1. Export ppe_evict_tcont() through struct airoha_soc_bus_export backed by
+   airoha_ppe_evict_xpon_tcont() in airoha_ppe.c. Under ppe_lock, this
+   walks the entire FOE table (both 16K SRAM and coherent DRAM entries) and
+   resets matching software foe_flow state so T-CONT retirement in
+   cooperative mode never leaves bound DRAM flows targeting a closed channel.
+2. Preserve tgt.gem_or_llid in l2->etype for EPON / 10G-EPON flows in
+   airoha_ppe_foe_entry_prepare() instead of zeroing pon_gem_etype to 0,
+   ensuring QDMA1 hardware-forwarded EPON upstream frames carry the
+   registered LLID in SP_TAG.
+3. Match AN7583, AN7552, and generic airoha-xpon-mac DT nodes in
+   airoha_xpon_owns_gdm2() so GDM3/GDM4 preserve their LAN role across all
+   three PON SoCs.
+---
+ drivers/net/ethernet/airoha/airoha_eth.c     | 15 +++--
+ drivers/net/ethernet/airoha/airoha_eth.h     |  2 +
+ drivers/net/ethernet/airoha/airoha_ppe.c     | 68 ++++++++++++++++++--
+ drivers/net/ethernet/airoha/airoha_soc_bus.c | 14 ++++
+ include/linux/airoha_soc_bus.h               |  1 +
+ 5 files changed, 90 insertions(+), 10 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2577,18 +2577,26 @@
+ 
+ static bool airoha_xpon_owns_gdm2(struct airoha_eth *eth)
+ {
+-	struct device_node *np;
+-	bool avail;
++	static const char * const compat[] = {
++		"airoha,an7581-xpon-mac",
++		"airoha,an7583-xpon-mac",
++		"airoha,an7552-xpon-mac",
++		"airoha,airoha-xpon-mac",
++	};
++	int i;
+ 
+ 	if (eth->ports[AIROHA_GDM2_IDX - 1])
+ 		return false;
+ 
+-	np = of_find_compatible_node(NULL, NULL, "airoha,an7581-xpon-mac");
+-	if (!np)
+-		return false;
++	for (i = 0; i < ARRAY_SIZE(compat); i++) {
++		struct device_node *np = of_find_compatible_node(NULL, NULL,
++								 compat[i]);
++		bool avail = np && of_device_is_available(np);
+ 
+-	avail = of_device_is_available(np);
+-	of_node_put(np);
++		of_node_put(np);
++		if (avail)
++			return true;
++	}
+ 
+-	return avail;
++	return false;
+ }
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -783,7 +783,9 @@ int airoha_qdma1_tx_xpon(struct airoha_eth *eth, struct sk_buff *skb,
+ int airoha_xpon_rx_enable(struct airoha_eth *eth, bool enable);
+ int airoha_xpon_setup_tc(struct airoha_eth *eth, struct net_device *ndev,
+ 			 int type, void *type_data);
+ int airoha_xpon_set_macaddr(struct airoha_eth *eth, const u8 *addr);
++int airoha_ppe_evict_xpon_tcont(struct airoha_eth *eth, u8 tcont_channel,
++				u32 *evicted);
+ void airoha_soc_bus_rx_notify(struct sk_buff *skb, u32 meta0, u32 meta1);
+ int airoha_soc_bus_register(struct airoha_eth *eth);
+ void airoha_soc_bus_unregister(struct airoha_eth *eth);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -512,11 +512,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 				err = xpon_ops->resolve_egress(netdev, uni_vid,
+ 							       dsfield >> 2,
+ 							       &tgt);
+ 				if (!err && tgt.valid) {
+-					enum airoha_pon_mode mode =
+-						xpon_ops->get_active_mode ?
+-						xpon_ops->get_active_mode() :
+-						AIROHA_PON_GPON;
+ 					u8 channel = tgt.tcont_channel & 0x1f;
+ 					u8 priority = tgt.default_qid & 0x7;
+ 
+@@ -530,9 +526,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 						 FIELD_PREP(AIROHA_FOE_QID,
+ 							    priority);
+ 					smac_id = AIROHA_GDM2_IDX;
+-					pon_gem_etype =
+-						(mode >= AIROHA_PON_EPON_1G) ?
+-						0 : (int)tgt.gem_or_llid;
++					pon_gem_etype = (int)tgt.gem_or_llid;
+ 					xpon_hit = true;
+ 				} else {
+ 					rcu_read_unlock();
+@@ -1742,6 +1736,76 @@ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+ 	airoha_ppe_init_upd_mem_port(dev->eth, dev->port->id, addr);
+ }
+ 
++int airoha_ppe_evict_xpon_tcont(struct airoha_eth *eth, u8 tcont_channel,
++				u32 *evicted)
++{
++	struct airoha_ppe *ppe = eth ? eth->ppe : NULL;
++	u32 hash, total, count = 0;
++	int err = 0;
++
++	if (!ppe)
++		return -ENODEV;
++
++	total = airoha_ppe_get_total_num_entries(ppe);
++	spin_lock_bh(&ppe_lock);
++	for (hash = 0; hash < total; hash++) {
++		struct airoha_flow_table_entry *e;
++		struct airoha_foe_entry *hwe, ne;
++		struct hlist_node *n;
++		u32 ib2, qdata, type, index;
++
++		hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++		if (!hwe)
++			continue;
++		if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) ==
++		    AIROHA_FOE_STATE_INVALID)
++			continue;
++
++		type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++		if (airoha_is_7581(eth) && type == PPE_PKT_TYPE_BRIDGE) {
++			ib2 = hwe->l2b.ib2;
++			qdata = hwe->l2b.data;
++		} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
++			ib2 = hwe->ipv6.ib2;
++			qdata = hwe->ipv6.data;
++		} else {
++			ib2 = hwe->bridge.ib2;
++			qdata = hwe->bridge.data;
++		}
++
++		if (FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2) != FE_PSE_PORT_GDM2 ||
++		    FIELD_GET(AIROHA_FOE_CHANNEL, qdata) != tcont_channel)
++			continue;
++
++		if (!(airoha_is_7581(eth) && type == PPE_PKT_TYPE_BRIDGE)) {
++			index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
++			hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index],
++						  list) {
++				if (e->hash != hash)
++					continue;
++				e->hash = 0xffff;
++				e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++				e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++							  AIROHA_FOE_STATE_UNBIND);
++			}
++		}
++
++		ne = *hwe;
++		ne.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++		ne.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++				     AIROHA_FOE_STATE_INVALID);
++		err = airoha_ppe_foe_commit_entry(ppe, &ne, hash, false);
++		if (err)
++			break;
++		count++;
++	}
++	spin_unlock_bh(&ppe_lock);
++
++	if (evicted)
++		*evicted = count;
++	return err;
++}
++
+ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+ {
+ 	struct platform_device *pdev;
+--- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
++++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
+@@ -134,6 +134,16 @@ static int airoha_soc_bus_set_xpon_mac_addr(const u8 *addr)
+ 	return airoha_xpon_set_macaddr(eth, addr);
+ }
+ 
++static int airoha_soc_bus_ppe_evict_tcont(u8 tcont_channel, u32 *evicted)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	return airoha_ppe_evict_xpon_tcont(eth, tcont_channel, evicted);
++}
++
+ void airoha_soc_bus_rx_notify(struct sk_buff *skb, u32 meta0, u32 meta1)
+ {
+ 	struct airoha_soc_bus_rx *rx;
+@@ -240,6 +251,7 @@ int airoha_soc_bus_register(struct airoha_eth *eth)
+ 		airoha_soc_bus_qdma1_rx_unregister;
+ 	airoha_soc_bus.ppe_setup_tc = airoha_soc_bus_ppe_setup_tc;
+ 	airoha_soc_bus.set_xpon_mac_addr = airoha_soc_bus_set_xpon_mac_addr;
++	airoha_soc_bus.ppe_evict_tcont = airoha_soc_bus_ppe_evict_tcont;
+ 
+ 	WRITE_ONCE(airoha_soc_bus_eth, eth);
+ 	refcount_set(&airoha_soc_bus_refs, 1);
+@@ -293,6 +305,7 @@ void airoha_soc_bus_unregister(struct airoha_eth *eth)
+ 	airoha_soc_bus.qdma1_rx_unregister = NULL;
+ 	airoha_soc_bus.ppe_setup_tc = NULL;
+ 	airoha_soc_bus.set_xpon_mac_addr = NULL;
++	airoha_soc_bus.ppe_evict_tcont = NULL;
+ 	WRITE_ONCE(airoha_soc_bus_eth, NULL);
+ 	mutex_unlock(&airoha_soc_bus_lock);
+ }
+--- a/include/linux/airoha_soc_bus.h
++++ b/include/linux/airoha_soc_bus.h
+@@ -82,6 +82,7 @@ struct airoha_soc_bus_export {
+ 	int (*ppe_setup_tc)(struct net_device *netdev, int type,
+ 			    void *type_data);
+ 	int (*set_xpon_mac_addr)(const u8 *addr);
++	int (*ppe_evict_tcont)(u8 tcont_channel, u32 *evicted);
+ 
+ 	/* RCU-protected xPON dataplane table. Read via airoha_get_xpon_dp_ops(). */
+ 	struct airoha_xpon_dp_ops __rcu *xpon_dp_ops;

@@ -1,0 +1,201 @@
+SPDX-License-Identifier: GPL-2.0-only
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt Airoha Maintainer <dev@openwrt.org>
+Date: Sat, 19 Dec 2026 01:25:00 +0800
+Subject: [PATCH] net: pcs: airoha: clear SCU PCIC controller mode and harden PR cal / port interface
+
+On AN7581, an7581_pcie_hw_init() sets SCU_PCIC[7:0] (AIROHA_SCU_PCIE_CTRL)
+to 0x3 at boot so both PCIe lanes are muxed to the PCIe controllers.
+When the shared 2-lane PCIe PMA is owned by pcie_pcs (&pcie_pcs 1 for XG2010G
+lan2), failing to clear AIROHA_SCU_PCIC leaves the PCS TX path muxed to
+PCIe even after AIROHA_SCU_SSTR selects XSI USXGMII, causing AN7581 RX to
+lock while the external RTL8261BE receives no SerDes TX link.
+
+Backport the missing fixes from upstream net-next v15 Airoha PCS driver:
+1. Clear AIROHA_SCU_PCIE_CTRL in AIROHA_SCU_PCIC inside
+   an7581_pcs_setup_scu_pcie().
+2. Track `interface` per airoha_pcs_port instead of sharing priv->interface,
+   and fix 10M forced speed enum + HSGMII AN force register + switch break.
+3. Use abs_diff() and a zero-denominator guard in an7581_pcs_rx_prcal*() so
+   unsigned u32 differences and exact calibration matches do not underflow or
+   divide by zero on pre-E2 (PDIDR=1) silicon.
+
+Signed-off-by: OpenWrt Airoha Maintainer <dev@openwrt.org>
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -23,6 +23,8 @@
+ #define   AIROHA_SCU_WAN_SEL_SGMII		FIELD_PREP_CONST(AIROHA_SCU_WAN_SEL, 0x10)
+ #define   AIROHA_SCU_WAN_SEL_HSGMII		FIELD_PREP_CONST(AIROHA_SCU_WAN_SEL, 0x11)
+ #define   AIROHA_SCU_WAN_SEL_USXGMII		FIELD_PREP_CONST(AIROHA_SCU_WAN_SEL, 0x12)
++#define AIROHA_SCU_PCIC				0x88
++#define   AIROHA_SCU_PCIE_CTRL			GENMASK(7, 0)
+ #define AIROHA_SCU_SSR3				0x94
+ #define   AIROHA_SCU_ETH_XSI_SEL		GENMASK(14, 13)
+ #define   AIROHA_SCU_ETH_XSI_USXGMII		FIELD_PREP_CONST(AIROHA_SCU_ETH_XSI_SEL, 0x1)
+@@ -1646,7 +1648,6 @@ struct airoha_pcs_maps {
+ struct airoha_pcs_priv {
+ 	struct device *dev;
+ 	const struct airoha_pcs_match_data *data;
+-	phy_interface_t interface;
+ 
+ 	struct airoha_pcs_port *ports;
+ 
+@@ -1680,6 +1681,7 @@ struct airoha_pcs_recovery {
+ 
+ struct airoha_pcs_port {
+ 	struct airoha_pcs_priv *priv;
++	phy_interface_t interface;
+ 	int index;
+ 	int config_error;
+ 	/* Serializes health recovery with configuration and link callbacks. */
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -82,6 +82,13 @@ static void an7581_pcs_setup_scu_pcie(st
+ {
+ 	u32 xsi_sel;
+ 
++	/*
++	 * PCIe PCS owns the shared two-lane PMA.  Clear the controller mode
++	 * before selecting XSI, matching the vendor xsgmii_chg() sequence.
++	 */
++	regmap_clear_bits(priv->scu, AIROHA_SCU_PCIC,
++			  AIROHA_SCU_PCIE_CTRL);
++
+ 	if (index == 0) {
+ 		switch (interface) {
+ 		case PHY_INTERFACE_MODE_SGMII:
+@@ -508,7 +515,7 @@ static int airoha_pcs_config(struct phyl
+ 		return port->config_error;
+ 
+ 	maps = &priv->maps[port->index];
+-	priv->interface = interface;
++	port->interface = interface;
+ 	port->link_speed = SPEED_UNKNOWN;
+ 	port->last_global_reset_speed = SPEED_UNKNOWN;
+ 	data = priv->data;
+@@ -695,7 +702,7 @@ static int airoha_pcs_config(struct phyl
+ 		regmap_set_bits(maps->hsgmii_pcs, AIROHA_PCS_HSGMII_PCS_CTROL_1,
+ 				AIROHA_PCS_SGMII_SEND_AN_ERR_EN);
+ 
+-		regmap_set_bits(maps->hsgmii_pcs, AIROHA_PCS_HSGMII_AN_SGMII_REG_AN_FORCE_CL37,
++		regmap_set_bits(maps->hsgmii_an, AIROHA_PCS_HSGMII_AN_SGMII_REG_AN_FORCE_CL37,
+ 				AIROHA_PCS_HSGMII_AN_FORCE_AN_DONE);
+ 	}
+ 
+@@ -726,7 +733,7 @@ static void airoha_pcs_an_restart(struct
+ 
+ 	maps = &priv->maps[port->index];
+ 
+-	switch (priv->interface) {
++	switch (port->interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_1000BASEX:
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+@@ -742,6 +749,7 @@ static void airoha_pcs_an_restart(struct
+ 		udelay(3);
+ 		regmap_clear_bits(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_CONTROL_0,
+ 				  AIROHA_PCS_USXGMII_AN_RESTART);
++		break;
+ 	default:
+ 		return;
+ 	}
+@@ -897,7 +905,7 @@ static void airoha_pcs_link_up(struct ph
+ 				ck_gen_mode = AIROHA_PCS_HSGMII_PCS_FORCE_CUR_SGMII_MODE_100;
+ 				break;
+ 			case SPEED_10:
+-				speed_reg = AIROHA_PCS_LINK_MODE_P0_100M;
++				speed_reg = AIROHA_PCS_LINK_MODE_P0_10M;
+ 				if_mode = AIROHA_PCS_HSGMII_AN_SPEED_FORCE_MODE_10;
+ 				ck_gen_mode = AIROHA_PCS_HSGMII_PCS_FORCE_CUR_SGMII_MODE_10;
+ 				break;
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2024 AIROHA Inc
+  * Author: Christian Marangi <ansuelsmth@gmail.com>
+  */
++#include <linux/math.h>
+ #include <linux/phy/phy.h>
+ #include <linux/phylink.h>
+ #include <linux/regmap.h>
+@@ -1503,7 +1504,7 @@ static u32 an7581_pcs_rx_prcal_idac_majo
+ 		fl_out = an7581_pcs_apply_cdr_pr_idac(priv, index, cdr_pr_idac_tmp);
+ 
+ 		/* Use absolute values to find the closest one to target */
+-		fl_out_diff_new = abs(fl_out - target_fl_out);
++		fl_out_diff_new = abs_diff(fl_out, target_fl_out);
+ 		dev_dbg(priv->dev, "Tested CDR Pr Idac: %x Fl Out: %x Diff: %u\n",
+ 			cdr_pr_idac_tmp, fl_out, fl_out_diff_new);
+ 		if (fl_out_diff_new < fl_out_diff) {
+@@ -1525,7 +1526,7 @@ static u32 an7581_pcs_rx_prcal_idac_mino
+ 	int prcal_search_bit;
+ 
+ 	fl_out = an7581_pcs_apply_cdr_pr_idac(priv, index, cdr_pr_idac);
+-	fl_out_diff = abs(fl_out - target_fl_out);
++	fl_out_diff = abs_diff(fl_out, target_fl_out);
+ 
+ 	/* Deadline search part.
+ 	 * We start from top bits to bottom as we progressively decrease the
+@@ -1539,7 +1540,7 @@ static u32 an7581_pcs_rx_prcal_idac_mino
+ 		fl_out = an7581_pcs_apply_cdr_pr_idac(priv, index, cdr_pr_idac_tmp);
+ 
+ 		/* Use absolute values to find the closest one to target */
+-		fl_out_diff_new = abs(fl_out - target_fl_out);
++		fl_out_diff_new = abs_diff(fl_out, target_fl_out);
+ 		dev_dbg(priv->dev, "Tested CDR Pr Idac: %x Fl Out: %x Diff: %u\n",
+ 			cdr_pr_idac_tmp, fl_out, fl_out_diff_new);
+ 		if (fl_out_diff_new < fl_out_diff) {
+@@ -1569,7 +1570,7 @@ static u32 an7581_pcs_rx_prcal_idac_mino
+ 		fl_out = an7581_pcs_apply_cdr_pr_idac(priv, index, cdr_pr_idac_tmp);
+ 
+ 		/* Use absolute values to find the closest one to target */
+-		fl_out_diff_new = abs(fl_out - target_fl_out);
++		fl_out_diff_new = abs_diff(fl_out, target_fl_out);
+ 		/* Assume we found the deadline when the new absolue signal difference
+ 		 * from target is greater than the previous and the difference is at
+ 		 * least 10% greater between the old and new value.
+@@ -1579,8 +1580,14 @@ static u32 an7581_pcs_rx_prcal_idac_mino
+ 		 */
+ 		dev_dbg(priv->dev, "Tested CDR Pr Idac: %x Fl Out: %x Diff: %u\n",
+ 			cdr_pr_idac_tmp, fl_out, fl_out_diff_new);
+-		if (fl_out_diff_new > fl_out_diff &&
+-		    (abs(fl_out_diff_new - fl_out_diff) * 100) / fl_out_diff > 10) {
++
++		if (!fl_out_diff_new) {
++			cdr_pr_idac |= BIT(prcal_search_bit);
++			break;
++		}
++
++		if (fl_out_diff && fl_out_diff_new > fl_out_diff &&
++		    (abs_diff(fl_out_diff_new, fl_out_diff) * 100) / fl_out_diff > 10) {
+ 			/* Exit early if we are already at the deadline */
+ 			if (prcal_search_bit == 0)
+ 				break;
+@@ -1713,7 +1720,7 @@ static void an7581_pcs_rx_prcal(struct a
+ 						     target_fl_out, cdr_pr_idac_major);
+ 
+ 	fl_out = an7581_pcs_apply_cdr_pr_idac(priv, index, cdr_pr_idac);
+-	fl_out_diff = abs(fl_out - target_fl_out);
++	fl_out_diff = abs_diff(fl_out, target_fl_out);
+ 	if (fl_out_diff > 100) {
+ 		u32 pr_idac_major = FIELD_GET(AIROHA_PCS_PMA_FORCE_CDR_PR_IDAC_MAJOR,
+ 					      cdr_pr_idac_major);
+@@ -1733,7 +1740,7 @@ static void an7581_pcs_rx_prcal(struct a
+ 
+ 			fl_out_tmp = an7581_pcs_apply_cdr_pr_idac(priv, index,
+ 								  cdr_pr_idac_tmp);
+-			fl_out_diff_tmp = abs(fl_out_tmp - target_fl_out);
++			fl_out_diff_tmp = abs_diff(fl_out_tmp, target_fl_out);
+ 			if (fl_out_diff_tmp < fl_out_diff) {
+ 				fl_out = fl_out_tmp;
+ 				fl_out_diff = fl_out_diff_tmp;
+@@ -2096,7 +2103,7 @@ void an7581_pcs_phya_link_up(struct airo
+ {
+ 	struct airoha_pcs_port *port = &priv->ports[index];
+ 	struct regmap *pcs_pma = priv->pcs_pma[index];
+-	phy_interface_t interface = priv->interface;
++	phy_interface_t interface = port->interface;
+ 	int speed = port->link_speed;
+ 	int err;
+ 

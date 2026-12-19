@@ -544,6 +544,25 @@ int airoha_ppe_evict_tcont(u8 tcont_channel, u32 *evicted)
 	if (!np)
 		return -ENODEV;
 
+	/*
+	 * In cooperative mode, host airoha_eth/airoha_ppe owns the coherent
+	 * DRAM FOE table and software foe_flow hash lists. Delegate through
+	 * airoha_soc_bus so both 16K SRAM and 32K/48K DRAM entries are evicted
+	 * atomically under ppe_lock.
+	 */
+	if (np->cooperative) {
+		const struct airoha_soc_bus_export *bus = airoha_soc_bus_get();
+
+		if (bus) {
+			if (bus->ppe_evict_tcont) {
+				ret = bus->ppe_evict_tcont(tcont_channel, evicted);
+				airoha_soc_bus_put(bus);
+				return ret;
+			}
+			airoha_soc_bus_put(bus);
+		}
+	}
+
 	mutex_lock(&np->lock);
 	for (idx = 0; idx < np->total_entries; idx++) {
 		struct airoha_foe_entry e, ne;
@@ -686,7 +705,9 @@ static void ppe_reset_work(struct work_struct *work)
 {
 	struct airoha_ppe *np = container_of(work, struct airoha_ppe, reset_work);
 	void __iomem *q0 = np->qdma0, *q1 = np->qdma1;
-	u32 glb0, glb1, tx1, tx2, fwd1, fwd2, gpon_st, xg_st, epon_st, val;
+	u32 glb0, glb1, tx1, tx2, fwd1, fwd2, gpon_st = 0, xg_st = 0, epon_st = 0, val;
+	enum airoha_pon_mode active_mode = AIROHA_PON_OFF;
+	struct airoha_xpon_dp_ops *xpon_ops;
 	int ret, i;
 
 	/* Guard against the platform being removed mid-reset or host owning rings. */
@@ -694,14 +715,21 @@ static void ppe_reset_work(struct work_struct *work)
 		atomic_set(&np->reset_queued, 0);
 		return;
 	}
-	if (!allow_destructive_reset) {
+	if (np->cooperative || !allow_destructive_reset) {
 		dev_warn_ratelimited(np->dev,
-				     "Port2 IQ deadlock detected (p2=%u total=%u ok=%u drop=%u); skipping FE/QDMA reset (allow_destructive_reset=0)\n",
+				     "Port2 IQ deadlock detected (p2=%u total=%u ok=%u drop=%u); skipping direct FE/QDMA reset (cooperative=%u allow_destructive_reset=%u)\n",
 				     np->last_p2_iq, np->last_total_iq,
-				     np->last_rx_ok, np->last_rx_drop);
+				     np->last_rx_ok, np->last_rx_drop,
+				     np->cooperative, allow_destructive_reset);
 		atomic_set(&np->reset_queued, 0);
 		return;
 	}
+
+	rcu_read_lock();
+	xpon_ops = airoha_get_xpon_dp_ops();
+	if (xpon_ops && xpon_ops->get_active_mode)
+		active_mode = xpon_ops->get_active_mode();
+	rcu_read_unlock();
 
 	mutex_lock(&np->lock);
 
@@ -715,21 +743,39 @@ static void ppe_reset_work(struct work_struct *work)
 			   AIROHA_QDMA_GLB_RX_DMA_EN),
 		  q1 + AIROHA_QDMA_GLB_CFG);
 
-	/* 2. stop PON MAC TX (GPON, XG(S)-PON, EPON/10G-EPON), preserving prior stop state */
-	gpon_st = ioread32(np->gpon_mac + AIROHA_GPON_MBI_MPI_STOP_OFS);
-	iowrite32(gpon_st | AIROHA_GPON_MAC_TX_STOP_BITS,
-		  np->gpon_mac + AIROHA_GPON_MBI_MPI_STOP_OFS);
-	xg_st = ioread32(np->xgpon_mac + AIROHA_XGPON_MBI_MPI_STOP_V2_OFS);
-	iowrite32(xg_st | AIROHA_XGPON_TX_STOP_BITS,
-		  np->xgpon_mac + AIROHA_XGPON_MBI_MPI_STOP_V2_OFS);
-	epon_st = ioread32(np->epon_mac + AIROHA_EPON_GLB_CFG_OFS);
-	iowrite32(epon_st | AIROHA_EPON_MAC_TX_STOP_BITS,
-		  np->epon_mac + AIROHA_EPON_GLB_CFG_OFS);
-	if ((epon_st & AIROHA_EPON_MAC_TX_STOP_BITS) != AIROHA_EPON_MAC_TX_STOP_BITS)
-		readl_poll_timeout(np->epon_mac + AIROHA_EPON_GLB_STS1_OFS, val,
-				   (val & AIROHA_EPON_MAC_GLB_STS1_MBI_STOP_DONE) &&
-				   (val & AIROHA_EPON_MAC_GLB_STS1_MPI_STOP_DONE),
-				   10, 1000);
+	/*
+	 * 2. Stop ONLY the currently clocked/selected PON MAC engine.
+	 * Touching an unclocked PON MAC engine on AN758x hangs RBUS.
+	 */
+	switch (active_mode) {
+	case AIROHA_PON_GPON:
+		gpon_st = ioread32(np->gpon_mac + AIROHA_GPON_MBI_MPI_STOP_OFS);
+		iowrite32(gpon_st | AIROHA_GPON_MAC_TX_STOP_BITS,
+			  np->gpon_mac + AIROHA_GPON_MBI_MPI_STOP_OFS);
+		break;
+	case AIROHA_PON_XGPON:
+	case AIROHA_PON_XGSPON:
+		xg_st = ioread32(np->xgpon_mac + AIROHA_XGPON_MBI_MPI_STOP_V2_OFS);
+		iowrite32(xg_st | AIROHA_XGPON_TX_STOP_BITS,
+			  np->xgpon_mac + AIROHA_XGPON_MBI_MPI_STOP_V2_OFS);
+		break;
+	case AIROHA_PON_EPON_1G:
+	case AIROHA_PON_10GEPON_ASY:
+	case AIROHA_PON_10GEPON_SYM:
+		epon_st = ioread32(np->epon_mac + AIROHA_EPON_GLB_CFG_OFS);
+		iowrite32(epon_st | AIROHA_EPON_MAC_TX_STOP_BITS,
+			  np->epon_mac + AIROHA_EPON_GLB_CFG_OFS);
+		if ((epon_st & AIROHA_EPON_MAC_TX_STOP_BITS) !=
+		    AIROHA_EPON_MAC_TX_STOP_BITS)
+			readl_poll_timeout(np->epon_mac + AIROHA_EPON_GLB_STS1_OFS,
+					   val,
+					   (val & AIROHA_EPON_MAC_GLB_STS1_MBI_STOP_DONE) &&
+					   (val & AIROHA_EPON_MAC_GLB_STS1_MPI_STOP_DONE),
+					   10, 1000);
+		break;
+	default:
+		break;
+	}
 
 	/* 3. save forwarding config and clear GDM1/GDM2 TXCHN_EN */
 	fwd1 = ioread32(np->fe + AIROHA_FE_GDMA1_FWD_CFG_REG);
@@ -786,9 +832,22 @@ static void ppe_reset_work(struct work_struct *work)
 		  AIROHA_QDMA_GLB_TX_DMA_EN | AIROHA_QDMA_GLB_RX_DMA_EN,
 		  q1 + AIROHA_QDMA_GLB_CFG);
 
-	iowrite32(gpon_st, np->gpon_mac + AIROHA_GPON_MBI_MPI_STOP_OFS);
-	iowrite32(xg_st, np->xgpon_mac + AIROHA_XGPON_MBI_MPI_STOP_V2_OFS);
-	iowrite32(epon_st, np->epon_mac + AIROHA_EPON_GLB_CFG_OFS);
+	switch (active_mode) {
+	case AIROHA_PON_GPON:
+		iowrite32(gpon_st, np->gpon_mac + AIROHA_GPON_MBI_MPI_STOP_OFS);
+		break;
+	case AIROHA_PON_XGPON:
+	case AIROHA_PON_XGSPON:
+		iowrite32(xg_st, np->xgpon_mac + AIROHA_XGPON_MBI_MPI_STOP_V2_OFS);
+		break;
+	case AIROHA_PON_EPON_1G:
+	case AIROHA_PON_10GEPON_ASY:
+	case AIROHA_PON_10GEPON_SYM:
+		iowrite32(epon_st, np->epon_mac + AIROHA_EPON_GLB_CFG_OFS);
+		break;
+	default:
+		break;
+	}
 
 	np->reset_count++;
 	np->reset_backoff_sec = min_t(u32, (np->reset_backoff_sec ?: 2U) * 2U, 60U);

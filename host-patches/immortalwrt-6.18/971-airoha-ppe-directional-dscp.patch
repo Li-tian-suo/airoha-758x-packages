@@ -1,0 +1,38 @@
+SPDX-License-Identifier: GPL-2.0-only
+From: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+Subject: [PATCH 0002/0004] netfilter: flowtable: keep per-direction DSCP
+ on offload
+
+The OpenWrt Airoha target series applies 915-01 ("net: netfilter:
+flowtable: Add the capability to offload dscp field").  In
+nft_flow_offload_eval() it adds:
+
+    nft_flow_set_dscp(pkt, flow, dir);
+    nft_flow_set_dscp(pkt, flow, !dir);
+
+The second call copies the DSCP of the packet that triggered offload into
+the reply tuple as well, so both directions are forced to the first
+packet's value.  The companion Airoha patch 915-02 then reads each
+tuple's dscp into PPE FOE IB2_DSCP/qdata, so the hardware flow is
+programmed with a clobbered reverse-direction DSCP.
+
+Fix this at the reported site by removing only the !dir call: the packet
+updates the tuple that matches its own direction and the opposite tuple
+is left untouched.  No parallel DSCP implementation is added.
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -141,8 +141,13 @@
+ 	if (!flow)
+ 		goto err_flow_alloc;
+ 
++	/*
++	 * Record the DSCP only for the direction this packet belongs to.  The
++	 * reverse tuple may carry a different DSCP and must not be clobbered
++	 * with the first packet's value (915-02 programs the tuple into PPE
++	 * FOE IB2_DSCP, so a wrong tuple forces both directions to one value).
++	 */
+ 	nft_flow_set_dscp(pkt, flow, dir);
+-	nft_flow_set_dscp(pkt, flow, !dir);
+ 
+ 	if (routing)
+ 		flow_offload_route_init(flow, &route);

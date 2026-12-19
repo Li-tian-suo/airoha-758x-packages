@@ -51,6 +51,8 @@ struct airoha_xpon_dev {
 	enum airoha_pon_mode mode;
 	u32 line_state;
 	u32 ploam_state;
+	u16 onu_id;
+	u8 ploam_seq;
 	struct airoha_xpon_tcont tconts[32];
 	u8 omci_channel;
 	u16 omci_gem;
