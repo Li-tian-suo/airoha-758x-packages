@@ -14,6 +14,9 @@
 #include <linux/errno.h>
 
 #include "airoha_xpon_contract.h"
+#include "airoha_wfo_contract.h"
+
+#define AIROHA_SOC_BUS_HAS_WFO_STUB 1
 
 #define AIROHA_SOC_BUS_ABI_VERSION 0x20261217U
 
@@ -56,6 +59,9 @@ struct airoha_soc_bus_export {
 
 	/* RCU-protected xPON dataplane table. Read via airoha_get_xpon_dp_ops(). */
 	struct airoha_xpon_dp_ops __rcu *xpon_dp_ops;
+
+	/* RCU-protected WFO dataplane stub. Read via airoha_get_wfo_dp_ops(). */
+	struct airoha_wfo_dp_ops __rcu *wfo_dp_ops;
 };
 
 #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)
@@ -66,6 +72,10 @@ void airoha_soc_bus_put(const struct airoha_soc_bus_export *bus);
 int airoha_register_xpon_dp_ops(struct airoha_xpon_dp_ops *ops);
 void airoha_unregister_xpon_dp_ops(struct airoha_xpon_dp_ops *ops);
 struct airoha_xpon_dp_ops *airoha_get_xpon_dp_ops(void);
+
+int airoha_register_wfo_dp_ops(struct airoha_wfo_dp_ops *ops);
+void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops);
+struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void);
 
 #else
 
@@ -91,6 +101,22 @@ static inline void airoha_unregister_xpon_dp_ops(struct airoha_xpon_dp_ops *ops)
 }
 
 static inline struct airoha_xpon_dp_ops *airoha_get_xpon_dp_ops(void)
+{
+	return NULL;
+}
+
+static inline int airoha_register_wfo_dp_ops(struct airoha_wfo_dp_ops *ops)
+{
+	(void)ops;
+	return -ENODEV;
+}
+
+static inline void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops)
+{
+	(void)ops;
+}
+
+static inline struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void)
 {
 	return NULL;
 }

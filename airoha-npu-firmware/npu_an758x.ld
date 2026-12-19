@@ -43,6 +43,12 @@ SECTIONS
         __npu_apps_end = .;
     } > NPU_CODE
 
+    .npu_wfo_backends : ALIGN(4) {
+        __npu_wfo_backends_start = .;
+        KEEP(*(.npu_wfo_backends))
+        __npu_wfo_backends_end = .;
+    } > NPU_CODE
+
     .data : ALIGN(64) {
         __global_pointer$ = . + 0x800;
         *(.sdata .sdata.* .data .data.*)

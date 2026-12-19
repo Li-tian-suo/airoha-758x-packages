@@ -23,11 +23,14 @@ SRC_C := src/npu_util.c src/npu_core.c src/app_notify.c src/app_dba.c \
 INCLUDES := -Iinclude -I../airoha-soc-specs/include
 
 ifeq ($(WIFI),NOWIFI)
-WFO_PLUGIN :=
+WFO_PLUGIN := stub
+SRC_C += src/app_wfo_stub.c
 else
-WFO_DIR := ../airoha-npu-wfo
-INCLUDES += -I$(WFO_DIR)/include
-SRC_C += $(WFO_DIR)/firmware/airoha_wfo_app.c src/algo_wfo.c
+WFO_DIR ?= $(firstword $(wildcard ../../airoha-758x-wfo ../airoha-758x-wfo ../airoha-npu-wfo))
+INCLUDES += -I$(WFO_DIR)/include -I$(WFO_DIR)/firmware
+SRC_C += $(WFO_DIR)/firmware/airoha_wfo_app.c $(if $(wildcard $(WFO_DIR)/firmware/algo_wfo.c),$(WFO_DIR)/firmware/algo_wfo.c,src/algo_wfo.c)
+WFO_BACKENDS := $(wildcard $(WFO_DIR)/firmware/backend_*.c)
+SRC_C += $(WFO_BACKENDS)
 endif
 
 CFLAGS := -march=rv32imac_zicsr_zifencei -mabi=ilp32 -mcmodel=medany \
