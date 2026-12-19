@@ -1,0 +1,68 @@
+SPDX-License-Identifier: GPL-2.0-only
+From: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+Subject: [PATCH] net: phy: realtek: harden RTL8261N SerDes recovery
+
+The RTL8261N USXGMII SerDes workaround gives up permanently after 20
+reset attempts, which leaves the PHY wedged until a reboot. Keep trying
+with a slower retry cadence, reset the warn state when the SerDes comes
+up, and use a real reset pulse between the assert and release writes.
+The 200 ms GPIO reset assert/deassert timing in the DTS remains unchanged.
+
+Signed-off-by: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+---
+
+--- a/drivers/net/phy/realtek/realtek.h
++++ b/drivers/net/phy/realtek/realtek.h
+@@ -14,6 +14,7 @@
+ 	struct phy_device *phydev;
+ 	struct delayed_work sds_work;
+ 	bool sds_work_disabled;
++	bool sds_warned;
+ 	unsigned int sds_retries;
+ };
+ 
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3294,16 +3294,31 @@
+ 	if (val < 0)
+ 		return;
+ 
+-	if (val & RTL826X_SDS_LINK_UP)
++	if (val & RTL826X_SDS_LINK_UP) {
++		priv->sds_retries = 0;
++		priv->sds_warned = false;
+ 		return;
++	}
+ 
+-	if (++priv->sds_retries > RTL826X_SDS_MAX_RESETS) {
+-		phydev_warn(phydev, "SerDes link did not come up\n");
++	if (priv->sds_retries >= RTL826X_SDS_MAX_RESETS) {
++		if (!priv->sds_warned) {
++			phydev_warn(phydev,
++				    "SerDes link did not come up; retrying\n");
++			priv->sds_warned = true;
++		}
++		priv->sds_retries = 0;
++		schedule_delayed_work(&priv->sds_work,
++				      msecs_to_jiffies(RTL826X_SDS_POLL_MS * 10));
+ 		return;
+ 	}
+ 
++	priv->sds_retries++;
+ 	rtl826x_phy_patch_sds_set(phydev, RTL826X_SDS_PAGE_RESET,
+ 				  RTL826X_SDS_REG_RESET, RTL826X_SDS_RESET_ASSERT);
++	/* Give the SerDes block a real reset pulse instead of two back-to-back
++	 * indirect writes; a too-short pulse can leave the block wedged.
++	 */
++	usleep_range(1000, 2000);
+ 	rtl826x_phy_patch_sds_set(phydev, RTL826X_SDS_PAGE_RESET,
+ 				  RTL826X_SDS_REG_RESET, RTL826X_SDS_RESET_RELEASE);
+ 
+@@ -3329,6 +3344,7 @@
+ 	}
+ 
+ 	priv->sds_retries = 0;
++	priv->sds_warned = false;
+ 	mod_delayed_work(system_wq, &priv->sds_work,
+ 			 msecs_to_jiffies(RTL826X_SDS_POLL_MS));
+ }

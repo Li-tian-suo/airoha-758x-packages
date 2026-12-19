@@ -57,6 +57,7 @@ struct ifc_dpi_rule {
 	u32 dscp;
 	u32 rate_kbps;
 	u8 slot;
+	u8 mib_id;
 };
 
 struct ifc_udf_cfg {
@@ -596,10 +597,9 @@ static const struct ifc_dpi_sig *ifc_dpi_lookup(const char *name)
 	return NULL;
 }
 
-static void ifc_dpi_build(const struct ifc_dpi_sig *sig, u8 dscp, u8 slot,
+static void ifc_dpi_build(const struct ifc_dpi_sig *sig, u8 dscp, u8 mib_id,
 			  u32 rule[AIROHA_IFC_RULE_WORDS],
 			  u32 act[AIROHA_IFC_ACTION_WORDS])
-
 {
 	memset(rule, 0, AIROHA_IFC_RULE_WORDS * sizeof(u32));
 	memset(act, 0, AIROHA_IFC_ACTION_WORDS * sizeof(u32));
@@ -610,12 +610,12 @@ static void ifc_dpi_build(const struct ifc_dpi_sig *sig, u8 dscp, u8 slot,
 		  IFC_T1_W1_L4_PROTO_VLD | IFC_T1_W1_L4_PORT_VLD;
 	rule[2] = (u32)sig->dport << IFC_T1_W2_DPORT_SHIFT;
 
-	/* Mark DSCP + DPI flag and increment MIB in hardware without forcing
-	 * every established packet (e.g. TCP/UDP 443) to the CPU.
+	/* Mark DSCP + DPI flag and increment dedicated 5-bit MIB (8..23)
+	 * without overflowing IFC_ACT_W0_MIB_ID when TCAM slot >= 32.
 	 */
 	act[0] = IFC_ACT_W0_RULE_EN | IFC_ACT_W0_RULE_END |
 		 IFC_ACT_W0_MIB_EN |
-		 ((u32)slot << IFC_ACT_W0_MIB_ID_SHIFT);
+		 ((u32)(mib_id & 0x1FU) << IFC_ACT_W0_MIB_ID_SHIFT);
 	act[1] = IFC_ACT_EN_H_DSCP | IFC_ACT_EN_H_DPI;
 	act[2] = IFC_ACT_W2_DPI;
 	act[3] = (u32)dscp << IFC_ACT_W3_DSCP_SHIFT;
@@ -678,19 +678,24 @@ static int qos_add_dpi_rule_doit(struct sk_buff *skb, struct genl_info *info)
 		mutex_unlock(&ifc->lock);
 		return ret;
 	}
-	ifc_dpi_build(sig, dscp, slot, rw, aw);
-	ret = ifc_rule_write(ifc, slot, rw, aw);
-	if (ret) {
-		ifc_user_slot_free(ifc, slot);
-		mutex_unlock(&ifc->lock);
-		return ret;
+	{
+		u8 mib_id = (u8)((IFC_VIP_SLOTS + (unsigned int)(rule - ifc->dpi)) & 0x1FU);
+
+		ifc_dpi_build(sig, dscp, mib_id, rw, aw);
+		ret = ifc_rule_write(ifc, slot, rw, aw);
+		if (ret) {
+			ifc_user_slot_free(ifc, slot);
+			mutex_unlock(&ifc->lock);
+			return ret;
+		}
+		memset(rule, 0, sizeof(*rule));
+		rule->used = true;
+		strscpy(rule->name, name, sizeof(rule->name));
+		rule->dscp = dscp;
+		rule->rate_kbps = rate;
+		rule->slot = slot;
+		rule->mib_id = mib_id;
 	}
-	memset(rule, 0, sizeof(*rule));
-	rule->used = true;
-	strscpy(rule->name, name, sizeof(rule->name));
-	rule->dscp = dscp;
-	rule->rate_kbps = rate;
-	rule->slot = slot;
 	mutex_unlock(&ifc->lock);
 
 	ack.slot = slot;
@@ -757,7 +762,7 @@ static int ifc_dpi_fill(struct sk_buff *skb, void *arg,
 		struct airoha_ifc *ifc = READ_ONCE(g_ifc);
 
 		if (ifc)
-			ifc_read_mib(ifc, r->slot, &hits, &bytes);
+			ifc_read_mib(ifc, r->mib_id, &hits, &bytes);
 	}
 	return nla_put_string(skb, AIROHA_QOS_A_APP_NAME, r->name) ||
 	       nla_put_u32(skb, AIROHA_QOS_A_DSCP, r->dscp) ||

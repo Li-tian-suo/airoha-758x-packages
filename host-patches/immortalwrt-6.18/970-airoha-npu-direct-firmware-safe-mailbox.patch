@@ -1,0 +1,196 @@
+SPDX-License-Identifier: GPL-2.0-only
+From: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+Subject: [PATCH 0001/0004] airoha: npu: 256-byte aligned mailbox pool and
+ IRQ-safe probe ordering
+
+The OpenWrt Airoha target series already applies 181
+(request_firmware_direct) and 924 (coherent per-core mailbox DMA), and
+those two changes are kept as-is: the firmware loader already uses
+request_firmware_direct() and the mailbox already uses a probe-time
+coherent bounce buffer per core.
+
+Two gaps remain in the resulting probe path:
+
+1. probe() initialises struct airoha_npu_core locks and work items only
+   after the mailbox and watchdog devm_request_irq() calls.  A watchdog
+   interrupt arriving between devm_request_irq() and INIT_WORK() would
+   schedule an uninitialised work_struct.  Initialise every lock and work
+   item before devm_request_irq(), and keep the upstream IRQ registration
+   order (before firmware boot) so no early NPU interrupt is missed.
+
+2. 924 uses dmam_alloc_coherent(256) per core.  The DMA API does not
+   promise 256-byte alignment for such an allocation, while the NPU
+   mailbox ABI requires 256-byte aligned slots.  Replace those buffers
+   with a per-NPU dma_pool created with alignment 256, allocate one slot
+   per core from it, verify the returned CPU and DMA addresses are
+   256-byte aligned, and free the pool (and all slots) on probe failure
+   and remove.
+
+The mailbox wire protocol and the existing airoha_npu ops ABI are not
+modified.
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index fbf3316..ec3e280 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -5,7 +5,8 @@
+  */
+ 
+ #include <linux/devcoredump.h>
+ #include <linux/devm-helpers.h>
++#include <linux/dmapool.h>
+ #include <linux/firmware.h>
+ #include <linux/platform_device.h>
+ #include <linux/of_net.h>
+@@ -29,6 +30,8 @@
+  * is 16 bytes (INODE_TXRX_REG_ADDR). Keep headroom for future commands.
+  */
+ #define AIROHA_NPU_MBOX_SIZE			256
++/* Hardware mailbox slots must be 256-byte aligned (spec 2.3 / 3.3). */
++#define AIROHA_NPU_MBOX_ALIGN			256
+ 
+ #define REG_NPU_LOCAL_SRAM		0x0
+ 
+@@ -716,6 +719,28 @@ static const struct regmap_config regmap_config = {
+ 	.disable_locking	= true,
+ };
+ 
++static void airoha_npu_free_mbox_pool(struct airoha_npu *npu)
++{
++	int i;
++
++	if (!npu->mbox_pool)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		if (!core->buf)
++			continue;
++
++		dma_pool_free(npu->mbox_pool, core->buf, core->addr);
++		core->buf = NULL;
++		core->addr = 0;
++	}
++
++	dma_pool_destroy(npu->mbox_pool);
++	npu->mbox_pool = NULL;
++}
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -756,6 +781,18 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
++	/*
++	 * Initialise per-core lock and back-pointer before any IRQ is
++	 * requested.  devm_work_autocancel() initialises wdt_work before
++	 * the watchdog IRQ is registered.
++	 */
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		spin_lock_init(&core->lock);
++		core->npu = npu;
++	}
++
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
+@@ -768,9 +806,6 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+-		spin_lock_init(&core->lock);
+-		core->npu = npu;
+-
+ 		irq = platform_get_irq(pdev, i + 1);
+ 		if (irq < 0)
+ 			return irq;
+@@ -796,18 +829,33 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
++	npu->mbox_pool = dma_pool_create("airoha-npu-mbox", dev,
++					 AIROHA_NPU_MBOX_SIZE,
++					 AIROHA_NPU_MBOX_ALIGN, 0);
++	if (!npu->mbox_pool)
++		return -ENOMEM;
++
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+-		core->buf = dmam_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
+-						&core->addr, GFP_KERNEL);
+-		if (!core->buf)
+-			return -ENOMEM;
++		core->buf = dma_pool_zalloc(npu->mbox_pool, GFP_KERNEL,
++					    &core->addr);
++		if (!core->buf) {
++			err = -ENOMEM;
++			goto err_free_mbox;
++		}
++
++		if (WARN_ON_ONCE(!IS_ALIGNED((unsigned long)core->buf,
++					     AIROHA_NPU_MBOX_ALIGN) ||
++				 !IS_ALIGNED(core->addr, AIROHA_NPU_MBOX_ALIGN))) {
++			err = -EINVAL;
++			goto err_free_mbox;
++		}
+ 	}
+ 
+ 	err = airoha_npu_run_firmware(dev, base, &res);
+ 	if (err)
+-		return err;
++		goto err_free_mbox;
+ 
+ 	regmap_write(npu->regmap, REG_CR_NPU_MIB(10),
+ 		     res.start + NPU_EN7581_FIRMWARE_RV32_MAX_SIZE);
+@@ -834,10 +882,25 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, npu);
+ 
+ 	return 0;
++
++err_free_mbox:
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++)
++		cancel_work_sync(&npu->cores[i].wdt_work);
++	airoha_npu_free_mbox_pool(npu);
++
++	return err;
+ }
+ 
++static void airoha_npu_remove(struct platform_device *pdev)
++{
++	struct airoha_npu *npu = platform_get_drvdata(pdev);
++
++	airoha_npu_free_mbox_pool(npu);
++}
++
+ static struct platform_driver airoha_npu_driver = {
+ 	.probe = airoha_npu_probe,
++	.remove = airoha_npu_remove,
+ 	.driver = {
+ 		.name = "airoha-npu",
+ 		.of_match_table = of_airoha_npu_match,
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index 16a988a..51a0969 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -6,6 +6,7 @@
+ #ifndef AIROHA_OFFLOAD_H
+ #define AIROHA_OFFLOAD_H
+ 
++#include <linux/dmapool.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+@@ -167,6 +168,8 @@ struct airoha_npu {
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	/* 256-byte aligned coherent mailbox slot pool */
++	struct dma_pool *mbox_pool;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;

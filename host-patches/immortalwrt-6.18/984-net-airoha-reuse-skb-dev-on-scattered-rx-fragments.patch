@@ -1,0 +1,32 @@
+SPDX-License-Identifier: GPL-2.0-only
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 3ebac97..0d3180f 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -915,9 +915,14 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 
+ 		dev = airoha_qdma_get_gdm_dev(eth, desc);
+-		if (IS_ERR(dev))
+-			goto free_frag;
++		if (IS_ERR(dev)) {
++			if (!q->skb)
++				goto free_frag;
++			dev = NULL;
++			netdev = q->skb->dev;
++		} else {
++			netdev = netdev_from_priv(dev);
++		}
+ 
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+-		netdev = netdev_from_priv(dev);
+ 
+ 		if (!q->skb) { /* first buffer */
+@@ -954,7 +958,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 				le32_to_cpu(READ_ONCE(desc->msg0)),
+ 				le32_to_cpu(READ_ONCE(desc->msg1)));
+ 
+-		if (netdev_uses_dsa(netdev)) {
++		if (dev && netdev_uses_dsa(netdev)) {
+ 			struct airoha_gdm_port *port = dev->port;
+ 
+ 			/* PPE module requires untagged packets to work

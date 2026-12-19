@@ -1,0 +1,300 @@
+SPDX-License-Identifier: GPL-2.0-only
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index ac56ef1..bd36391 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -636,6 +636,7 @@ struct airoha_ppe {
+ 	dma_addr_t foe_stats_dma;
+ 
+ 	struct dentry *debugfs_dir;
++	bool standalone;
+ };
+ 
+ struct airoha_eth_soc_data {
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 983345e..072b95b 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -17,6 +17,7 @@
+ 
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
++#include <linux/airoha_soc_bus.h>
+ 
+ /* Serialize airoha_gdm_dev flags, QDMA pointer and PPE CPU port
+  * configuration.
+@@ -137,6 +138,21 @@ void airoha_ppe_set_mtu(struct airoha_gdm_dev *dev)
+ 			      __field_prep(FP_EGRESS_MTU_MASK(index), len));
+ }
+ 
++static bool airoha_ppe_npu_expected(struct airoha_eth *eth)
++{
++	struct device_node *np;
++	bool avail;
++
++	np = of_parse_phandle(eth->dev->of_node, "airoha,npu", 0);
++	if (!np)
++		return false;
++
++	avail = of_device_is_available(np);
++	of_node_put(np);
++
++	return avail;
++}
++
+ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ {
+ 	u32 sram_ppe_num_data_entries = PPE_SRAM_NUM_ENTRIES, sram_num_entries;
+@@ -204,6 +220,21 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
+ 		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+ 				PPE_FLOW_CFG_IP6_6RD_MASK);
++		if (ppe->standalone) {
++			airoha_fe_set(eth, REG_PPE_PPE_FLOW_CFG(i),
++				      PPE_FLOW_CFG_IP4_DSLITE_MASK |
++				      PPE_FLOW_CFG_IP4_NAPT_MASK |
++				      PPE_FLOW_CFG_IP4_NAT_MASK |
++				      PPE_FLOW_CFG_IP6_5T_ROUTE_MASK |
++				      PPE_FLOW_CFG_IP6_3T_ROUTE_MASK |
++				      PPE_FLOW_CFG_IP4_UDP_FRAG_MASK |
++				      PPE_FLOW_CFG_IP4_TCP_FRAG_MASK);
++			airoha_fe_set(eth, REG_PPE_GLO_CFG(i),
++				      PPE_GLO_CFG_TTL_DROP_MASK |
++				      PPE_GLO_CFG_IP4_CS_DROP_MASK |
++				      PPE_GLO_CFG_IP4_L4_CS_DROP_MASK |
++				      PPE_GLO_CFG_EN_MASK);
++		}
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+@@ -228,6 +259,22 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 			airoha_ppe_set_mtu(dev);
+ 		}
+ 	}
++
++	if (ppe->standalone && !eth->ports[AIROHA_GDM2_IDX - 1]) {
++		u32 frame_len = ETH_DATA_LEN + VLAN_ETH_HLEN + 16;
++
++		for (i = 0; i < eth->soc->num_ppe; i++) {
++			airoha_fe_rmw(eth,
++				      REG_PPE_DFT_CPORT(i, AIROHA_GDM2_IDX),
++				      DFT_CPORT_MASK(AIROHA_GDM2_IDX),
++				      __field_prep(DFT_CPORT_MASK(AIROHA_GDM2_IDX),
++						   FE_PSE_PORT_CDM2));
++			airoha_fe_rmw(eth, REG_PPE_MTU(i, AIROHA_GDM2_IDX),
++				      FP_EGRESS_MTU_MASK(AIROHA_GDM2_IDX),
++				      __field_prep(FP_EGRESS_MTU_MASK(AIROHA_GDM2_IDX),
++						   frame_len));
++		}
++	}
+ }
+ 
+ static void airoha_ppe_flow_mangle_eth(const struct flow_action_entry *act, void *eth)
+@@ -386,7 +433,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+ 	struct net_device *slave_dev;
+ 	struct airoha_foe_mac_info_common *l2;
+-	int wlan_etype = -EINVAL, dsa_port;
++	int wlan_etype = -EINVAL, pon_gem_etype = -EINVAL, dsa_port;
+ 	u8 smac_id = 0xf;
+ 
+ 	slave_dev = airoha_ppe_resolve_bridge_port(netdev, data);
+@@ -420,53 +467,108 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 				     FIELD_PREP(AIROHA_FOE_MAC_WDMA_WCID,
+ 						info.wcid);
+ 		} else {
+-			struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-			struct airoha_gdm_port *port;
+-			u8 pse_port, channel, priority;
+-
+-			if (!airoha_is_valid_gdm_dev(eth, dev)) {
+-				if (slave_dev)
+-					dev_put(slave_dev);
+-				return -EINVAL;
++			struct airoha_pon_egress_target tgt = {};
++			struct airoha_xpon_dp_ops *xpon_ops;
++			bool xpon_hit = false;
++
++			rcu_read_lock();
++			xpon_ops = airoha_get_xpon_dp_ops();
++			if (xpon_ops && xpon_ops->xpon_netdev == netdev &&
++			    xpon_ops->resolve_egress) {
++				u16 uni_vid = data->vlan.num ?
++					      data->vlan.hdr[data->vlan.num - 1].id : 0;
++				int err;
++
++				err = xpon_ops->resolve_egress(netdev, uni_vid,
++							       dsfield >> 2,
++							       &tgt);
++				if (!err && tgt.valid) {
++					enum airoha_pon_mode mode =
++						xpon_ops->get_active_mode ?
++						xpon_ops->get_active_mode() :
++						AIROHA_PON_GPON;
++					u8 channel = tgt.tcont_channel & 0x1f;
++					u8 priority = tgt.default_qid & 0x7;
++
++					val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
++							  FE_PSE_PORT_GDM2) |
++					       FIELD_PREP(AIROHA_FOE_IB2_DSCP,
++							  dsfield) |
++					       AIROHA_FOE_IB2_PSE_QOS |
++					       FIELD_PREP(AIROHA_FOE_IB2_NBQ,
++							  channel);
++					qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL,
++							    channel) |
++						 FIELD_PREP(AIROHA_FOE_QID,
++							    priority);
++					smac_id = AIROHA_GDM2_IDX;
++					pon_gem_etype =
++						(mode >= AIROHA_PON_EPON_1G) ?
++						0 : (int)tgt.gem_or_llid;
++					xpon_hit = true;
++				} else {
++					rcu_read_unlock();
++					if (slave_dev)
++						dev_put(slave_dev);
++					return err ? err : -ENETDOWN;
++				}
++			}
++			rcu_read_unlock();
++
++			if (!xpon_hit) {
++				struct airoha_gdm_dev *dev = netdev_priv(netdev);
++				struct airoha_gdm_port *port;
++				u8 pse_port, channel, priority;
++
++				if (!airoha_is_valid_gdm_dev(eth, dev)) {
++					if (slave_dev)
++						dev_put(slave_dev);
++					return -EINVAL;
++				}
++
++				port = dev->port;
++				if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev))
++					pse_port = port->id == 4 ?
++						   FE_PSE_PORT_GDM4 : port->id;
++				else
++					pse_port = 2; /* uplink relies on GDM2
++						       * loopback
++						       */
++
++				/* For traffic forwarded to DSA devices select
++				 * QoS channel according to the DSA user port
++				 * index, rely on port id otherwise.
++				 */
++				channel = dsa_port >= 0 ? dsa_port : port->id;
++				channel = channel % AIROHA_NUM_QOS_CHANNELS;
++				priority = rt_tos2priority(dsfield);
++				priority = priority % AIROHA_NUM_QOS_QUEUES;
++				qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
++					 FIELD_PREP(AIROHA_FOE_QID, priority);
++
++				val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
++						  pse_port) |
++				       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
++				       AIROHA_FOE_IB2_PSE_QOS;
++				/* For downlink traffic consume SRAM memory
++				 * for hw forwarding descriptors queue.
++				 */
++				if (!airoha_is_7581(eth) &&
++				    airoha_is_lan_gdm_dev(dev))
++					val |= AIROHA_FOE_IB2_FAST_PATH;
++				/* GDM3/GDM4 select their external SerDes
++				 * through NBQ.
++				 */
++				if (pse_port == FE_PSE_PORT_GDM3 ||
++				    pse_port == FE_PSE_PORT_GDM4)
++					val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
++							  dev->nbq);
++				if (dsa_port >= 0)
++					val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
++							  dsa_port);
++
++				smac_id = port->id;
+ 			}
+-
+-			port = dev->port;
+-			if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev))
+-				pse_port = port->id == 4 ? FE_PSE_PORT_GDM4
+-							 : port->id;
+-			else
+-				pse_port = 2; /* uplink relies on GDM2
+-					       * loopback
+-					       */
+-
+-			/* For traffic forwarded to DSA devices select QoS
+-			 * channel according to the DSA user port index, rely
+-			 * on port id otherwise.
+-			 */
+-			channel = dsa_port >= 0 ? dsa_port : port->id;
+-			channel = channel % AIROHA_NUM_QOS_CHANNELS;
+-			priority = rt_tos2priority(dsfield);
+-			priority = priority % AIROHA_NUM_QOS_QUEUES;
+-			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+-				 FIELD_PREP(AIROHA_FOE_QID, priority);
+-
+-			val |= FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, pse_port) |
+-			       FIELD_PREP(AIROHA_FOE_IB2_DSCP, dsfield) |
+-			       AIROHA_FOE_IB2_PSE_QOS;
+-			/* For downlink traffic consume SRAM memory for hw
+-			 * forwarding descriptors queue.
+-			 */
+-			if (!airoha_is_7581(eth) && airoha_is_lan_gdm_dev(dev))
+-				val |= AIROHA_FOE_IB2_FAST_PATH;
+-			/* GDM3/GDM4 select their external SerDes through NBQ. */
+-			if (pse_port == FE_PSE_PORT_GDM3 ||
+-			    pse_port == FE_PSE_PORT_GDM4)
+-				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, dev->nbq);
+-			if (dsa_port >= 0)
+-				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
+-						  dsa_port);
+-
+-			smac_id = port->id;
+ 		}
+ 	}
+ 	if (slave_dev)
+@@ -526,6 +628,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 	} else if (dsa_port >= 0) {
+ 		l2->etype = BIT(dsa_port);
+ 		l2->etype |= !data->vlan.num ? BIT(15) : 0;
++	} else if (pon_gem_etype >= 0) {
++		l2->etype = pon_gem_etype;
+ 	} else if (data->pppoe.num) {
+ 		l2->etype = ETH_P_PPP_SES;
+ 	}
+@@ -848,12 +952,12 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(eth->npu);
+-	if (!npu) {
++	if (!npu && !ppe->standalone) {
+ 		err = -ENODEV;
+ 		goto unlock;
+ 	}
+ 
+-	if (!rx_wlan)
++	if (npu && !rx_wlan)
+ 		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash);
+ 
+ 	if (hash < sram_num_entries)
+@@ -1659,7 +1763,7 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 
+-	if (!eth->npu)
++	if (!eth->npu && !ppe->standalone)
+ 		err = airoha_ppe_offload_setup(eth);
+ 	if (!err)
+ 		err = airoha_ppe_flow_offload_cmd(eth, type_data);
+@@ -1832,6 +1936,10 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
+ 
++	ppe->standalone = !airoha_ppe_npu_expected(eth);
++	if (ppe->standalone)
++		airoha_ppe_hw_init(ppe);
++
+ 	return 0;
+ 
+ error_l2_flow_table_destroy:

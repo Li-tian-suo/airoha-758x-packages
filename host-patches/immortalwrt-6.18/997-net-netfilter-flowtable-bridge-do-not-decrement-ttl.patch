@@ -1,0 +1,41 @@
+SPDX-License-Identifier: GPL-2.0-only
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt Airoha Maintainer <dev@openwrt.org>
+Date: Sat, 19 Dec 2026 09:50:00 +0800
+Subject: [PATCH] netfilter: flowtable: do not decrement TTL/hop limit for bridge flows
+
+The bridge-family flowtable (table bridge fw4, flowtable fb) reuses
+nf_flow_offload_ip_hook()/nf_flow_offload_ipv6_hook(), which unconditionally
+call ip_decrease_ttl() / hop_limit--. Packets forwarded at L2 must not be
+modified: with the flowtable enabled, the first packets of every bridged flow
+(before the PPE binds it) left the router with TTL 63 instead of 64, while
+hardware-offloaded and plain bridged packets keep 64.
+
+Skip the decrement when the owning flowtable is of family NFPROTO_BRIDGE.
+
+Signed-off-by: OpenWrt Airoha Maintainer <dev@openwrt.org>
+---
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -421,7 +421,9 @@
+ 				    FIELD_PREP(INET_DSCP_MASK,
+ 					       tuplehash->tuple.dscp));
+ 
+-	ip_decrease_ttl(iph);
++	/* A bridge-family flowtable forwards at L2: never touch TTL. */
++	if (flow_table->type->family != NFPROTO_BRIDGE)
++		ip_decrease_ttl(iph);
+ 	skb_clear_tstamp(skb);
+ 
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+@@ -716,7 +718,9 @@
+ 				    FIELD_PREP(INET_DSCP_MASK,
+ 					       tuplehash->tuple.dscp));
+ 
+-	ip6h->hop_limit--;
++	/* A bridge-family flowtable forwards at L2: never touch hop limit. */
++	if (flow_table->type->family != NFPROTO_BRIDGE)
++		ip6h->hop_limit--;
+ 	skb_clear_tstamp(skb);
+ 
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)

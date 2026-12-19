@@ -1,0 +1,14 @@
+SPDX-License-Identifier: GPL-2.0-only
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 89a03ab..52f1bfe 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -455,7 +455,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 			/* For downlink traffic consume SRAM memory for hw
+ 			 * forwarding descriptors queue.
+ 			 */
+-			if (airoha_is_lan_gdm_dev(dev))
++			if (!airoha_is_7581(eth) && airoha_is_lan_gdm_dev(dev))
+ 				val |= AIROHA_FOE_IB2_FAST_PATH;
+ 			/* GDM3/GDM4 select their external SerDes through NBQ. */
+ 			if (pse_port == FE_PSE_PORT_GDM3 ||

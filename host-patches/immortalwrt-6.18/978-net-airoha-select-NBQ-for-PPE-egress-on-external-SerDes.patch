@@ -1,0 +1,16 @@
+SPDX-License-Identifier: GPL-2.0-only
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 6ea91ff..7702ded 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -411,6 +411,10 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 			 */
+ 			if (airoha_is_lan_gdm_dev(dev))
+ 				val |= AIROHA_FOE_IB2_FAST_PATH;
++			/* GDM3/GDM4 select their external SerDes through NBQ. */
++			if (pse_port == FE_PSE_PORT_GDM3 ||
++			    pse_port == FE_PSE_PORT_GDM4)
++				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, dev->nbq);
+ 			if (dsa_port >= 0)
+ 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
+ 						  dsa_port);

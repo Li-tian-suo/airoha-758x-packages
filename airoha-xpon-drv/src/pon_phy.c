@@ -38,6 +38,7 @@ static const struct airoha_pon_phy_soc airoha_pon_phy_socs[] = {
 		.xfi_ana_base = 0x1fa7a000UL,
 		.xfi_pma_base = 0x1fa7b000UL,
 		.has_xfi = true,
+		.has_758x_pma_pll = true,
 	},
 	{
 		.name = "AN7583",
@@ -46,6 +47,7 @@ static const struct airoha_pon_phy_soc airoha_pon_phy_socs[] = {
 		.xfi_ana_base = 0x1fa7f000UL,
 		.xfi_pma_base = 0x1fa7e000UL,
 		.has_xfi = true,
+		.has_758x_pma_pll = true,
 	},
 	{
 		.name = "AN7552",
@@ -54,6 +56,7 @@ static const struct airoha_pon_phy_soc airoha_pon_phy_socs[] = {
 		.xfi_ana_base = 0UL,
 		.xfi_pma_base = 0UL,
 		.has_xfi = false,
+		.has_758x_pma_pll = false,
 	},
 };
 
@@ -214,7 +217,7 @@ static bool airoha_pon_phy_mode_needs_pll(enum airoha_pon_mode mode)
  */
 static void airoha_pon_phy_pll_set(struct airoha_pon_phy *p, bool enable)
 {
-	if (!p->pon_ana || !p->pon_pma || strcmp(p->soc->name, "AN7581"))
+	if (!p->pon_ana || !p->pon_pma || !p->soc->has_758x_pma_pll)
 		return;
 
 	if (enable) {

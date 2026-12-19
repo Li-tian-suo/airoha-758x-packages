@@ -1,0 +1,83 @@
+SPDX-License-Identifier: GPL-2.0-only
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index a29de4d..9e3a1ff 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -339,6 +339,37 @@ static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
+ 	br->src_mac_lo = get_unaligned_be32(eh->h_source + 2);
+ }
+ 
++static struct net_device *
++airoha_ppe_resolve_bridge_port(struct net_device *netdev,
++			       const struct airoha_flow_data *data)
++{
++	struct net_device_path_ctx ctx = {
++		.dev = netdev,
++	};
++	struct net_device_path_stack stack;
++	struct net_device *slave_dev = NULL;
++	int i;
++
++	if (!netdev || !netif_is_bridge_master(netdev))
++		return NULL;
++
++	memcpy(ctx.daddr, data->eth.h_dest, sizeof(ctx.daddr));
++	rcu_read_lock();
++	if (!dev_fill_forward_path(&ctx, &stack)) {
++		for (i = 0; i < stack.num_paths; i++) {
++			if (stack.path[i].type == DEV_PATH_BRIDGE &&
++			    i + 1 < stack.num_paths && stack.path[i + 1].dev) {
++				slave_dev = (struct net_device *)stack.path[i + 1].dev;
++				dev_hold(slave_dev);
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	return slave_dev;
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+@@ -346,10 +383,16 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					int l4proto, u8 dsfield)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+-	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
++	struct net_device *slave_dev;
+ 	struct airoha_foe_mac_info_common *l2;
++	int wlan_etype = -EINVAL, dsa_port;
+ 	u8 smac_id = 0xf;
+ 
++	slave_dev = airoha_ppe_resolve_bridge_port(netdev, data);
++	if (slave_dev)
++		netdev = slave_dev;
++	dsa_port = airoha_get_dsa_port(&netdev);
++
+ 	memset(hwe, 0, sizeof(*hwe));
+ 
+ 	val = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_BIND) |
+@@ -380,8 +423,11 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 			struct airoha_gdm_port *port;
+ 			u8 pse_port, channel, priority;
+ 
+-			if (!airoha_is_valid_gdm_dev(eth, dev))
++			if (!airoha_is_valid_gdm_dev(eth, dev)) {
++				if (slave_dev)
++					dev_put(slave_dev);
+ 				return -EINVAL;
++			}
+ 
+ 			port = dev->port;
+ 			if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev))
+@@ -422,6 +468,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 			smac_id = port->id;
+ 		}
+ 	}
++	if (slave_dev)
++		dev_put(slave_dev);
+ 
+ 	if (is_multicast_ether_addr(data->eth.h_dest))
+ 		val |= AIROHA_FOE_IB2_MULTICAST;

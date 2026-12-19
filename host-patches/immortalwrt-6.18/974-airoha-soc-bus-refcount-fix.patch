@@ -1,0 +1,33 @@
+SPDX-License-Identifier: GPL-2.0-only
+From: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+Subject: [PATCH] net: airoha: fix soc bus reference counting
+
+The bus registration reference must keep the refcount at one while the
+bus is published; airoha_soc_bus_get() then takes an additional reference.
+Drop the registration reference in unregister before waiting for users.
+
+Signed-off-by: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+---
+
+--- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
++++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
+@@ -206,7 +206,7 @@
+ 		airoha_soc_bus_qdma1_rx_unregister;
+ 
+ 	WRITE_ONCE(airoha_soc_bus_eth, eth);
+-	refcount_set(&airoha_soc_bus_refs, 0);
++	refcount_set(&airoha_soc_bus_refs, 1);
+ 	airoha_soc_bus_registered = true;
+ unlock:
+ 	mutex_unlock(&airoha_soc_bus_lock);
+@@ -236,6 +236,10 @@
+ 		kfree(rx);
+ 	}
+ 
++	/* Drop the registration reference, then wait for outstanding users. */
++	if (refcount_dec_and_test(&airoha_soc_bus_refs))
++		wake_up_all(&airoha_soc_bus_wait);
++
+ 	wait_event(airoha_soc_bus_wait,
+ 		   refcount_read(&airoha_soc_bus_refs) == 0);
+ 

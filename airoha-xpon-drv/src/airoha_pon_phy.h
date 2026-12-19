@@ -3,8 +3,6 @@
  * kmod-airoha-pon-phy -- module-local interface and verified PON PHY
  * register definitions.
  *
- * All offsets below were re-derived from the read-only SDK header
- * private/xpon_phy_10g/inc/en7581_reg.h (line numbers cited per group).
  * Digital registers live in the 8 KiB window at AIROHA_PON_PHY_BASE
  * (0x1faf0000); every access goes through airoha_pon_phy_dig_offset_valid()
  * from the shared airoha_hw_extra.h, which rejects the 0x000..0x0fc hole.
@@ -29,6 +27,7 @@ struct airoha_pon_phy_soc {
 	unsigned long xfi_ana_base;
 	unsigned long xfi_pma_base;
 	bool has_xfi;
+	bool has_758x_pma_pll;
 };
 
 enum airoha_pon_phy_state {

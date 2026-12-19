@@ -1,0 +1,156 @@
+SPDX-License-Identifier: GPL-2.0-only
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt Airoha Maintainer <dev@openwrt.org>
+Date: Fri, 18 Dec 2026 22:45:00 +0800
+Subject: [PATCH] net: airoha: prevent L2 bridge TCP reordering on PPE bind
+
+1. Omit AIROHA_FOE_IB1_BIND_TTL for PPE_PKT_TYPE_BRIDGE entries so L2
+   bridge hardware offloads do not decrement IP TTL / hop limit.
+2. In airoha_qdma_rx_process(), when PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED
+   fires, flush NAPI GRO and synchronously deliver the triggering skb
+   before committing AIROHA_FOE_STATE_BIND into PPE SRAM/DRAM, preventing
+   newly offloaded HW fastpath packets from overtaking buffered slowpath
+   TCP segments.
+
+Signed-off-by: OpenWrt Airoha Maintainer <dev@openwrt.org>
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -755,6 +755,10 @@
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
++u32 airoha_ppe_skb_ingress(struct sk_buff *skb);
++void airoha_ppe_check_ingress(struct airoha_ppe_dev *dev, u32 ingress,
++			      const struct ethhdr *eth, u16 hash,
++			      bool rx_wlan);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -379,7 +379,7 @@
+ }
+ 
+ static void airoha_ppe_foe_set_bridge_addrs(struct airoha_foe_bridge *br,
+-					    struct ethhdr *eh)
++					    const struct ethhdr *eh)
+ {
+ 	br->dest_mac_hi = get_unaligned_be32(eh->h_dest);
+ 	br->dest_mac_lo = get_unaligned_be16(eh->h_dest + 4);
+@@ -438,8 +438,9 @@
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_UDP, l4proto == IPPROTO_UDP) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, data->vlan.num) |
+ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, data->vlan.num) |
+-	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num) |
+-	      AIROHA_FOE_IB1_BIND_TTL;
++	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num);
++	if (type != PPE_PKT_TYPE_BRIDGE)
++		val |= AIROHA_FOE_IB1_BIND_TTL;
+ 	hwe->ib1 = val;
+ 
+ 	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);
+@@ -1064,7 +1065,7 @@
+ 	return 0;
+ }
+ 
+-static u32 airoha_ppe_foe_ingress(struct sk_buff *skb)
++u32 airoha_ppe_skb_ingress(struct sk_buff *skb)
+ {
+ 	struct net_device *ndev = skb->dev;
+ #if IS_ENABLED(CONFIG_NET_DSA)
+@@ -1117,8 +1118,8 @@
+ 	return false;
+ }
+ 
+-static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+-					struct sk_buff *skb,
++static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe, u32 ingress,
++					const struct ethhdr *eth,
+ 					u32 hash, bool rx_wlan)
+ {
+ 	struct airoha_flow_table_entry *e;
+@@ -1126,7 +1127,7 @@
+ 	struct airoha_foe_entry *hwe;
+ 	bool commit_done = false;
+ 	struct hlist_node *n;
+-	u32 index, state, ingress = airoha_ppe_foe_ingress(skb);
++	u32 index, state;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+@@ -1173,7 +1174,7 @@
+ 		goto unlock;
+ 
+ l2_lookup:
+-	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
++	airoha_ppe_foe_set_bridge_addrs(&br, eth);
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+ 	if (e && !airoha_ppe_foe_l2_claim(ppe, e, ingress))
+@@ -1763,8 +1764,9 @@
+ 	return err;
+ }
+ 
+-void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, bool rx_wlan)
++void airoha_ppe_check_ingress(struct airoha_ppe_dev *dev, u32 ingress,
++			      const struct ethhdr *eth, u16 hash,
++			      bool rx_wlan)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+@@ -1779,7 +1781,14 @@
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
++	airoha_ppe_foe_insert_entry(ppe, ingress, eth, hash, rx_wlan);
++}
++
++void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			  u16 hash, bool rx_wlan)
++{
++	airoha_ppe_check_ingress(dev, airoha_ppe_skb_ingress(skb),
++				 eth_hdr(skb), hash, rx_wlan);
+ }
+ 
+ void airoha_ppe_init_upd_mem_port(struct airoha_eth *eth, int port_id,
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -13,6 +13,7 @@
+ #include <linux/pcs/pcs.h>
+ #include <linux/u64_stats_sync.h>
+ #include <net/dst_metadata.h>
++#include <net/gro.h>
+ #include <net/ip6_checksum.h>
+ #include <net/page_pool/helpers.h>
+ #include <net/pkt_cls.h>
+@@ -1001,9 +1002,24 @@
+ 				     PKT_HASH_TYPE_L4);
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+-		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     false);
++		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED) {
++			struct sk_buff *skb = q->skb;
++			u32 ingress = airoha_ppe_skb_ingress(skb);
++			struct ethhdr eth_hdr_copy = *eth_hdr(skb);
++
++			q->skb = NULL;
++			done++;
++			/*
++			 * Flush earlier GRO segments and deliver this frame
++			 * before committing PPE STATE_BIND so HW fastpath
++			 * cannot overtake queued slowpath TCP segments.
++			 */
++			napi_gro_flush(&q->napi, false);
++			netif_receive_skb(skb);
++			airoha_ppe_check_ingress(&eth->ppe->dev, ingress,
++						 &eth_hdr_copy, hash, false);
++			continue;
++		}
+ 
+ 		done++;
+ 		napi_gro_receive(&q->napi, q->skb);

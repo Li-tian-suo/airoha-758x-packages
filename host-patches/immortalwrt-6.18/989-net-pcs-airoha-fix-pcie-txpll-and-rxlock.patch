@@ -1,0 +1,277 @@
+SPDX-License-Identifier: GPL-2.0-only
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt Airoha Maintainer <dev@openwrt.org>
+Date: Fri, 18 Dec 2026 22:30:00 +0800
+Subject: [PATCH] net: pcs: airoha: fix PCIe 2L TXPLL fields, PMA1 PLL mirror and rxlock
+
+Fix three bugs breaking AN7581 PCIe SerDes (&pcie_pcs 1) USXGMII link-up:
+1. an7581_pcs_pcie0_fields and an7581_pcs_pcie1_fields mapped
+   AN7581_PCS_TXPLL_TCL_LPF_EN to non-2L AIROHA_PCS_ANA_PXP_TXPLL_TCL_LPF_EN
+   (overwriting 2L_TXPLL_SDM_OUT) and mapped AN7581_PCS_TXPLL_TCL_AMP_EN to
+   the LPF_EN bit, leaving 2L TXPLL TCL amplifier disabled.
+2. Mirror JCPLL/TXPLL PMA force writes onto pcs_pma[index] and ensure
+   pcs_pma[0] LCPLL/PMA resets are released when only lane 1 is used.
+   Clear CSR_2L_PXP_TX1_MULTLANE_EN for independent Ethernet lane use.
+3. Wire .rxlock_workaround = an7581_pcs_rxlock_workaround on an7581_pcs_pcie.
+
+Signed-off-by: OpenWrt Airoha Maintainer <dev@openwrt.org>
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -853,6 +853,8 @@
+ #define AIROHA_PCS_ANA_PXP_2L_TX1_CKLDO_EN	0xe8
+ #define   AIROHA_PCS_ANA_2L_TX1_DMEDGEGEN_EN	BIT(24)
+ #define   AIROHA_PCS_ANA_2L_TX1_CKLDO_EN	BIT(0)
++#define AIROHA_PCS_ANA_PXP_2L_TX1_MULTLANE	0xec
++#define   AIROHA_PCS_ANA_2L_TX1_MULTLANE_EN	BIT(0)
+ #define AIROHA_PCS_ANA_PXP_2L_RX0_BUSBIT_SEL	0xf4
+ #define   AIROHA_PCS_ANA_2L_RX0_PHY_CK_SEL_FORCE BIT(24)
+ #define   AIROHA_PCS_ANA_2L_RX0_PHY_CK_SEL	BIT(16)
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -1481,6 +1481,7 @@
+ 	.alloc_regmap_fields = an7581_pcs_pcie_alloc_regmap_fields,
+ 	.bringup = an7581_pcs_bringup,
+ 	.link_up = an7581_pcs_phya_link_up,
++	.rxlock_workaround = an7581_pcs_rxlock_workaround,
+ };
+ 
+ static const struct airoha_pcs_match_data an7581_pcs_usb = {
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -442,8 +442,8 @@
+ 	[AN7581_PCS_TXPLL_TCL_AMP_GAIN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_SDM_OUT, 24, 26),
+ 	[AN7581_PCS_TXPLL_TCL_AMP_VREF] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_AMP_VREF, 0, 4),
+ 	[AN7581_PCS_TXPLL_TCL_LPF_BW] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_LPF_BW, 0, 2),
+-	[AN7581_PCS_TXPLL_TCL_LPF_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_TXPLL_TCL_LPF_EN, 0, 0),
+-	[AN7581_PCS_TXPLL_TCL_AMP_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_AMP_VREF, 24, 24),
++	[AN7581_PCS_TXPLL_TCL_LPF_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_AMP_VREF, 24, 24),
++	[AN7581_PCS_TXPLL_TCL_AMP_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_SDM_OUT, 16, 16),
+ 
+ 	[AN7581_PCS_TX_DMEDGEGEN_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TX0_CKLDO_EN, 24, 24),
+ 	[AN7581_PCS_TX_CKLDO_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TX0_CKLDO_EN, 0, 0),
+@@ -608,8 +608,8 @@
+ 	[AN7581_PCS_TXPLL_TCL_AMP_GAIN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_SDM_OUT, 24, 26),
+ 	[AN7581_PCS_TXPLL_TCL_AMP_VREF] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_AMP_VREF, 0, 4),
+ 	[AN7581_PCS_TXPLL_TCL_LPF_BW] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_LPF_BW, 0, 2),
+-	[AN7581_PCS_TXPLL_TCL_LPF_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_TXPLL_TCL_LPF_EN, 0, 0),
+-	[AN7581_PCS_TXPLL_TCL_AMP_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_AMP_VREF, 24, 24),
++	[AN7581_PCS_TXPLL_TCL_LPF_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_TCL_AMP_VREF, 24, 24),
++	[AN7581_PCS_TXPLL_TCL_AMP_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TXPLL_SDM_OUT, 16, 16),
+ 
+ 	[AN7581_PCS_TX_DMEDGEGEN_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TX1_CKLDO_EN, 24, 24),
+ 	[AN7581_PCS_TX_CKLDO_EN] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_TX1_CKLDO_EN, 0, 0),
+@@ -670,11 +670,30 @@
+ 	[AN7581_PCS_CDR_PR_INJ_FORCE_OFF] = REG_FIELD(AIROHA_PCS_ANA_PXP_2L_CDR1_PR_INJ_MODE, 24, 24),
+ };
+ 
++static void an7581_pcs_pma_pll_update_bits(struct airoha_pcs_priv *priv,
++					   int index, unsigned int reg,
++					   unsigned int mask, unsigned int val)
++{
++	regmap_update_bits(priv->pcs_pma[0], reg, mask, val);
++	if (index && priv->data->port_type == AIROHA_PCS_PCIE &&
++	    priv->pcs_pma[index])
++		regmap_update_bits(priv->pcs_pma[index], reg, mask, val);
++}
++
++static void an7581_pcs_pma_pll_set_bits(struct airoha_pcs_priv *priv,
++					int index, unsigned int reg,
++					unsigned int bits)
++{
++	regmap_set_bits(priv->pcs_pma[0], reg, bits);
++	if (index && priv->data->port_type == AIROHA_PCS_PCIE &&
++	    priv->pcs_pma[index])
++		regmap_set_bits(priv->pcs_pma[index], reg, bits);
++}
++
+ static void an7581_pcs_jcpll_bringup(struct airoha_pcs_priv *priv,
+ 				     int index, phy_interface_t interface)
+ {
+ 	struct regmap_field **pcs_ana_fields = priv->pcs_ana_fields[index];
+-	struct regmap *pcs_pma;
+ 	u32 kband_vref;
+ 
+ 	switch (interface) {
+@@ -691,15 +710,6 @@
+ 		return;
+ 	}
+ 
+-	/* This comment only apply to Serdes PCIe that expose
+-	 * 2 PCS.
+-	 *
+-	 * The Serdes PCIe expose 2 PCS but always require
+-	 * the PMA for the first PCS to be configured
+-	 * for correct functionality for JCPLL.
+-	 */
+-	pcs_pma = priv->pcs_pma[0];
+-
+ 	/* Setup LDO */
+ 	usleep_range(200, 300);
+ 
+@@ -712,10 +722,11 @@
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_JCPLL_PLL_RSTB], 0x1);
+ 
+ 	/* Enable PLL force selection and Force Disable */
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_CKOUT_EN,
+-			   AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_EN |
+-			   AIROHA_PCS_PMA_FORCE_DA_JCPLL_EN,
+-			   AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_EN);
++	an7581_pcs_pma_pll_update_bits(priv, index,
++				       AIROHA_PCS_PMA_PXP_JCPLL_CKOUT_EN,
++				       AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_EN |
++				       AIROHA_PCS_PMA_FORCE_DA_JCPLL_EN,
++				       AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_EN);
+ 
+ 	/* Setup SDM */
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_JCPLL_SDM_DI_LS],
+@@ -759,12 +770,13 @@
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_JCPLL_VCO_TCLVAR], 0x3);
+ 
+ 	/* Setup PCW */
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_PCW,
+-			   AIROHA_PCS_PMA_FORCE_DA_JCPLL_SDM_PCW,
+-			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_JCPLL_SDM_PCW, 0x25800000));
+-
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_RX_FE_VOS,
+-			AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_SDM_PCW);
++	an7581_pcs_pma_pll_update_bits(priv, index,
++				       AIROHA_PCS_PMA_PXP_JCPLL_SDM_PCW,
++				       AIROHA_PCS_PMA_FORCE_DA_JCPLL_SDM_PCW,
++				       FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_JCPLL_SDM_PCW, 0x25800000));
++
++	an7581_pcs_pma_pll_set_bits(priv, index, AIROHA_PCS_PMA_PXP_RX_FE_VOS,
++				    AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_SDM_PCW);
+ 
+ 	/* Setup DIV */
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_JCPLL_POSTDIV_D5], 0x0);
+@@ -796,13 +808,13 @@
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_JCPLL_TCL_LPF_EN], 0x1);
+ 
+ 	/* Enable PLL */
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_CKOUT_EN,
+-			AIROHA_PCS_PMA_FORCE_DA_JCPLL_EN);
++	an7581_pcs_pma_pll_set_bits(priv, index, AIROHA_PCS_PMA_PXP_JCPLL_CKOUT_EN,
++				    AIROHA_PCS_PMA_FORCE_DA_JCPLL_EN);
+ 
+ 	/* Enale PLL Output */
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_CKOUT_EN,
+-			AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_CKOUT_EN |
+-			AIROHA_PCS_PMA_FORCE_DA_JCPLL_CKOUT_EN);
++	an7581_pcs_pma_pll_set_bits(priv, index, AIROHA_PCS_PMA_PXP_JCPLL_CKOUT_EN,
++				    AIROHA_PCS_PMA_FORCE_SEL_DA_JCPLL_CKOUT_EN |
++				    AIROHA_PCS_PMA_FORCE_DA_JCPLL_CKOUT_EN);
+ }
+ 
+ static void an7581_pcs_txpll_bringup(struct airoha_pcs_priv *priv,
+@@ -810,7 +822,6 @@
+ {
+ 	struct regmap_field **pcs_ana_fields = priv->pcs_ana_fields[index];
+ 	u32 lpf_chp_ibias, lpf_bp, lpf_bwr, lpf_bwc;
+-	struct regmap *pcs_pma;
+ 	u32 tcl_amp_vref;
+ 	bool sdm_hren;
+ 	u32 vco_cfix;
+@@ -857,15 +868,6 @@
+ 		return;
+ 	}
+ 
+-	/* This comment only apply to Serdes PCIe that expose
+-	 * 2 PCS.
+-	 *
+-	 * The Serdes PCIe expose 2 PCS but always require
+-	 * the PMA for the first PCS to be configured
+-	 * for correct functionality for TXPLL.
+-	 */
+-	pcs_pma = priv->pcs_pma[0];
+-
+ 	/* Setup VCO LDO Output */
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_LDO_VCO_OUT], 0x1);
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_LDO_OUT], 0x1);
+@@ -878,10 +880,11 @@
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_REFIN_INTERNAL], 0x1);
+ 
+ 	/* Enable PLL force selection and Force Disable */
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TXPLL_CKOUT_EN,
+-			   AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_EN |
+-			   AIROHA_PCS_PMA_FORCE_DA_TXPLL_EN,
+-			   AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_EN);
++	an7581_pcs_pma_pll_update_bits(priv, index,
++				       AIROHA_PCS_PMA_PXP_TXPLL_CKOUT_EN,
++				       AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_EN |
++				       AIROHA_PCS_PMA_FORCE_DA_TXPLL_EN,
++				       AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_EN);
+ 
+ 	/* Setup SDM */
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_SDM_MODE], 0x0);
+@@ -921,11 +924,13 @@
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_VCO_HALFLSB_EN], 0x1);
+ 
+ 	/* Setup PCW */
+-	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TXPLL_SDM_PCW,
+-			   AIROHA_PCS_PMA_FORCE_DA_TXPLL_SDM_PCW, pcw);
+-
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_IDAC,
+-			AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_SDM_PCW);
++	an7581_pcs_pma_pll_update_bits(priv, index,
++				       AIROHA_PCS_PMA_PXP_TXPLL_SDM_PCW,
++				       AIROHA_PCS_PMA_FORCE_DA_TXPLL_SDM_PCW,
++				       pcw);
++
++	an7581_pcs_pma_pll_set_bits(priv, index, AIROHA_PCS_PMA_PXP_CDR_PR_IDAC,
++				    AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_SDM_PCW);
+ 
+ 	/* Setup KBand */
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_KBAND_CODE], 0xe4);
+@@ -955,13 +960,13 @@
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_TXPLL_TCL_AMP_EN], 0x1);
+ 
+ 	/* Enable PLL */
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TXPLL_CKOUT_EN,
+-			AIROHA_PCS_PMA_FORCE_DA_TXPLL_EN);
++	an7581_pcs_pma_pll_set_bits(priv, index, AIROHA_PCS_PMA_PXP_TXPLL_CKOUT_EN,
++				    AIROHA_PCS_PMA_FORCE_DA_TXPLL_EN);
+ 
+ 	/* Enale PLL Output */
+-	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TXPLL_CKOUT_EN,
+-			AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_CKOUT_EN |
+-			AIROHA_PCS_PMA_FORCE_DA_TXPLL_CKOUT_EN);
++	an7581_pcs_pma_pll_set_bits(priv, index, AIROHA_PCS_PMA_PXP_TXPLL_CKOUT_EN,
++				    AIROHA_PCS_PMA_FORCE_SEL_DA_TXPLL_CKOUT_EN |
++				    AIROHA_PCS_PMA_FORCE_DA_TXPLL_CKOUT_EN);
+ }
+ 
+ static void an7581_pcs_tx_bringup(struct airoha_pcs_priv *priv,
+@@ -1866,6 +1871,20 @@
+ 			AIROHA_PCS_PMA_SW_RX_RST_N |
+ 			AIROHA_PCS_PMA_SW_RX_FIFO_RST_N);
+ 
++	if (index && priv->data->port_type == AIROHA_PCS_PCIE &&
++	    priv->pcs_pma[0]) {
++		regmap_set_bits(priv->pcs_pma[0],
++				AIROHA_PCS_PMA_SS_LCPLL_PWCTL_SETTING_1,
++				AIROHA_PCS_PMA_LCPLL_MAN_PWDB);
++		regmap_set_bits(priv->pcs_pma[0],
++				AIROHA_PCS_PMA_SS_LCPLL_PWCTL_SETTING_0,
++				AIROHA_PCS_PMA_SW_LCPLL_EN);
++		regmap_set_bits(priv->pcs_pma[0], AIROHA_PCS_PMA_SW_RST_SET,
++				AIROHA_PCS_PMA_SW_REF_RST_N |
++				AIROHA_PCS_PMA_SW_ALLPCS_RST_N |
++				AIROHA_PCS_PMA_SW_PMA_RST_N);
++	}
++
+ 	usleep_range(5000, 7000);
+ 
+ 	an7581_pcs_cdr_reset(priv, index, interface, false);
+@@ -1922,6 +1941,11 @@
+ 		       phy_interface_t interface)
+ {
+ 	struct regmap_field **pcs_ana_fields = priv->pcs_ana_fields[index];
++
++	/* Disable 2-lane PCIe TX1 aggregation when used as Ethernet PCS */
++	if (priv->data->port_type == AIROHA_PCS_PCIE)
++		regmap_clear_bits(priv->pcs_ana, AIROHA_PCS_ANA_PXP_2L_TX1_MULTLANE,
++				  AIROHA_PCS_ANA_2L_TX1_MULTLANE_EN);
+ 
+ 	/* Enable Analog Common Lane */
+ 	regmap_field_write(pcs_ana_fields[AN7581_PCS_CMN_EN], 0x1);
