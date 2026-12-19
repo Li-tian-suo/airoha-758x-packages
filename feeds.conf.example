@@ -6,3 +6,4 @@ src-link airoha /absolute/path/to/airoha-packages
 # src-link fttr /absolute/path/to/openwrt-fttr
 # Or replace with your published Git URL:
 # src-git airoha https://example.invalid/airoha-packages.git
+src-git airoha_wfo https://github.com/crysister/airoha-758x-wfo.git
