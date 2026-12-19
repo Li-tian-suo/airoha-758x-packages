@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Runtime FTTR capability state written by /etc/init.d/airoha-fttr-detect
+# (script /usr/libexec/airoha-fttr-detect). The menu entry for
+# admin/network/airoha-fttr depends on capability.has_fttr_olt=1.
+
+config capability 'capability'
+	option has_fttr_olt '0'
+	option has_fttr_capability '0'
+	option detection_ok '0'
+	option reason 'detection has not run yet'

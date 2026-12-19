@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Configuration for luci-app-airoha-multiwan:
+#   - global: tracking & 1D-TCN congestion engine settings
+#   - binding: source-MAC to WAN steering (uses ctmark 0x00ff0000, isolated
+#     from kmod-airoha-dpi 0xff000000)
+
+config global 'global'
+	option enabled '0'
+	option track_interval '5'
+	option tcn_enabled '0'
+	option probe_ip '223.5.5.5'
+	option probe_port '443'

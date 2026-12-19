@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Airoha IFC / DPI / QDMA QoS v2 LuCI rpcd/ucode backend.
+// Wraps the airoha-soc-ctl --json contract (docs/COMMON_CONTRACT.md).
+
+'use strict';
+
+import { popen, access, readfile, writefile, mkdir, stat } from 'fs';
+import { cursor } from 'uci';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+const DPI_DIR = '/etc/airoha-qos-v2';
+const DPI_FILE = DPI_DIR + '/dpi.json';
+const DPI_PROC = '/proc/net/airoha_dpi';
+const DPI_APPLY = '/usr/libexec/airoha-qos-v2-dpi-apply';
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_cli(args) {
+	const cli = cli_path();
+
+	if (!cli)
+		return { ok: false, missing: true, error: 'airoha-soc-ctl is not installed' };
+
+	const argv = [shq(cli), '--json'];
+
+	for (let a in args)
+		push(argv, shq(a));
+
+	let fd = null, out = '', rc = null;
+
+	try {
+		fd = popen(join(' ', argv) + ' 2>&1', 'r');
+		if (!fd)
+			return { ok: false, error: 'failed to start airoha-soc-ctl' };
+		out = fd.read('all') ?? '';
+		rc = fd.close();
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to run airoha-soc-ctl' };
+	}
+
+	let data = null;
+
+	try {
+		data = json(out);
+	}
+	catch (e) {
+		data = null;
+	}
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false || rc != 0)
+			return {
+				ok: false,
+				error: '' + (data.error ?? sprintf('airoha-soc-ctl exited with status %d', rc))
+			};
+		return { ok: true, data: data };
+	}
+
+	if (rc != 0) {
+		const msg = trim(out);
+		return { ok: false, error: length(msg) ? msg : sprintf('airoha-soc-ctl exited with status %d', rc) };
+	}
+
+	return { ok: false, error: 'airoha-soc-ctl returned invalid JSON' };
+}
+
+function cli_result(data, extra) {
+	const out = {};
+
+	if (extra != null)
+		for (let k, v in extra)
+			out[k] = v;
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false)
+			return { ok: false, error: '' + (data.error ?? 'CLI reported failure') };
+		for (let k, v in data)
+			if (k != 'ok')
+				out[k] = v;
+	}
+
+	out.ok = true;
+	return out;
+}
+
+function as_string(v) {
+	if (v == null) return null;
+	if (type(v) == 'string') return length(v) ? v : null;
+	if (type(v) == 'int' || type(v) == 'double') return '' + v;
+	if (type(v) == 'bool') return v ? 'true' : 'false';
+	return null;
+}
+
+function as_number(v) {
+	if (v == null) return null;
+	if (type(v) == 'int' || type(v) == 'double') return v;
+	if (type(v) == 'string' && length(v) && match(v, /^-?[0-9]+(\.[0-9]+)?$/))
+		return +v;
+	return null;
+}
+
+function as_int(v) {
+	const n = as_number(v);
+	return n == null ? null : int(n);
+}
+
+function as_bool(v) {
+	if (v == null) return null;
+	if (type(v) == 'bool') return v;
+	if (type(v) == 'int' || type(v) == 'double') return v != 0;
+	if (type(v) == 'string') {
+		const s = lc(trim(v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on' || s == 'up' ||
+		    s == 'online' || s == 'enabled' || s == 'ok' || s == 'active')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off' || s == 'down' ||
+		    s == 'offline' || s == 'disabled' || s == 'error' || s == 'inactive')
+			return false;
+	}
+	return null;
+}
+
+function pick(obj, names) {
+	if (type(obj) != 'object' || obj == null) return null;
+	for (let k in names) {
+		const v = obj[k];
+		if (v != null) return v;
+	}
+	return null;
+}
+
+function array_of(data, names) {
+	if (type(data) == 'array') return data;
+	if (type(data) == 'object' && data != null) {
+		for (let k in names) {
+			const v = data[k];
+			if (type(v) == 'array') return v;
+		}
+	}
+	return null;
+}
+
+function norm_caps(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		chip: as_string(pick(data, ['chip_family', 'chip', 'chip_name', 'family'])),
+		revision: as_number(pick(data, ['chip_revision', 'revision', 'rev'])),
+		harts: as_number(pick(data, ['hart_count', 'harts', 'npu_harts'])),
+		ppe2: as_bool(pick(data, ['has_ppe2', 'ppe2_present', 'ppe2'])),
+		fttr_olt: as_bool(pick(data, ['has_fttr_olt', 'fttr_olt', 'fttr'])),
+		driver_abi: as_number(pick(data, ['driver_abi', 'abi', 'abi_version']))
+	};
+}
+
+function norm_counters(data) {
+	const arr = array_of(data, ['counters', 'ifc', 'records', 'items', 'entries']);
+	if (arr == null) return null;
+
+	const out = [];
+
+	for (let i, r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+
+		let slot = as_int(pick(r, ['slot', 'id', 'index']));
+		if (slot == null) slot = i;
+		if (slot < 0 || slot > 63) continue;
+
+		push(out, {
+			slot: slot,
+			packets: as_number(pick(r, ['packets', 'pkts'])),
+			bytes: as_number(pick(r, ['bytes'])),
+			hits: as_number(pick(r, ['hits', 'hit'])),
+			active: as_bool(pick(r, ['active', 'enabled']))
+		});
+	}
+
+	return out;
+}
+
+function norm_queue_record(r, def_channel, def_queue) {
+	return {
+		channel: as_int(pick(r, ['channel', 'ch'])) ?? def_channel,
+		queue: as_int(pick(r, ['queue', 'q'])) ?? def_queue,
+		weight: as_int(pick(r, ['weight', 'wrr_weight'])),
+		shaper_bps: as_number(pick(r, ['shaper_bps', 'shaper', 'rate_bps', 'rate'])),
+		packets: as_number(pick(r, ['packets', 'pkts'])),
+		bytes: as_number(pick(r, ['bytes'])),
+		active: as_bool(pick(r, ['active', 'enabled', 'used']))
+	};
+}
+
+function norm_queues(data) {
+	const arr = array_of(data, ['queues', 'qdma', 'records', 'items', 'entries']);
+	if (arr == null) return null;
+
+	const out = [];
+	const flat = (length(arr) == 256);
+
+	for (let i, r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+
+		const nested = array_of(r, ['queues', 'q']);
+
+		if (nested != null) {
+			const ch = as_int(pick(r, ['channel', 'ch']));
+			for (let j, q in nested) {
+				if (type(q) != 'object' || q == null) continue;
+				push(out, norm_queue_record(q, ch != null ? ch : i, j));
+			}
+		}
+		else {
+			push(out, norm_queue_record(r, flat ? int(i / 8) : null, flat ? (i % 8) : null));
+		}
+	}
+
+	return out;
+}
+
+function read_proc_dpi() {
+	const map = {};
+	const raw = readfile(DPI_PROC);
+	if (raw == null)
+		return { available: false, stats: map };
+
+	for (let line in split(raw, '\n')) {
+		const m = match(line, /id=([0-9]+)[ \t]+pattern=([^ \t]+)[ \t]+packets=([0-9]+)[ \t]+bytes=([0-9]+)/);
+		if (m) {
+			map[m[2]] = {
+				app_id: int(m[1]),
+				packets: +m[3],
+				bytes: +m[4]
+			};
+		}
+	}
+	return { available: true, stats: map };
+}
+
+function norm_dpi_list(data) {
+	const arr = array_of(data, ['rules', 'dpi', 'items', 'entries']);
+	if (arr == null) return [];
+
+	const out = [];
+
+	for (let r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+		const app = as_string(pick(r, ['app', 'app_name', 'name']));
+		if (app == null) continue;
+		push(out, {
+			app: app,
+			app_id: as_int(pick(r, ['app_id', 'id'])),
+			rate_kbps: as_int(pick(r, ['rate_kbps', 'rate', 'kbps'])),
+			dscp: as_int(pick(r, ['dscp']))
+		});
+	}
+
+	return out;
+}
+
+function load_dpi() {
+	try {
+		const proc_info = read_proc_dpi();
+		let list = [];
+
+		if (access(DPI_FILE, 'f')) {
+			const raw = readfile(DPI_FILE);
+			if (raw && length(trim(raw)))
+				list = norm_dpi_list(json(raw));
+		}
+
+		for (let i = 0; i < length(list); i++) {
+			const st = proc_info.stats[list[i].app];
+			if (st) {
+				list[i].app_id = st.app_id;
+				list[i].packets = st.packets;
+				list[i].bytes = st.bytes;
+				list[i].active = true;
+			} else {
+				list[i].packets = 0;
+				list[i].bytes = 0;
+				list[i].active = false;
+			}
+		}
+
+		return { ok: true, kernel_dpi: proc_info.available, data: list };
+	}
+	catch (e) {
+		return { ok: false, error: 'stored DPI rule list is unreadable', data: [] };
+	}
+}
+
+function save_dpi(list) {
+	try {
+		if (stat(DPI_DIR) == null)
+			mkdir(DPI_DIR, 493);
+		writefile(DPI_FILE, sprintf('%J\n', list));
+		return { ok: true };
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to persist the DPI rule list' };
+	}
+}
+
+function wrap_run(args, norm) {
+	const r = run_cli(args);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	let d = null;
+
+	try {
+		d = norm(r.data);
+	}
+	catch (e) {
+		d = null;
+	}
+
+	if (d == null)
+		return { ok: false, error: 'unexpected response from airoha-soc-ctl' };
+
+	return { ok: true, data: d };
+}
+
+function overview() {
+	const res = { cli: cli_path() };
+
+	res.dpi = load_dpi();
+
+	if (!res.cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	res.caps = wrap_run(['caps'], norm_caps);
+	res.ifc = wrap_run(['ifc', 'counters'], norm_counters);
+	res.qdma = wrap_run(['qdma', 'queues'], norm_queues);
+
+	return res;
+}
+
+function valid_app(app) {
+	if (type(app) != 'string') return null;
+	const s = trim(app);
+	if (length(s) < 1 || length(s) > 32) return null;
+	if (!match(s, /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/)) return null;
+	return s;
+}
+
+function next_dpi_app_id(list, app) {
+	const used = {};
+	for (let r in list) {
+		if (r.app == app && r.app_id != null && r.app_id >= 1 && r.app_id <= 255)
+			return r.app_id;
+		if (r.app_id != null && r.app_id >= 1 && r.app_id <= 255)
+			used[r.app_id] = true;
+	}
+	for (let id = 1; id <= 255; id++) {
+		if (!used[id])
+			return id;
+	}
+	return 1;
+}
+
+function run_dpi_apply() {
+	if (access(DPI_APPLY, 'x'))
+		system([DPI_APPLY, 'apply']);
+}
+
+function set_dpi(req) {
+	const app = valid_app(req.args?.app);
+	const rate = as_int(req.args?.rate);
+	const dscp = as_int(req.args?.dscp);
+
+	if (app == null)
+		return { ok: false, error: 'app must be 1 to 32 characters of [A-Za-z0-9_.+-]' };
+	if (rate == null || rate < 1 || rate > 10000000)
+		return { ok: false, error: 'rate must be an integer between 1 and 10000000 KBPS' };
+	if (dscp == null || dscp < 0 || dscp > 63)
+		return { ok: false, error: 'dscp must be an integer between 0 and 63' };
+
+	const r = run_cli(['qos', 'set-dpi', '--app', app, '--rate', '' + rate, '--dscp', '' + dscp]);
+	const proc_avail = access(DPI_PROC, 'w');
+
+	if (!r.ok && !proc_avail)
+		return { ok: false, error: r.error };
+
+	const loaded = load_dpi();
+	const list = loaded.ok ? loaded.data : [];
+	const aid = next_dpi_app_id(list, app);
+	const clean = [];
+	let replaced = false;
+
+	for (let i = 0; i < length(list); i++) {
+		if (list[i].app == app) {
+			push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp });
+			replaced = true;
+		} else {
+			push(clean, { app: list[i].app, app_id: list[i].app_id ?? next_dpi_app_id(clean, list[i].app), rate_kbps: list[i].rate_kbps, dscp: list[i].dscp });
+		}
+	}
+	if (!replaced)
+		push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp });
+
+	const res = r.ok ? cli_result(r.data, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp, kernel_dpi: proc_avail })
+			 : { ok: true, app: app, app_id: aid, rate_kbps: rate, dscp: dscp, kernel_dpi: proc_avail };
+
+	const saved = save_dpi(clean);
+	if (!saved.ok)
+		res.warning = saved.error;
+	else
+		run_dpi_apply();
+
+	return res;
+}
+
+function del_dpi(req) {
+	const app = valid_app(req.args?.app);
+
+	if (app == null)
+		return { ok: false, error: 'app must be 1 to 32 characters of [A-Za-z0-9_.+-]' };
+
+	const r = run_cli(['qos', 'del-dpi', '--app', app]);
+	const proc_avail = access(DPI_PROC, 'w');
+
+	if (!r.ok && !proc_avail)
+		return { ok: false, error: r.error };
+
+	const loaded = load_dpi();
+	const list = loaded.ok ? loaded.data : [];
+	const kept = [];
+
+	for (let i = 0; i < length(list); i++) {
+		if (list[i].app != app)
+			push(kept, { app: list[i].app, app_id: list[i].app_id, rate_kbps: list[i].rate_kbps, dscp: list[i].dscp });
+	}
+
+	const res = r.ok ? cli_result(r.data, { app: app, kernel_dpi: proc_avail })
+			 : { ok: true, app: app, kernel_dpi: proc_avail };
+
+	const saved = save_dpi(kept);
+	if (!saved.ok)
+		res.warning = saved.error;
+	else
+		run_dpi_apply();
+
+	return res;
+}
+
+function persist_qos_section(kind, channel, queue, field, value) {
+	try {
+		const u = cursor();
+		u.load('airoha_qos_v2');
+		const sec = kind + '_c' + channel + '_q' + queue;
+		u.set('airoha_qos_v2', sec, kind);
+		u.set('airoha_qos_v2', sec, 'channel', '' + channel);
+		u.set('airoha_qos_v2', sec, 'queue', '' + queue);
+		u.set('airoha_qos_v2', sec, field, '' + value);
+		u.commit('airoha_qos_v2');
+	}
+	catch (e) {}
+}
+
+function set_wrr(req) {
+	const channel = as_int(req.args?.channel);
+	const queue = as_int(req.args?.queue);
+	const weight = as_int(req.args?.weight);
+
+	if (channel == null || channel < 0 || channel > 31)
+		return { ok: false, error: 'channel must be an integer between 0 and 31' };
+	if (queue == null || queue < 0 || queue > 7)
+		return { ok: false, error: 'queue must be an integer between 0 and 7' };
+	if (weight == null || weight < 0 || weight > 65535)
+		return { ok: false, error: 'weight must be an integer between 0 and 65535' };
+
+	const r = run_cli(['qos', 'set-wrr', '--channel', '' + channel, '--queue', '' + queue, '--weight', '' + weight]);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	persist_qos_section('wrr', channel, queue, 'weight', weight);
+	return cli_result(r.data, { channel: channel, queue: queue, weight: weight });
+}
+
+function set_shaper(req) {
+	const channel = as_int(req.args?.channel);
+	const queue = as_int(req.args?.queue);
+	const rate = as_int(req.args?.rate);
+
+	if (channel == null || channel < 0 || channel > 31)
+		return { ok: false, error: 'channel must be an integer between 0 and 31' };
+	if (queue == null || queue < 0 || queue > 7)
+		return { ok: false, error: 'queue must be an integer between 0 and 7' };
+	if (rate == null || rate < 0 || rate > 100000000000)
+		return { ok: false, error: 'rate must be an integer between 0 and 100000000000 BPS' };
+
+	const r = run_cli(['qos', 'set-shaper', '--channel', '' + channel, '--queue', '' + queue, '--rate', '' + rate]);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	persist_qos_section('shaper', channel, queue, 'rate', rate);
+	return cli_result(r.data, { channel: channel, queue: queue, rate_bps: rate });
+}
+
+return {
+	'luci.airoha-qos-v2': {
+		overview: {
+			call: overview
+		},
+		setDpi: {
+			args: { app: '', rate: 0, dscp: 0 },
+			call: set_dpi
+		},
+		delDpi: {
+			args: { app: '' },
+			call: del_dpi
+		},
+		setWrr: {
+			args: { channel: 0, queue: 0, weight: 0 },
+			call: set_wrr
+		},
+		setShaper: {
+			args: { channel: 0, queue: 0, rate: 64 },
+			call: set_shaper
+		}
+	}
+};

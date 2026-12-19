@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Airoha FTTR LuCI rpcd/ucode backend. Reports the runtime HAS_FTTR_OLT
+// capability and the UCI state written by /etc/init.d/airoha-fttr-detect.
+
+'use strict';
+
+import { popen, access } from 'fs';
+import { cursor } from 'uci';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+const DETECT_HELPER = '/usr/libexec/airoha-fttr-detect';
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_cli(args) {
+	const cli = cli_path();
+
+	if (!cli)
+		return { ok: false, missing: true, error: 'airoha-soc-ctl is not installed' };
+
+	const argv = [shq(cli), '--json'];
+
+	for (let a in args)
+		push(argv, shq(a));
+
+	let fd = null, out = '', rc = null;
+
+	try {
+		fd = popen(join(' ', argv) + ' 2>&1', 'r');
+		if (!fd)
+			return { ok: false, error: 'failed to start airoha-soc-ctl' };
+		out = fd.read('all') ?? '';
+		rc = fd.close();
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to run airoha-soc-ctl' };
+	}
+
+	let data = null;
+
+	try {
+		data = json(out);
+	}
+	catch (e) {
+		data = null;
+	}
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false || rc != 0)
+			return {
+				ok: false,
+				error: '' + (data.error ?? sprintf('airoha-soc-ctl exited with status %d', rc))
+			};
+		return { ok: true, data: data };
+	}
+
+	if (rc != 0) {
+		const msg = trim(out);
+		return { ok: false, error: length(msg) ? msg : sprintf('airoha-soc-ctl exited with status %d', rc) };
+	}
+
+	return { ok: false, error: 'airoha-soc-ctl returned invalid JSON' };
+}
+
+function as_string(v) {
+	if (v == null) return null;
+	if (type(v) == 'string') return length(v) ? v : null;
+	if (type(v) == 'int' || type(v) == 'double') return '' + v;
+	if (type(v) == 'bool') return v ? 'true' : 'false';
+	return null;
+}
+
+function as_number(v) {
+	if (v == null) return null;
+	if (type(v) == 'int' || type(v) == 'double') return v;
+	if (type(v) == 'string' && length(v) && match(v, /^-?[0-9]+(\.[0-9]+)?$/))
+		return +v;
+	return null;
+}
+
+function as_bool(v) {
+	if (v == null) return null;
+	if (type(v) == 'bool') return v;
+	if (type(v) == 'int' || type(v) == 'double') return v != 0;
+	if (type(v) == 'string') {
+		const s = lc(trim(v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on' || s == 'present' || s == 'enabled')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off' || s == 'absent' || s == 'disabled')
+			return false;
+	}
+	return null;
+}
+
+function pick(obj, names) {
+	if (type(obj) != 'object' || obj == null) return null;
+	for (let k in names) {
+		const v = obj[k];
+		if (v != null) return v;
+	}
+	return null;
+}
+
+function norm_caps(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		chip: as_string(pick(data, ['chip_family', 'chip', 'chip_name', 'family'])),
+		revision: as_number(pick(data, ['chip_revision', 'revision', 'rev'])),
+		harts: as_number(pick(data, ['hart_count', 'harts', 'npu_harts'])),
+		ppe2: as_bool(pick(data, ['has_ppe2', 'ppe2_present', 'ppe2'])),
+		fttr_olt: as_bool(pick(data, ['has_fttr_olt', 'fttr_olt', 'fttr'])),
+		driver_abi: as_number(pick(data, ['driver_abi', 'abi', 'abi_version']))
+	};
+}
+
+function read_detected() {
+	try {
+		const ctx = cursor();
+		ctx.load('airoha_fttr');
+		const s = ctx.get_all('airoha_fttr', 'capability');
+		if (s == null)
+			return null;
+		return {
+			has_fttr_olt: as_string(s.has_fttr_olt),
+			has_fttr_capability: as_string(s.has_fttr_capability),
+			detection_ok: as_string(s.detection_ok),
+			reason: as_string(s.reason),
+			chip_family: as_string(s.chip_family),
+			detected_at: as_number(s.detected_at)
+		};
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function overview() {
+	const res = { cli: cli_path() };
+
+	res.detected = read_detected();
+
+	if (!res.cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	const r = run_cli(['caps']);
+
+	if (!r.ok) {
+		res.caps = { ok: false, error: r.error };
+		return res;
+	}
+
+	let caps = null;
+	try {
+		caps = norm_caps(r.data);
+	}
+	catch (e) {
+		caps = null;
+	}
+
+	res.caps = caps == null
+		? { ok: false, error: 'unexpected response from airoha-soc-ctl' }
+		: { ok: true, data: caps };
+
+	return res;
+}
+
+function redetect() {
+	const res = { ok: false };
+
+	if (!access(DETECT_HELPER, 'x')) {
+		res.error = 'detection helper is not installed';
+	}
+	else {
+		try {
+			const fd = popen(shq(DETECT_HELPER) + ' --apply >/dev/null 2>&1', 'r');
+			if (!fd)
+				res.error = 'failed to start the detection helper';
+			else {
+				const rc = fd.close();
+				if (rc == 0)
+					res.ok = true;
+				else
+					res.error = sprintf('detection helper exited with status %d', rc);
+			}
+		}
+		catch (e) {
+			res.error = 'failed to run the detection helper';
+		}
+	}
+
+	res.overview = overview();
+	return res;
+}
+
+return {
+	'luci.airoha-fttr': {
+		overview: {
+			call: overview
+		},
+		redetect: {
+			call: redetect
+		}
+	}
+};

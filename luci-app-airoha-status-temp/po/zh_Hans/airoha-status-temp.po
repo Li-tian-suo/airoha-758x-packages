@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "Temperature"
+msgstr "温度"
+
+msgid "Temperature read error"
+msgstr "温度读取失败"
+
+msgid "Temperature unavailable"
+msgstr "温度不可用"
+
+msgid "Optical"
+msgstr "光模块"

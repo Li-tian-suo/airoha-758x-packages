@@ -1,13 +1,18 @@
-/* SPDX-License-Identifier: MIT OR GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
 /*
- * Deterministic Bare-Metal Linker Script for Airoha 6/8-Hart RV32IMAC OpenNPU
+ * Deterministic bare-metal linker script for the Airoha AN758x RV32IMAC
+ * OpenNPU microkernel.  Code/rodata/data/bss/stacks are linked in the
+ * reserved DDR firmware window at 0x84000000 (matching silicon boot via
+ * CR_NPU_MIB10/11).  The loadable .shared_dsram section is the first 16 KiB
+ * of the 64 KiB shared DSRAM (0x1e900000) and becomes npu_data.bin.  The
+ * M2U packet-copy pool is NOLOAD at 0x1e904000.
  */
 OUTPUT_ARCH("riscv")
 ENTRY(_npu_boot_entry)
 
 MEMORY
 {
-    L2_ISRAM     (rwx) : ORIGIN = 0x1e800000, LENGTH = 384K
+    NPU_CODE     (rwx) : ORIGIN = 0x84000000, LENGTH = 384K
     SHARED_DSRAM (rw)  : ORIGIN = 0x1e900000, LENGTH = 64K
 }
 
@@ -16,43 +21,62 @@ __max_harts = 8;
 
 SECTIONS
 {
-    .text.boot 0x1e800000 : {
+    .text.boot 0x84000000 : {
         KEEP(*(.text.boot))
-    } > L2_ISRAM
+    } > NPU_CODE
 
     .text.hot : ALIGN(64) {
         *(.text.hot .text.hot.*)
-    } > L2_ISRAM
+    } > NPU_CODE
 
     .text : ALIGN(16) {
         *(.text .text.*)
-    } > L2_ISRAM
+    } > NPU_CODE
 
     .rodata : ALIGN(16) {
         *(.rodata .rodata.* .srodata .srodata.*)
-    } > L2_ISRAM
+    } > NPU_CODE
+
+    .npu_apps : ALIGN(4) {
+        __npu_apps_start = .;
+        KEEP(*(.npu_apps))
+        __npu_apps_end = .;
+    } > NPU_CODE
 
     .data : ALIGN(64) {
         __global_pointer$ = . + 0x800;
         *(.sdata .sdata.* .data .data.*)
-    } > L2_ISRAM
+    } > NPU_CODE
 
     .bss (NOLOAD) : ALIGN(64) {
         __bss_start = .;
         *(.sbss .sbss.* .bss .bss.* COMMON)
         . = ALIGN(64);
         __bss_end = .;
-    } > L2_ISRAM
+    } > NPU_CODE
 
     .stacks (NOLOAD) : ALIGN(64) {
         __stacks_bottom = .;
         . = . + (__stack_size_per_hart * __max_harts);
         __stacks_top = .;
-    } > L2_ISRAM
+    } > NPU_CODE
 
-    .shared_dsram (NOLOAD) : ALIGN(64) {
+    .shared_dsram : ALIGN(64) {
         __shared_dsram_start = .;
         KEEP(*(.shared_dsram .shared_dsram.*))
         __shared_dsram_end = .;
     } > SHARED_DSRAM
+
+    .shared_pool (NOLOAD) : ALIGN(64) {
+        __shared_pool_start = .;
+        . = . + 0x6400;                 /* 16 * 1600 byte M2U copy pool */
+        __shared_pool_end = .;
+    } > SHARED_DSRAM
+
+    /DISCARD/ : { *(.comment) *(.note.*) }
 }
+
+ASSERT(__stacks_top <= 0x84000000 + 384K, "NPU code overflow")
+ASSERT(__shared_dsram_end <= 0x1e900000 + 0x4000,
+       "initialized shared table exceeds documented 16 KiB region")
+ASSERT(__shared_pool_end <= 0x1e900000 + 64K, "shared DSRAM overflow")

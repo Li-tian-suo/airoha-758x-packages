@@ -1,0 +1,1571 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * kmod-airoha-xpon -- Airoha xPON MAC platform driver (AN7581/AN7583/AN7552).
+ *
+ * Responsibilities:
+ *   - map the 0x1fb60000 xPON MAC block (GPON +0x4000, XG(S)-PON +0x5000,
+ *     EPON +0x6000), QDMA1 (0x1fb56000) and SCU (0x1fb00000);
+ *   - netdev "pon0" (or DT "airoha,netdev-name"), TX through the host bus
+ *     qdma1_tx_xpon() hook, RX accounting via qdma1_rx_register();
+ *   - threaded PLOAM/MPCP interrupt handling on the xPON MAC GIC SPI 42
+ *     (the platform IRQ comes from DT; binding documents <GIC_SPI 42>);
+ *   - active mode, authentication and 32-entry T-CONT tables;
+ *   - register the airoha_xpon_dp_ops table for kmod-airoha-ppe-ext;
+ *   - the 7-step T-CONT retirement and PLOAM key rotation paths.
+ * Hardware access is MMIO only; no user-space raw register writes and no private vendor hooks.
+ */
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/of_net.h>
+#include <linux/of_device.h>
+#include <linux/io.h>
+#include <linux/errno.h>
+#include <linux/mutex.h>
+#include <linux/interrupt.h>
+#include <linux/netdevice.h>
+#include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
+#include <linux/rtnetlink.h>
+#include <linux/random.h>
+#include <linux/iopoll.h>
+#include <linux/delay.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/hex.h>
+
+#include "airoha_xpon.h"
+#include "airoha_pon_phy.h"
+#include "airoha-pon-frontend.h"
+
+static DEFINE_MUTEX(airoha_xpon_global_lock);
+static struct airoha_xpon_dev __rcu *airoha_xpon_global;
+
+static const u32 xpon_mode_wan_sel[AIROHA_PON_10GEPON_SYM + 1] = {
+	[AIROHA_PON_OFF] = AIROHA_SCU_WAN_SEL_GPON,
+	[AIROHA_PON_GPON] = AIROHA_SCU_WAN_SEL_GPON,
+	[AIROHA_PON_XGPON] = AIROHA_SCU_WAN_SEL_XGPON_ASY,
+	[AIROHA_PON_XGSPON] = AIROHA_SCU_WAN_SEL_XGSPON_SYM,
+	[AIROHA_PON_EPON_1G] = AIROHA_SCU_WAN_SEL_EPON_1G,
+	[AIROHA_PON_10GEPON_ASY] = AIROHA_SCU_WAN_SEL_XEPON_ASY,
+	[AIROHA_PON_10GEPON_SYM] = AIROHA_SCU_WAN_SEL_XEPON_SYM,
+};
+
+struct airoha_xpon_dev *airoha_xpon_dev_acquire(void)
+{
+	struct airoha_xpon_dev *p;
+
+	mutex_lock(&airoha_xpon_global_lock);
+	p = rcu_dereference_protected(airoha_xpon_global,
+				      lockdep_is_held(&airoha_xpon_global_lock));
+	return p;
+}
+
+void airoha_xpon_dev_release(void)
+{
+	mutex_unlock(&airoha_xpon_global_lock);
+}
+
+static const struct airoha_pon_phy_ops *
+xpon_phy_get_ops_pinned(struct device *dev, bool *pinned)
+{
+	const struct airoha_pon_phy_ops *(*get)(void);
+	const struct airoha_pon_phy_ops *ops;
+
+	*pinned = false;
+	get = symbol_get(airoha_pon_phy_get_ops);
+	if (!get) {
+		dev_warn(dev, "airoha-pon-phy provider not loaded\n");
+		return NULL;
+	}
+	ops = get();
+	if (!ops) {
+		symbol_put(airoha_pon_phy_get_ops);
+		return NULL;
+	}
+	*pinned = true;
+	return ops;
+}
+
+static void xpon_phy_put_ops_pinned(void)
+{
+	symbol_put(airoha_pon_phy_get_ops);
+}
+
+static struct airoha_pon_frontend *
+xpon_frontend_get(struct airoha_xpon_dev *p)
+{
+	struct airoha_pon_frontend *(*get)(struct device *, const char *);
+	struct airoha_pon_frontend *f;
+
+	if (p->frontend)
+		return p->frontend;
+	get = symbol_get(airoha_pon_frontend_get);
+	if (!get)
+		return NULL;
+	f = get(p->dev, "optical-front-end");
+	symbol_put(airoha_pon_frontend_get);
+	if (IS_ERR(f))
+		return NULL;
+	p->frontend = f;
+	return f;
+}
+
+static void xpon_frontend_put(struct airoha_xpon_dev *p)
+{
+	void (*put)(struct airoha_pon_frontend *);
+
+	if (!p->frontend)
+		return;
+	put = symbol_get(airoha_pon_frontend_put);
+	if (put) {
+		put(p->frontend);
+		symbol_put(airoha_pon_frontend_put);
+	}
+	p->frontend = NULL;
+}
+
+static int xpon_frontend_mode(u32 mode, enum airoha_pon_frontend_mode *out)
+{
+	switch (mode) {
+	case AIROHA_PON_GPON:
+		*out = AIROHA_PON_FRONTEND_MODE_GPON;
+		return 0;
+	case AIROHA_PON_XGPON:
+		*out = AIROHA_PON_FRONTEND_MODE_XGPON;
+		return 0;
+	case AIROHA_PON_XGSPON:
+		*out = AIROHA_PON_FRONTEND_MODE_XGSPON;
+		return 0;
+	case AIROHA_PON_EPON_1G:
+		*out = AIROHA_PON_FRONTEND_MODE_EPON_1G;
+		return 0;
+	case AIROHA_PON_10GEPON_ASY:
+		*out = AIROHA_PON_FRONTEND_MODE_EPON_10G_1G;
+		return 0;
+	case AIROHA_PON_10GEPON_SYM:
+		*out = AIROHA_PON_FRONTEND_MODE_EPON_10G_10G;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static u32 xpon_supported_modes_mask_locked(struct airoha_xpon_dev *p)
+{
+	struct airoha_pon_frontend *f = xpon_frontend_get(p);
+	u32 mask = BIT(AIROHA_PON_OFF);
+	u32 m;
+
+	if (!f) {
+		if (of_property_present(p->dev->of_node, "optical-front-end"))
+			return mask;
+		return GENMASK(AIROHA_PON_10GEPON_SYM, AIROHA_PON_OFF);
+	}
+
+	for (m = AIROHA_PON_GPON; m <= AIROHA_PON_10GEPON_SYM; m++) {
+		enum airoha_pon_frontend_mode fm;
+
+		if (!xpon_frontend_mode(m, &fm) &&
+		    (f->supported_modes & AIROHA_PON_FRONTEND_MODE_BIT(fm)))
+			mask |= BIT(m);
+	}
+	return mask;
+}
+
+static int xpon_frontend_prepare(struct airoha_xpon_dev *p, u32 mode)
+{
+	struct airoha_pon_frontend *f = xpon_frontend_get(p);
+	enum airoha_pon_frontend_mode fm;
+	int ret;
+
+	if (!f)
+		return -ENODEV;
+	ret = xpon_frontend_mode(mode, &fm);
+	if (ret)
+		return ret;
+	if (!(f->supported_modes & AIROHA_PON_FRONTEND_MODE_BIT(fm)))
+		return -EOPNOTSUPP;
+	if (f->ops->set_tx_enable)
+		f->ops->set_tx_enable(f, false);
+	if (!f->ops->prepare)
+		return -EOPNOTSUPP;
+	return f->ops->prepare(f, fm);
+}
+
+static void xpon_frontend_unprepare(struct airoha_xpon_dev *p)
+{
+	struct airoha_pon_frontend *f = xpon_frontend_get(p);
+
+	if (!f)
+		return;
+	if (f->ops->set_tx_enable)
+		f->ops->set_tx_enable(f, false);
+	if (f->ops->unprepare)
+		f->ops->unprepare(f);
+}
+
+int xpon_bosa_telemetry(struct airoha_xpon_dev *p, struct airoha_bosa_telemetry *out)
+{
+	const struct airoha_bosa_ops *(*get)(void);
+	const struct airoha_bosa_ops *ops;
+	struct airoha_pon_frontend *f = xpon_frontend_get(p);
+	int ret;
+
+	if (f && f->ops->get_diagnostics) {
+		struct airoha_pon_frontend_diagnostics d;
+
+		ret = f->ops->get_diagnostics(f, &d);
+		if (!ret) {
+			memset(out, 0, sizeof(*out));
+			out->temperature_mc = ((s32)d.temperature * 1000) / 256;
+			out->voltage_mv = d.voltage / 10;
+			out->bias_ua = (u32)d.tx_bias * 2;
+			out->tx_power_uw = d.tx_power / 10;
+			out->rx_power_uw = d.rx_power / 10;
+			out->tx_disable = !d.tx_gate_enabled;
+			out->calibration_valid =
+				d.calibration == AIROHA_PON_FRONTEND_CALIBRATION_READY ||
+				d.calibration == AIROHA_PON_FRONTEND_CALIBRATION_NOT_REQUIRED;
+			strscpy(out->vendor, "EN7572", sizeof(out->vendor));
+			return 0;
+		}
+	}
+	get = symbol_get(airoha_bosa_get_ops);
+	if (!get)
+		return -ENODEV;
+	ops = get();
+	if (!ops || !ops->get_telemetry)
+		ret = -ENODEV;
+	else
+		ret = ops->get_telemetry(out);
+	symbol_put(airoha_bosa_get_ops);
+	return ret;
+}
+
+int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable)
+{
+	const struct airoha_bosa_ops *(*get)(void);
+	const struct airoha_bosa_ops *ops;
+	struct airoha_pon_frontend *f = xpon_frontend_get(p);
+	int ret;
+
+	if (f) {
+		if (!disable) {
+			struct airoha_pon_frontend_diagnostics d;
+
+			if (!f->ops->get_diagnostics)
+				return -EAGAIN;
+			ret = f->ops->get_diagnostics(f, &d);
+			if (ret)
+				return ret;
+			if (d.calibration != AIROHA_PON_FRONTEND_CALIBRATION_READY &&
+			    d.calibration != AIROHA_PON_FRONTEND_CALIBRATION_NOT_REQUIRED) {
+				dev_warn(p->dev,
+					 "refusing TX enable: frontend calibration incomplete (%d)\n",
+					 d.calibration);
+				return -EAGAIN;
+			}
+		}
+		if (!f->ops->set_tx_enable)
+			return -EOPNOTSUPP;
+		return f->ops->set_tx_enable(f, !disable);
+	}
+	if (of_property_present(p->dev->of_node, "optical-front-end"))
+		return -EPROBE_DEFER;
+	get = symbol_get(airoha_bosa_get_ops);
+	if (!get)
+		return -ENODEV;
+	ops = get();
+	if (!ops || !ops->set_tx_disable)
+		ret = -ENODEV;
+	else
+		ret = ops->set_tx_disable(disable);
+	symbol_put(airoha_bosa_get_ops);
+	return ret;
+}
+
+/* -------------------------------------------------------------------------
+ * Dataplane operations table (RCU readers in kmod-airoha-ppe-ext)
+ * ------------------------------------------------------------------------- */
+static enum airoha_pon_mode xpon_dp_get_active_mode(void)
+{
+	struct airoha_xpon_dev *p;
+	enum airoha_pon_mode mode;
+
+	rcu_read_lock();
+	p = rcu_dereference(airoha_xpon_global);
+	mode = p ? READ_ONCE(p->mode) : AIROHA_PON_OFF;
+	rcu_read_unlock();
+	return mode;
+}
+
+static int xpon_dp_resolve_egress(const struct net_device *wan_dev,
+				  uint16_t uni_vid, uint8_t dscp,
+				  struct airoha_pon_egress_target *out)
+{
+	struct airoha_xpon_dev *p;
+	int i, chosen = -1;
+
+	if (!wan_dev || !out)
+		return -EINVAL;
+
+	rcu_read_lock();
+	p = rcu_dereference(airoha_xpon_global);
+	if (!p || p->netdev != wan_dev) {
+		rcu_read_unlock();
+		return -ENODEV;
+	}
+	if (READ_ONCE(p->mode) == AIROHA_PON_OFF) {
+		rcu_read_unlock();
+		return -ENETDOWN;
+	}
+	for (i = 0; i < 32; i++) {
+		if (!READ_ONCE(p->tconts[i].valid))
+			continue;
+		if (READ_ONCE(p->tconts[i].outer_vid) == uni_vid) {
+			chosen = i;
+			break;
+		}
+		if (chosen < 0)
+			chosen = i;
+	}
+	if (chosen < 0) {
+		rcu_read_unlock();
+		return -ENOENT;
+	}
+	out->gem_or_llid = READ_ONCE(p->tconts[chosen].gem_or_llid);
+	out->tcont_channel = (u8)chosen;
+	out->default_qid = READ_ONCE(p->tconts[chosen].default_qid) & 0x7;
+	out->ani_vid = READ_ONCE(p->tconts[chosen].outer_vid);
+	out->ani_tpid = READ_ONCE(p->tconts[chosen].ani_tpid) ?
+			READ_ONCE(p->tconts[chosen].ani_tpid) : 0x8100;
+	out->pbit_override = READ_ONCE(p->tconts[chosen].pbit_override);
+	out->valid = true;
+	rcu_read_unlock();
+	(void)dscp;
+	return 0;
+}
+
+static int xpon_dp_purge_ppe_by_tcont(uint8_t tcont_channel)
+{
+	if (tcont_channel >= 32)
+		return -EINVAL;
+	return xpon_ppe_evict_once(tcont_channel, NULL);
+}
+
+/* -------------------------------------------------------------------------
+ * Snapshots and control operations
+ * ------------------------------------------------------------------------- */
+int xpon_state_get(struct airoha_xpon_dev *p,
+		   struct airoha_xpon_state_snapshot *out)
+{
+	mutex_lock(&p->lock);
+	out->mode = p->mode;
+	out->line_state = p->line_state;
+	out->ploam_state = p->ploam_state;
+	out->supported_modes = xpon_supported_modes_mask_locked(p);
+	memset(out->netdev, 0, sizeof(out->netdev));
+	if (p->netdev)
+		strscpy(out->netdev, p->netdev->name, sizeof(out->netdev));
+	mutex_unlock(&p->lock);
+	return 0;
+}
+
+static void xpon_update_leds_locked(struct airoha_xpon_dev *p)
+{
+	bool online = (p->line_state == 2);
+	bool reg = (p->line_state == 1);
+	bool los = (p->mode != AIROHA_PON_OFF && !online && p->los_active);
+
+	if (p->led_online)
+		led_trigger_event(p->led_online, online ? LED_FULL : LED_OFF);
+	if (p->led_reg)
+		led_trigger_event(p->led_reg, reg ? LED_FULL : LED_OFF);
+	if (p->led_los)
+		led_trigger_event(p->led_los, los ? LED_FULL : LED_OFF);
+}
+
+static void xpon_program_sn_unlocked(struct airoha_xpon_dev *p)
+{
+	const u8 *sn = p->auth.serial;
+	u32 vid, vsn;
+	bool nonzero = sn[0] || sn[1] || sn[2] || sn[3] ||
+		       sn[4] || sn[5] || sn[6] || sn[7];
+
+	if (!nonzero)
+		return;
+	vid = ((u32)sn[0] << 24) | ((u32)sn[1] << 16) |
+	      ((u32)sn[2] << 8) | (u32)sn[3];
+	vsn = ((u32)sn[4] << 24) | ((u32)sn[5] << 16) |
+	      ((u32)sn[6] << 8) | (u32)sn[7];
+
+	if (p->mode == AIROHA_PON_GPON) {
+		writel(vid, p->gpon + XPON_GPON_VENDOR_ID);
+		writel(vsn, p->gpon + XPON_GPON_VS_SN);
+	} else if (p->mode == AIROHA_PON_XGPON || p->mode == AIROHA_PON_XGSPON) {
+		writel(vid, p->xgpon + XPON_XG_VENDOR_ID);
+		writel(vsn, p->xgpon + XPON_XG_VS_SN);
+	}
+}
+
+int xpon_auth_set(struct airoha_xpon_dev *p, const char *loid,
+		  const char *password, const u8 *serial, size_t serial_len,
+		  u32 reg_id, const char *vendor)
+{
+	mutex_lock(&p->lock);
+	if (loid)
+		strscpy(p->auth.loid, loid, sizeof(p->auth.loid));
+	if (password)
+		strscpy(p->auth.password, password, sizeof(p->auth.password));
+	if (serial) {
+		size_t n = min_t(size_t, serial_len, sizeof(p->auth.serial));
+
+		memset(p->auth.serial, 0, sizeof(p->auth.serial));
+		memcpy(p->auth.serial, serial, n);
+		xpon_program_sn_unlocked(p);
+	}
+	if (reg_id != (u32)-1)
+		p->auth.reg_id = reg_id;
+	if (vendor)
+		strscpy(p->auth.vendor, vendor, sizeof(p->auth.vendor));
+	p->auth.valid = p->auth.loid[0] || p->auth.password[0] ||
+			p->auth.serial[0] || p->auth.serial[1] ||
+			p->auth.serial[2] || p->auth.serial[3] ||
+			p->auth.serial[4] || p->auth.serial[5] ||
+			p->auth.serial[6] || p->auth.serial[7] ||
+			p->auth.reg_id || p->auth.vendor[0];
+	mutex_unlock(&p->lock);
+	return 0;
+}
+
+int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
+		    u16 gem_or_llid, u16 outer_vid, bool valid)
+{
+	int ret = 0;
+
+	if (ch >= 32U)
+		return -EINVAL;
+	mutex_lock(&p->lock);
+	if (!valid) {
+		ret = xpon_tcont_retire_unlocked(p, ch, true);
+		mutex_unlock(&p->lock);
+		return ret;
+	}
+	p->tconts[ch].alloc_id = alloc_id;
+	p->tconts[ch].gem_or_llid = gem_or_llid;
+	p->tconts[ch].outer_vid = outer_vid;
+	p->tconts[ch].pbit_override = 0xff;
+	p->tconts[ch].ani_tpid = 0x8100;
+	if (p->mode != AIROHA_PON_OFF) {
+		ret = xpon_tcont_hw_write_unlocked(p, ch, alloc_id,
+						   gem_or_llid, true);
+	}
+	if (!ret) {
+		WRITE_ONCE(p->tconts[ch].valid, 1);
+		smp_wmb();
+	}
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
+extern int airoha_ifc_set_omci_gem(u16 gem);
+
+int xpon_omci_gem_set(struct airoha_xpon_dev *p, u16 gem)
+{
+	int (*set_fn)(u16);
+	int ret = 0;
+
+	if (gem >= 4096U)
+		return -EINVAL;
+	mutex_lock(&p->lock);
+	p->omci_gem = gem;
+	p->omci_gem_set = true;
+	if (p->mode == AIROHA_PON_GPON || p->mode == AIROHA_PON_XGPON ||
+	    p->mode == AIROHA_PON_XGSPON)
+		ret = xpon_tcont_hw_write_unlocked(p, 0,
+						   p->tconts[0].alloc_id ?: gem,
+						   gem, true);
+	mutex_unlock(&p->lock);
+
+	set_fn = symbol_get(airoha_ifc_set_omci_gem);
+	if (set_fn) {
+		set_fn(gem);
+		symbol_put(airoha_ifc_set_omci_gem);
+	}
+	return ret;
+}
+
+int xpon_auth_get(struct airoha_xpon_dev *p,
+		  struct airoha_xpon_auth_snapshot *out)
+{
+	mutex_lock(&p->lock);
+	memset(out, 0, sizeof(*out));
+	strscpy(out->loid, p->auth.loid, sizeof(out->loid));
+	strscpy(out->password, p->auth.password, sizeof(out->password));
+	memcpy(out->serial, p->auth.serial, sizeof(out->serial));
+	out->reg_id = p->auth.reg_id;
+	strscpy(out->vendor, p->auth.vendor, sizeof(out->vendor));
+	out->valid = p->auth.valid ? 1 : 0;
+	mutex_unlock(&p->lock);
+	return 0;
+}
+
+int xpon_tconts_get(struct airoha_xpon_dev *p,
+		    struct airoha_xpon_tcont_snapshot *out)
+{
+	int i;
+
+	mutex_lock(&p->lock);
+	for (i = 0; i < 32; i++) {
+		out[i].channel = i;
+		out[i].gem_or_llid = p->tconts[i].gem_or_llid;
+		out[i].outer_vid = p->tconts[i].outer_vid;
+		out[i].valid = p->tconts[i].valid ? 1 : 0;
+	}
+	mutex_unlock(&p->lock);
+	return 0;
+}
+
+int xpon_stats_get(struct airoha_xpon_dev *p,
+		   struct airoha_xpon_stats_snapshot *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!p->netdev)
+		return 0;
+	out->tx_packets = READ_ONCE(p->netdev->stats.tx_packets);
+	out->tx_bytes = READ_ONCE(p->netdev->stats.tx_bytes);
+	out->rx_packets = READ_ONCE(p->netdev->stats.rx_packets);
+	out->rx_bytes = READ_ONCE(p->netdev->stats.rx_bytes);
+	return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * MAC interrupt setup and PLOAM / MPCP handling
+ * ------------------------------------------------------------------------- */
+static void xpon_irq_program(struct airoha_xpon_dev *p,
+			     enum airoha_pon_mode mode, bool enable)
+{
+	u32 en;
+
+	switch (mode) {
+	case AIROHA_PON_GPON:
+		en = XPON_INT_PLOAMD_RECV | XPON_INT_PLOAMU_SEND |
+		     XPON_INT_AES_KEY_SWITCH_DONE;
+		writel(enable ? 0xffffffffU : 0, p->gpon + XPON_GPON_INT_STATUS);
+		writel(enable ? en : 0, p->gpon + XPON_GPON_INT_ENABLE);
+		break;
+	case AIROHA_PON_XGPON:
+	case AIROHA_PON_XGSPON:
+		en = XPON_INT_PLOAMD_RECV | XPON_INT_PLOAMU_SEND |
+		     XPON_INT_AES_KEY_SWITCH_DONE;
+		writel(enable ? 0xffffffffU : 0, p->xgpon + XPON_XG_INT_STATUS);
+		writel(enable ? en : 0, p->xgpon + XPON_XG_INT_ENABLE);
+		break;
+	case AIROHA_PON_EPON_1G:
+	case AIROHA_PON_10GEPON_ASY:
+	case AIROHA_PON_10GEPON_SYM:
+		en = XPON_EPON_INT_DISCOVERY_GATE | XPON_EPON_INT_LLID_MASK |
+		     XPON_EPON_INT_MPCP_TIMEOUT;
+		writel(enable ? 0xffffffffU : 0, p->epon + XPON_EPON_INT_STATUS);
+		writel(enable ? en : 0, p->epon + XPON_EPON_INT_EN);
+		break;
+	default:
+		break;
+	}
+}
+
+static int xpon_ploam_assign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
+{
+	u32 ch, limit;
+	int ret;
+
+	limit = (p->mode == AIROHA_PON_GPON) ? 16 : 32;
+	for (ch = 0; ch < limit; ch++) {
+		if (READ_ONCE(p->tconts[ch].valid) &&
+		    READ_ONCE(p->tconts[ch].alloc_id) == alloc_id)
+			return 0; /* already assigned */
+	}
+	for (ch = 0; ch < limit; ch++) {
+		if (!READ_ONCE(p->tconts[ch].valid))
+			break;
+	}
+	if (ch == limit)
+		return -ENOSPC;
+
+	ret = xpon_tcont_hw_write_unlocked(p, ch, alloc_id, 0, true);
+	if (ret)
+		return ret;
+
+	memset(&p->tconts[ch], 0, sizeof(p->tconts[ch]));
+	p->tconts[ch].alloc_id = alloc_id;
+	p->tconts[ch].gem_or_llid = 0;
+	p->tconts[ch].default_qid = 0;
+	p->tconts[ch].pbit_override = 0xff;
+	p->tconts[ch].ani_tpid = 0x8100;
+	WRITE_ONCE(p->tconts[ch].valid, 1);
+	smp_wmb();
+
+	if (p->line_state != 2) {
+		p->line_state = 2;
+		p->ploam_state = 5; /* O5 operational */
+		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, ch,
+				   alloc_id);
+	}
+	return 0;
+}
+
+static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
+{
+	int ch, ret;
+
+	for (ch = 0; ch < 32; ch++) {
+		if (!READ_ONCE(p->tconts[ch].valid) ||
+		    READ_ONCE(p->tconts[ch].alloc_id) != alloc_id)
+			continue;
+		ret = xpon_tcont_retire_unlocked(p, (u8)ch, true);
+		if (ret)
+			return ret;
+		xpon_netlink_event(p, AIROHA_XPON_EVENT_TCONT_RETIRED, ch,
+				   alloc_id);
+		return 0;
+	}
+	return -ENOENT;
+}
+
+static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
+{
+	void __iomem *fifo = (is_xg ? p->xgpon + XPON_XG_PLOAMD_FIFO :
+				      p->gpon + XPON_GPON_PLOAMD_FIFO);
+	void __iomem *rdata = (is_xg ? p->xgpon + XPON_XG_PLOAMD_RDATA :
+				       p->gpon + XPON_GPON_PLOAMD_RDATA);
+	/* XG(S)-PON PLOAM down messages occupy 13 words (52 bytes, gpon_ploam.h
+	 * line 51); G.984 GPON messages occupy 3 words (12 bytes). */
+	const u32 words = is_xg ? 13U : 3U;
+	int msg;
+
+	for (msg = 0; msg < 16; msg++) {
+		u8 b[52];
+		u32 status;
+		u16 alloc_id;
+		u8 type;
+		u32 i;
+
+		status = readl(fifo);
+		if ((status & XPON_PLOAMD_FIFO_USED_MASK) < words)
+			break;
+		for (i = 0; i < words; i++) {
+			u32 w = readl(rdata);
+
+			b[i * 4 + 0] = (w >> 24) & 0xff;
+			b[i * 4 + 1] = (w >> 16) & 0xff;
+			b[i * 4 + 2] = (w >> 8) & 0xff;
+			b[i * 4 + 3] = w & 0xff;
+		}
+
+		if (is_xg) {
+			/* dest[2], msg_id, seq, alloc_id_m, alloc_id_l, type */
+			p->ploam_state = b[2];
+			alloc_id = ((u16)b[4] << 8) | b[5];
+			type = b[6];
+		} else {
+			/* dest, msg_id, alloc_id_m, [alloc_id_l:4], type */
+			p->ploam_state = b[1];
+			alloc_id = ((u16)b[2] << 4) | ((b[3] >> 4) & 0x0f);
+			type = b[4];
+		}
+
+		switch (p->ploam_state) {
+		case XPON_PLOAM_MSG_ASSIGN_ALLOC_ID:
+			if (type == XPON_PLOAM_ALLOC_ASSIGN) {
+				if (xpon_ploam_assign_locked(p, alloc_id))
+					dev_warn(p->dev,
+						 "Assign_Alloc-ID %u failed\n",
+						 alloc_id);
+			} else if (type == XPON_PLOAM_ALLOC_DEASSIGN) {
+				if (xpon_ploam_deassign_locked(p, alloc_id))
+					dev_warn(p->dev,
+						 "Deassign_Alloc-ID %u failed\n",
+						 alloc_id);
+			}
+			break;
+		case XPON_PLOAM_MSG_ASSIGN_ONU_ID:
+			p->line_state = 1;
+			break;
+		case XPON_PLOAM_MSG_DEACTIVATE_ONU:
+		case XPON_PLOAM_MSG_DISABLE_SN:
+			if (p->line_state == 2)
+				xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
+						   p->ploam_state, 0);
+			p->line_state = 0;
+			p->ploam_state = 0;
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status)
+{
+	if (status & XPON_EPON_INT_DISCOVERY_GATE) {
+		if (p->line_state == 0)
+			p->line_state = 1;
+	}
+	if (status & XPON_EPON_INT_LLID_MASK) {
+		u32 llid = (status & XPON_EPON_INT_LLID_MASK) >> 1;
+		int ch = -1, i;
+
+		p->ploam_state = llid;
+		for (i = 0; i < 32; i++) {
+			if (READ_ONCE(p->tconts[i].valid)) {
+				ch = i;
+				break;
+			}
+		}
+		if (ch < 0) {
+			memset(&p->tconts[0], 0, sizeof(p->tconts[0]));
+			p->tconts[0].gem_or_llid = llid;
+			p->tconts[0].pbit_override = 0xff;
+			p->tconts[0].ani_tpid = 0x8100;
+			WRITE_ONCE(p->tconts[0].valid, 1);
+			smp_wmb();
+			ch = 0;
+		}
+		if (p->line_state != 2) {
+			p->line_state = 2;
+			xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, ch,
+					   llid);
+		}
+	}
+	if (status & XPON_EPON_INT_MPCP_TIMEOUT) {
+		if (p->line_state == 2)
+			xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
+					   XPON_EPON_INT_MPCP_TIMEOUT, 0);
+		p->line_state = 1;
+	}
+}
+
+static irqreturn_t xpon_irq_thread_fn(int irq, void *data)
+{
+	struct airoha_xpon_dev *p = data;
+	bool handled = false;
+	u32 st;
+
+	mutex_lock(&p->lock);
+	switch (p->mode) {
+	case AIROHA_PON_GPON:
+		st = readl(p->gpon + XPON_GPON_INT_STATUS);
+		if (st) {
+			handled = true;
+			writel(st, p->gpon + XPON_GPON_INT_STATUS);
+			if (st & XPON_INT_PLOAMD_RECV)
+				xpon_handle_ploam(p, false);
+		}
+		break;
+	case AIROHA_PON_XGPON:
+	case AIROHA_PON_XGSPON:
+		st = readl(p->xgpon + XPON_XG_INT_STATUS);
+		if (st) {
+			handled = true;
+			writel(st, p->xgpon + XPON_XG_INT_STATUS);
+			if (st & XPON_INT_PLOAMD_RECV)
+				xpon_handle_ploam(p, true);
+		}
+		break;
+	case AIROHA_PON_EPON_1G:
+	case AIROHA_PON_10GEPON_ASY:
+	case AIROHA_PON_10GEPON_SYM:
+		st = readl(p->epon + XPON_EPON_INT_STATUS);
+		if (st) {
+			handled = true;
+			writel(0xffffffffU, p->epon + XPON_EPON_INT_STATUS);
+			xpon_handle_epon(p, st);
+		}
+		break;
+	default:
+		break;
+	}
+	if (handled)
+		xpon_update_leds_locked(p);
+	mutex_unlock(&p->lock);
+	return handled ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/* -------------------------------------------------------------------------
+ * Mode switching
+ * ------------------------------------------------------------------------- */
+int xpon_set_mode(struct airoha_xpon_dev *p, u32 mode)
+{
+	const struct airoha_pon_phy_ops *phy_ops;
+	bool phy_pinned = false;
+	u32 v, old_mode, old_wan_conf;
+	bool wan_changed;
+	int ch, ret = 0;
+
+	if (mode > AIROHA_PON_10GEPON_SYM)
+		return -EINVAL;
+
+	phy_ops = xpon_phy_get_ops_pinned(p->dev, &phy_pinned);
+	if (!phy_ops)
+		return -ENODEV;
+
+	mutex_lock(&p->lock);
+	old_mode = p->mode;
+	if (mode == old_mode && mode != AIROHA_PON_OFF) {
+		mutex_unlock(&p->lock);
+		xpon_phy_put_ops_pinned();
+		return 0;
+	}
+	if (mode != AIROHA_PON_OFF &&
+	    !(xpon_supported_modes_mask_locked(p) & BIT(mode))) {
+		dev_warn(p->dev,
+			 "line mode %u not supported by optical frontend\n",
+			 mode);
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+
+	/* Close the optical gate before the MAC/PHY mode changes. */
+	if (old_mode != AIROHA_PON_OFF)
+		xpon_frontend_unprepare(p);
+
+	/* Step 1-7 for every active T-CONT before touching mode registers. */
+	for (ch = 0; ch < 32; ch++) {
+		if (!READ_ONCE(p->tconts[ch].valid))
+			continue;
+		ret = xpon_tcont_retire_unlocked(p, (u8)ch, true);
+		if (ret) {
+			dev_err(p->dev,
+				"T-CONT %d retirement failed during mode switch (%d)\n",
+				ch, ret);
+			goto out_unlock;
+		}
+	}
+
+	/* Keep the old MAC TX stopped across the PHY reprogramming. */
+	if (old_mode != AIROHA_PON_OFF) {
+		ret = xpon_mac_tx_stop_unlocked(p);
+		if (ret && ret != -ETIMEDOUT) {
+			dev_err(p->dev, "MAC TX stop before mode switch failed (%d)\n",
+				ret);
+			goto out_unlock;
+		}
+		if (ret)
+			dev_warn(p->dev,
+				 "mode %u stop-done not acknowledged (%d); continuing mode switch\n",
+				 old_mode, ret);
+		xpon_irq_program(p, old_mode, false);
+	}
+
+	/* SCU WAN mux selector (low byte of WAN_CONF, verified values in
+	 * airoha_hw_extra.h:47-56).  Leaving the mux alone when powering off
+	 * keeps the previous selection observable. */
+	old_wan_conf = readl(p->scu + AIROHA_SCU_WAN_CONF_REG);
+	wan_changed = false;
+	if (mode != AIROHA_PON_OFF) {
+		v = (old_wan_conf & ~AIROHA_SCU_WAN_SEL_MASK) |
+		    xpon_mode_wan_sel[mode];
+		writel(v, p->scu + AIROHA_SCU_WAN_CONF_REG);
+		wan_changed = true;
+	}
+
+	ret = phy_ops->set_mode ? phy_ops->set_mode(mode) : -EOPNOTSUPP;
+	if (ret) {
+		dev_err(p->dev, "PON PHY set_mode(%u) failed (%d)\n", mode, ret);
+		if (wan_changed)
+			writel(old_wan_conf, p->scu + AIROHA_SCU_WAN_CONF_REG);
+		if (old_mode != AIROHA_PON_OFF) {
+			if (phy_ops->set_mode)
+				phy_ops->set_mode(old_mode);
+			p->mode = old_mode;
+			xpon_mac_tx_clear_stop_unlocked(p);
+			xpon_irq_program(p, old_mode, true);
+		} else {
+			p->mode = AIROHA_PON_OFF;
+		}
+		p->line_state = 0;
+		p->ploam_state = 0;
+		goto out_unlock;
+	}
+
+	if (old_mode != AIROHA_PON_OFF)
+		xpon_mac_tx_clear_stop_mode_unlocked(p, old_mode);
+	p->mode = mode;
+	p->line_state = 0;
+	p->ploam_state = 0;
+	if (mode != AIROHA_PON_OFF) {
+		ret = xpon_frontend_prepare(p, mode);
+		if (ret && p->frontend) {
+			dev_err(p->dev,
+				"optical frontend prepare(%u) failed (%d); rolling back mode\n",
+				mode, ret);
+			if (wan_changed)
+				writel(old_wan_conf, p->scu + AIROHA_SCU_WAN_CONF_REG);
+			if (phy_ops->set_mode)
+				phy_ops->set_mode(old_mode);
+			p->mode = old_mode;
+			if (old_mode != AIROHA_PON_OFF)
+				xpon_irq_program(p, old_mode, true);
+			goto out_unlock;
+		}
+		if (ret)
+			dev_warn(p->dev,
+				 "optical frontend prepare(%u) unavailable (%d)\n",
+				 mode, ret);
+		else
+			dev_info(p->dev, "optical frontend prepared for mode %u\n",
+				 mode);
+		/* Release any stop bits left in the newly selected engine by a
+		 * previous visit to that mode, program SN, then init GEM tbl. */
+		xpon_mac_tx_clear_stop_unlocked(p);
+		xpon_program_sn_unlocked(p);
+		xpon_irq_program(p, mode, true);
+		ret = xpon_gem_tbl_init_unlocked(p);
+		if (ret)
+			dev_warn(p->dev,
+				 "GEM table init in mode %u failed (%d)\n",
+				 mode, ret);
+		/* Program DT-configured T-CONTs into the new engine's tables. */
+		for (ch = 0; ch < 32; ch++) {
+			u16 alloc, gem;
+
+			if (!READ_ONCE(p->tconts[ch].valid) &&
+			    !READ_ONCE(p->tconts[ch].from_dt))
+				continue;
+			gem = READ_ONCE(p->tconts[ch].gem_or_llid);
+			alloc = READ_ONCE(p->tconts[ch].alloc_id) ?: gem;
+			ret = xpon_tcont_hw_write_unlocked(p, ch, alloc, gem,
+							   true);
+			if (ret)
+				dev_warn(p->dev,
+					 "T-CONT %d table write in mode %u deferred (%d)\n",
+					 ch, mode, ret);
+			else
+				WRITE_ONCE(p->tconts[ch].valid, 1);
+		}
+		ret = 0;
+	}
+	xpon_update_leds_locked(p);
+	xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN, mode, old_mode);
+
+out_unlock:
+	mutex_unlock(&p->lock);
+	if (phy_pinned)
+		xpon_phy_put_ops_pinned();
+	return ret;
+}
+
+/* -------------------------------------------------------------------------
+ * PLOAM key rotation (all traffic drained first)
+ * ------------------------------------------------------------------------- */
+int xpon_key_rotate(struct airoha_xpon_dev *p, u32 requested_slot,
+		    u32 *new_slot)
+{
+	u32 active = 0, key[4], slot, val;
+	void __iomem *base;
+	int ret;
+
+	mutex_lock(&p->lock);
+	if (p->mode != AIROHA_PON_GPON && p->mode != AIROHA_PON_XGPON &&
+	    p->mode != AIROHA_PON_XGSPON) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	ret = xpon_drain_begin_unlocked(p, &active);
+	if (ret) {
+		dev_err(p->dev, "drain before key rotation failed (%d)\n", ret);
+		goto out;
+	}
+
+	get_random_bytes(key, sizeof(key));
+
+	if (p->mode == AIROHA_PON_GPON) {
+		int i;
+
+		for (i = 0; i < 4; i++)
+			writel(key[i], p->gpon + XPON_GPON_AES_SHADOW_KEY0 +
+				       i * 4);
+		wmb();
+		val = readl(p->gpon + XPON_GPON_AES_KEY_SWITCH);
+		writel(val | BIT(0), p->gpon + XPON_GPON_AES_KEY_SWITCH);
+		ret = readl_poll_timeout(p->gpon + XPON_GPON_AES_KEY_SWITCH,
+					 val, val & BIT(31), 10, 5000);
+		if (!ret) {
+			p->active_key_slot ^= 1;
+			slot = p->active_key_slot;
+		}
+	} else {
+		int i;
+
+		if (requested_slot < 2 && requested_slot != p->active_key_slot)
+			slot = requested_slot;
+		else
+			slot = p->active_key_slot ^ 1;
+
+		base = p->xgpon;
+		for (i = 0; i < 4; i++) {
+			writel(key[i], base + XPON_XG_AES_UC_IDX0_KEY0 +
+				       slot * 0x10 + i * 4);
+			writel(key[i], base + XPON_XG_AES_BC_IDX0_KEY0 +
+				       slot * 0x10 + i * 4);
+		}
+		wmb();
+		val = readl(base + XPON_XG_AES_KEY_VLD);
+		val |= (slot ? XPON_XG_AES_UC_IDX1_VLD :
+			       XPON_XG_AES_UC_IDX0_VLD) |
+		       (slot ? XPON_XG_AES_BC_IDX1_VLD :
+			       XPON_XG_AES_BC_IDX0_VLD);
+		writel(val, base + XPON_XG_AES_KEY_VLD);
+		writel(XPON_XG_AES_KEY_VALID | (slot ? XPON_XG_AES_KEY_IDX : 0),
+		       base + XPON_XG_AES_KEY_CTRL);
+		ret = readl_poll_timeout(base + XPON_XG_INT_STATUS, val,
+					 val & XPON_INT_AES_KEY_SWITCH_DONE,
+					 10, 5000);
+		if (!ret) {
+			writel(XPON_INT_AES_KEY_SWITCH_DONE,
+			       base + XPON_XG_INT_STATUS);
+			p->active_key_slot = slot;
+		}
+	}
+
+	if (ret) {
+		dev_err(p->dev, "PLOAM key switch failed (%d)\n", ret);
+		xpon_drain_finish_unlocked(p, active);
+		goto out;
+	}
+	ret = xpon_drain_finish_unlocked(p, active);
+	if (!ret) {
+		*new_slot = p->active_key_slot;
+		xpon_netlink_event(p, AIROHA_XPON_EVENT_KEY_ROTATED,
+				   p->active_key_slot, 0);
+	}
+out:
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
+/* -------------------------------------------------------------------------
+ * Netdevice
+ * ------------------------------------------------------------------------- */
+static const struct airoha_xpon_tcont *
+xpon_find_tcont_locked_read(struct airoha_xpon_dev *p, u16 vid, bool oam,
+			    u32 *ch_out)
+{
+	u32 ch;
+
+	if (oam) {
+		ch = p->omci_channel;
+		if (ch < 32 && READ_ONCE(p->tconts[ch].valid)) {
+			*ch_out = ch;
+			return &p->tconts[ch];
+		}
+		for (ch = 0; ch < 32; ch++) {
+			if (READ_ONCE(p->tconts[ch].valid)) {
+				*ch_out = ch;
+				return &p->tconts[ch];
+			}
+		}
+		return NULL;
+	}
+	for (ch = 0; ch < 32; ch++) {
+		if (READ_ONCE(p->tconts[ch].valid) &&
+		    READ_ONCE(p->tconts[ch].outer_vid) == vid) {
+			*ch_out = ch;
+			return &p->tconts[ch];
+		}
+	}
+	if (READ_ONCE(p->tconts[0].valid)) {
+		*ch_out = 0;
+		return &p->tconts[0];
+	}
+	for (ch = 0; ch < 32; ch++) {
+		if (READ_ONCE(p->tconts[ch].valid)) {
+			*ch_out = ch;
+			return &p->tconts[ch];
+		}
+	}
+	return NULL;
+}
+
+static bool xpon_skb_is_omci(struct sk_buff *skb)
+{
+	__be16 buf;
+	__be16 *proto;
+
+	if (skb->protocol == htons(XPON_OMCI_ETHERTYPE))
+		return true;
+	if (skb->len < ETH_HLEN)
+		return false;
+	proto = skb_header_pointer(skb, ETH_ALEN * 2, sizeof(buf), &buf);
+	return proto && *proto == htons(XPON_OMCI_ETHERTYPE);
+}
+
+static u16 xpon_skb_vid(struct sk_buff *skb)
+{
+	__be16 buf;
+	__be16 *tci;
+
+	if (skb_vlan_tag_present(skb))
+		return skb_vlan_tag_get(skb) & 0xfff;
+	if (skb->protocol == htons(ETH_P_8021Q) && skb->len >= ETH_HLEN + 4) {
+		tci = skb_header_pointer(skb, ETH_HLEN, sizeof(buf), &buf);
+		if (tci)
+			return ntohs(*tci) & 0xfff;
+	}
+	return 0;
+}
+
+static netdev_tx_t xpon_netdev_start_xmit(struct sk_buff *skb,
+					  struct net_device *ndev)
+{
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv->xpon;
+	const struct airoha_xpon_tcont *t;
+	u32 ch = 0, vid;
+	unsigned int len = skb->len;
+	u16 gem;
+	u8 qid;
+	bool oam;
+	int ret;
+
+	if (!p || !p->bus || !p->bus->qdma1_tx_xpon)
+		goto drop;
+
+	oam = xpon_skb_is_omci(skb);
+	vid = xpon_skb_vid(skb);
+	t = xpon_find_tcont_locked_read(p, vid, oam, &ch);
+	if (!t)
+		goto drop;
+
+	gem = oam && p->omci_gem_set ? p->omci_gem :
+				       READ_ONCE(t->gem_or_llid);
+	qid = READ_ONCE(t->default_qid) & 0x7;
+	/*
+	 * The host bus hook qdma1_tx_xpon() CONSUMES the skb on every path
+	 * (frees it on error, keeps it in the TX ring on success).  From this
+	 * call onward the skb must never be touched or freed again.
+	 */
+	ret = p->bus->qdma1_tx_xpon(skb, gem, (u8)ch, qid, oam, oam);
+	if (ret) {
+		ndev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+	ndev->stats.tx_packets++;
+	ndev->stats.tx_bytes += len;
+	return NETDEV_TX_OK;
+
+drop:
+	/* Preliminary drops before the hook: this module still owns the skb. */
+	dev_kfree_skb_any(skb);
+	ndev->stats.tx_dropped++;
+	return NETDEV_TX_OK;
+}
+
+static int xpon_netdev_open(struct net_device *ndev)
+{
+	netif_start_queue(ndev);
+	return 0;
+}
+
+static int xpon_netdev_stop(struct net_device *ndev)
+{
+	netif_stop_queue(ndev);
+	return 0;
+}
+
+static void xpon_netdev_get_stats64(struct net_device *ndev,
+				    struct rtnl_link_stats64 *stats)
+{
+	stats->tx_packets = READ_ONCE(ndev->stats.tx_packets);
+	stats->tx_bytes = READ_ONCE(ndev->stats.tx_bytes);
+	stats->rx_packets = READ_ONCE(ndev->stats.rx_packets);
+	stats->rx_bytes = READ_ONCE(ndev->stats.rx_bytes);
+	stats->tx_dropped = READ_ONCE(ndev->stats.tx_dropped);
+}
+
+static int xpon_netdev_set_mac_address(struct net_device *ndev, void *addr)
+{
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv ? priv->xpon : NULL;
+	int ret;
+
+	ret = eth_mac_addr(ndev, addr);
+	if (ret)
+		return ret;
+
+	if (p && p->bus && p->bus->set_xpon_mac_addr)
+		p->bus->set_xpon_mac_addr(ndev->dev_addr);
+
+	return 0;
+}
+
+static int xpon_netdev_setup_tc(struct net_device *ndev,
+				enum tc_setup_type type, void *type_data)
+{
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv ? priv->xpon : NULL;
+
+	if (!p || !p->bus || !p->bus->ppe_setup_tc)
+		return -EOPNOTSUPP;
+
+	return p->bus->ppe_setup_tc(ndev, (int)type, type_data);
+}
+
+static const struct net_device_ops xpon_netdev_ops = {
+	.ndo_open = xpon_netdev_open,
+	.ndo_stop = xpon_netdev_stop,
+	.ndo_start_xmit = xpon_netdev_start_xmit,
+	.ndo_get_stats64 = xpon_netdev_get_stats64,
+	.ndo_set_mac_address = xpon_netdev_set_mac_address,
+	.ndo_setup_tc = xpon_netdev_setup_tc,
+};
+
+static void xpon_netdev_setup(struct net_device *ndev)
+{
+	ether_setup(ndev);
+	ndev->netdev_ops = &xpon_netdev_ops;
+	ndev->priv_flags |= IFF_NO_QUEUE;
+	ndev->hw_features |= NETIF_F_HW_TC;
+	ndev->features |= NETIF_F_HW_TC;
+	ndev->needs_free_netdev = true;
+	ndev->min_mtu = ETH_MIN_MTU;
+	ndev->max_mtu = 2048;
+}
+
+static void xpon_rx_cb(struct sk_buff *skb, u32 meta0, u32 meta1, void *ctx)
+{
+	struct airoha_xpon_dev *p = ctx;
+
+	if (!p || !p->netdev)
+		return;
+	WRITE_ONCE(p->netdev->stats.rx_packets,
+		   READ_ONCE(p->netdev->stats.rx_packets) + 1);
+	WRITE_ONCE(p->netdev->stats.rx_bytes,
+		   READ_ONCE(p->netdev->stats.rx_bytes) + skb->len);
+	(void)meta0;
+	(void)meta1;
+}
+
+/* -------------------------------------------------------------------------
+ * DT parsing and probe / remove
+ * ------------------------------------------------------------------------- */
+static void xpon_parse_dt_serial(struct airoha_xpon_dev *p)
+{
+	struct nvmem_cell *cell;
+	size_t len = 0;
+	u8 *buf;
+
+	cell = nvmem_cell_get(p->dev, "pon-serial");
+	if (IS_ERR(cell))
+		return;
+	buf = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buf))
+		return;
+
+	mutex_lock(&p->lock);
+	if (len == 12 && !hex2bin(&p->auth.serial[4], (const char *)buf + 4, 4)) {
+		memcpy(p->auth.serial, buf, 4);
+		memcpy(p->auth.vendor, buf, 4);
+		p->auth.vendor[4] = '\0';
+		p->auth.valid = true;
+	} else if (len == AIROHA_NL_SERIAL_NUMBER_LEN) {
+		memcpy(p->auth.serial, buf, AIROHA_NL_SERIAL_NUMBER_LEN);
+		memcpy(p->auth.vendor, buf, 4);
+		p->auth.vendor[4] = '\0';
+		p->auth.valid = true;
+	}
+	mutex_unlock(&p->lock);
+	kfree(buf);
+}
+
+static void xpon_parse_dt_tconts(struct airoha_xpon_dev *p)
+{
+	struct device_node *np = p->dev->of_node;
+	const char *prop = "airoha,tcont-table";
+	u32 v;
+	int count, rec;
+
+	p->omci_channel = 0xff;
+	p->omci_gem_set = false;
+	if (!of_property_read_u32(np, "airoha,omci-channel", &v)) {
+		if (v < 32)
+			p->omci_channel = (u8)v;
+	}
+	if (!of_property_read_u32(np, "airoha,omci-gem", &v)) {
+		p->omci_gem = v & 0xffff;
+		p->omci_gem_set = true;
+	}
+
+	count = of_property_count_elems_of_size(np, prop, sizeof(u32));
+	if (count <= 0 || count % 4)
+		return;
+	for (rec = 0; rec < count / 4; rec++) {
+		u32 ch, gem, vid, flags;
+
+		if (of_property_read_u32_index(np, prop, rec * 4 + 0, &ch) ||
+		    of_property_read_u32_index(np, prop, rec * 4 + 1, &gem) ||
+		    of_property_read_u32_index(np, prop, rec * 4 + 2, &vid) ||
+		    of_property_read_u32_index(np, prop, rec * 4 + 3, &flags))
+			continue;
+		if (ch >= 32 || gem > 0xffff || vid > 0xfff || !(flags & 1))
+			continue;
+		memset(&p->tconts[ch], 0, sizeof(p->tconts[ch]));
+		p->tconts[ch].from_dt = true;
+		p->tconts[ch].alloc_id = (u16)gem;
+		p->tconts[ch].gem_or_llid = (u16)gem;
+		p->tconts[ch].outer_vid = (u16)vid;
+		p->tconts[ch].default_qid = (flags >> 8) & 0x7;
+		p->tconts[ch].pbit_override = (flags & 0x80) ?
+					      ((flags >> 4) & 0x7) : 0xff;
+		p->tconts[ch].ani_tpid = 0x8100;
+		WRITE_ONCE(p->tconts[ch].valid, 1);
+	}
+	smp_wmb();
+}
+
+static void xpon_recover_work(struct work_struct *work)
+{
+	struct airoha_xpon_dev *p = container_of(to_delayed_work(work),
+						 struct airoha_xpon_dev,
+						 recover_work);
+	struct airoha_bosa_telemetry bt;
+	bool los = false;
+
+	mutex_lock(&p->lock);
+	if (p->mode != AIROHA_PON_OFF) {
+		if (!xpon_bosa_telemetry(p, &bt))
+			los = bt.rx_power_uw < 2U;
+		p->los_active = los;
+		xpon_update_leds_locked(p);
+		schedule_delayed_work(&p->recover_work, HZ);
+	} else {
+		p->los_active = false;
+		xpon_update_leds_locked(p);
+	}
+	mutex_unlock(&p->lock);
+}
+
+static int xpon_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct net_device *ndev;
+	struct airoha_xpon_netdev_priv *priv;
+	struct airoha_xpon_dev *p;
+	struct resource *res;
+	const char *name = "pon0";
+	u8 mac_addr[ETH_ALEN];
+	int ret;
+
+	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->dev = dev;
+	mutex_init(&p->lock);
+	INIT_DELAYED_WORK(&p->recover_work, xpon_recover_work);
+	p->mode = AIROHA_PON_OFF;
+	p->omci_channel = 0xff;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	p->mac_base = devm_ioremap(dev, res ? res->start : AIROHA_XPON_TOP_BASE,
+				   0x8000);
+	p->qdma1 = devm_ioremap(dev, AIROHA_QDMA1_WAN_BASE, 0x2000);
+	p->scu = devm_ioremap(dev, AIROHA_SCU_BASE, 0x1000);
+	if (!p->mac_base || !p->qdma1 || !p->scu) {
+		dev_err(dev, "failed to map xPON MAC/QDMA1/SCU windows\n");
+		return -ENOMEM;
+	}
+	p->gpon = p->mac_base + 0x4000;
+	p->xgpon = p->mac_base + 0x5000;
+	p->epon = p->mac_base + 0x6000;
+
+	p->irq = platform_get_irq(pdev, 0);
+	if (p->irq < 0) {
+		dev_err(dev, "missing xPON MAC IRQ (DT GIC SPI 42): %d\n",
+			p->irq);
+		return p->irq;
+	}
+
+	if (of_find_property(dev->of_node, "airoha,netdev-name", NULL)) {
+		if (!of_property_read_string(dev->of_node, "airoha,netdev-name",
+					     &name) && dev_valid_name(name) &&
+		    !strchr(name, '%'))
+			;
+		else
+			name = "pon0";
+	}
+	ndev = alloc_netdev(sizeof(*priv), name, NET_NAME_UNKNOWN,
+			    xpon_netdev_setup);
+	if (!ndev)
+		return -ENOMEM;
+	priv = netdev_priv(ndev);
+	priv->xpon = p;
+	p->netdev = ndev;
+	SET_NETDEV_DEV(ndev, dev);
+
+	if (!of_get_mac_address(dev->of_node, mac_addr) &&
+	    is_valid_ether_addr(mac_addr))
+		eth_hw_addr_set(ndev, mac_addr);
+	else
+		eth_hw_addr_random(ndev);
+
+	xpon_parse_dt_tconts(p);
+	xpon_parse_dt_serial(p);
+
+	ret = register_netdev(ndev);
+	if (ret) {
+		dev_err(dev, "register_netdev(%s) failed: %d\n", ndev->name, ret);
+		free_netdev(ndev);
+		p->netdev = NULL;
+		return ret;
+	}
+
+	ret = devm_request_threaded_irq(dev, p->irq, NULL, xpon_irq_thread_fn,
+					IRQF_ONESHOT, "airoha-xpon", p);
+	if (ret) {
+		dev_err(dev, "request_threaded_irq(%d) failed: %d\n", p->irq,
+			ret);
+		unregister_netdev(ndev);
+		p->netdev = NULL;
+		return ret;
+	}
+
+	p->bus = airoha_soc_bus_get();
+	if (p->bus && p->bus->set_xpon_mac_addr)
+		p->bus->set_xpon_mac_addr(ndev->dev_addr);
+	if (p->bus && p->bus->qdma1_rx_register) {
+		ret = p->bus->qdma1_rx_register(xpon_rx_cb, p);
+		if (!ret)
+			p->rx_registered = true;
+		else
+			dev_warn(dev, "qdma1_rx_register failed: %d\n", ret);
+	}
+
+	p->dp_ops.abi_version = AIROHA_XPON_DP_ABI_V1;
+	p->dp_ops.xpon_netdev = ndev;
+	p->dp_ops.get_active_mode = xpon_dp_get_active_mode;
+	p->dp_ops.resolve_egress = xpon_dp_resolve_egress;
+	p->dp_ops.purge_ppe_by_tcont = xpon_dp_purge_ppe_by_tcont;
+	ret = airoha_register_xpon_dp_ops(&p->dp_ops);
+	if (!ret) {
+		p->ops_registered = true;
+	} else if (ret == -ENODEV) {
+		dev_info(dev,
+			 "host xPON dp_ops registry unavailable; standalone mode (netlink still active)\n");
+	} else {
+		dev_warn(dev, "airoha_register_xpon_dp_ops failed: %d\n", ret);
+	}
+
+	platform_set_drvdata(pdev, p);
+
+	led_trigger_register_simple("pon0-online", &p->led_online);
+	led_trigger_register_simple("pon0-registration", &p->led_reg);
+	led_trigger_register_simple("pon0-los", &p->led_los);
+
+	mutex_lock(&airoha_xpon_global_lock);
+	rcu_assign_pointer(airoha_xpon_global, p);
+	mutex_unlock(&airoha_xpon_global_lock);
+
+	schedule_delayed_work(&p->recover_work, HZ);
+
+	dev_info(dev,
+		 "xPON MAC ready: netdev=%s irq=%d mac=0x%lx qdma1=0x%lx\n",
+		 ndev->name, p->irq, res ? (unsigned long)res->start :
+		 (unsigned long)AIROHA_XPON_TOP_BASE,
+		 (unsigned long)AIROHA_QDMA1_WAN_BASE);
+	return 0;
+}
+
+static void xpon_remove(struct platform_device *pdev)
+{
+	struct airoha_xpon_dev *p = platform_get_drvdata(pdev);
+	struct net_device *ndev = p->netdev;
+	int ch;
+
+	cancel_delayed_work_sync(&p->recover_work);
+	led_trigger_unregister_simple(p->led_online);
+	led_trigger_unregister_simple(p->led_reg);
+	led_trigger_unregister_simple(p->led_los);
+
+	/* Remove the dataplane ops first, then wait for RCU readers. */
+	if (p->ops_registered)
+		airoha_unregister_xpon_dp_ops(&p->dp_ops);
+
+	mutex_lock(&airoha_xpon_global_lock);
+	rcu_assign_pointer(airoha_xpon_global, NULL);
+	mutex_unlock(&airoha_xpon_global_lock);
+	synchronize_rcu();
+
+	if (p->rx_registered && p->bus && p->bus->qdma1_rx_unregister)
+		p->bus->qdma1_rx_unregister(p);
+	if (p->bus)
+		airoha_soc_bus_put(p->bus);
+
+	mutex_lock(&p->lock);
+	for (ch = 0; ch < 32; ch++) {
+		if (READ_ONCE(p->tconts[ch].valid))
+			xpon_tcont_retire_unlocked(p, (u8)ch, true);
+	}
+	if (p->mode != AIROHA_PON_OFF) {
+		xpon_irq_program(p, p->mode, false);
+		/* Quiet the MAC before the module goes away. */
+		xpon_mac_tx_stop_unlocked(p);
+	}
+	mutex_unlock(&p->lock);
+
+	if (ndev) {
+		unregister_netdev(ndev);
+		p->netdev = NULL;
+	}
+	xpon_frontend_unprepare(p);
+	xpon_frontend_put(p);
+}
+
+static const struct of_device_id xpon_of_match[] = {
+	{ .compatible = "airoha,airoha-xpon-mac" },
+	{ .compatible = "airoha,an7581-xpon-mac" },
+	{ .compatible = "airoha,an7583-xpon-mac" },
+	{ .compatible = "airoha,an7552-xpon-mac" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, xpon_of_match);
+
+static struct platform_driver airoha_xpon_driver = {
+	.probe = xpon_probe,
+	.remove = xpon_remove,
+	.driver = {
+		.name = "airoha-xpon",
+		.of_match_table = xpon_of_match,
+	},
+};
+
+static int __init airoha_xpon_init(void)
+{
+	int ret;
+
+	ret = xpon_netlink_register();
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&airoha_xpon_driver);
+	if (ret)
+		xpon_netlink_unregister();
+	return ret;
+}
+
+static void __exit airoha_xpon_exit(void)
+{
+	platform_driver_unregister(&airoha_xpon_driver);
+	xpon_netlink_unregister();
+}
+
+module_init(airoha_xpon_init);
+module_exit(airoha_xpon_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Airoha Open SoC Enablement contributors");
+MODULE_DESCRIPTION("Airoha xPON MAC platform driver, DP ops and Generic Netlink control");
+MODULE_ALIAS("platform:airoha-xpon");

@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Enable the FTTR detection service and run it once so the LuCI menu
+# dependency reflects the current hardware capability right after install.
+
+/etc/init.d/airoha-fttr-detect enable
+/etc/init.d/airoha-fttr-detect start
+
+exit 0

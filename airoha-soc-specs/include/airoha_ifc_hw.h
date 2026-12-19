@@ -15,8 +15,19 @@
 #define AIROHA_FE_IFC_DATA1_REG         0x0214U
 #define AIROHA_FE_IFC_DATA2_REG         0x0218U
 #define AIROHA_FE_IFC_DATA3_REG         0x021cU
-#define AIROHA_FE_IFC_UDF_REG(i)        (0x0220U + ((uint32_t)(i) << 2)) /* i = 0..15 */
 #define AIROHA_FE_IFC_CNT_ID_REG(idx)   (0x0240U + (((uint32_t)(idx) / 8U) << 2))
+
+/*
+ * The 16 UDF extractors share 8 registers (0x0220..0x023c), two 16-bit
+ * selectors per register (do not overlap CNT_ID at 0x0240..0x025c):
+ *   bits [1:0]   / [17:16] = extraction base (0=L2, 1=L3, 2=L4, 3=reserved)
+ *   bits [15:2]  / [31:18] = 14-bit byte offset (mask 0x3FFF)
+ */
+#define AIROHA_FE_IFC_UDF_PAIR_REG(i)   (0x0220U + (((uint32_t)(i) >> 1) << 2))
+#define AIROHA_FE_IFC_UDF_BASE_SHIFT(i) ((((uint32_t)(i)) & 1U) << 4)
+#define AIROHA_FE_IFC_UDF_OFFSET_SHIFT(i) (2U + ((((uint32_t)(i)) & 1U) << 4))
+#define AIROHA_FE_IFC_UDF_BASE_MASK(i)  (0x3U << AIROHA_FE_IFC_UDF_BASE_SHIFT(i))
+#define AIROHA_FE_IFC_UDF_OFFSET_MASK(i) (0x3FFFU << AIROHA_FE_IFC_UDF_OFFSET_SHIFT(i))
 
 /* Fast VIP Bypass Table (i = 0..31) */
 #define AIROHA_FE_VIP_EN_REG(i)         (0x0300U + ((uint32_t)(i) << 3))

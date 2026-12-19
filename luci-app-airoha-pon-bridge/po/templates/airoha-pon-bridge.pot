@@ -1,0 +1,620 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8"
+
+msgid "PON L2 Bridge"
+msgstr ""
+
+msgid "Link Down"
+msgstr ""
+
+msgid "Link Up"
+msgstr ""
+
+msgid "Multi-WAN plugin is currently enabled. Disable Multi-WAN or configure L2 bridging inside Multi-WAN to avoid conflicting br-lan / pon0 management."
+msgstr ""
+
+msgid "At least one LAN port must stay in br-lan so you are not locked out of LuCI/SSH (leave one port unassigned or enable the override option)."
+msgstr ""
+
+msgid "Multiple bridges share the same uplink %s. Combine their LAN ports into a single bridge rule to avoid kernel -EBUSY."
+msgstr ""
+
+msgid "LAN port %s is assigned untagged to multiple bridges."
+msgstr ""
+
+msgid "Tagged VLAN port %s is assigned to multiple bridges."
+msgstr ""
+
+msgid "Bridge %s uses VLAN %s which is managed by active IPTV v2."
+msgstr ""
+
+msgid "LAN port %s is already used by active IPTV v2."
+msgstr ""
+
+msgid "Device %s is already enslaved in unmanaged bridge %s. Remove it in Network -> Interfaces -> Devices first."
+msgstr ""
+
+msgid "Unmanaged 802.1Q device %s conflicts with bridge %s. Remove it first."
+msgstr ""
+
+msgid "Bridge %s must have at least one downstream LAN port selected."
+msgstr ""
+
+msgid "Invalid bridge ID. Use 1-10 lowercase letters, digits, or underscore starting with a letter."
+msgstr ""
+
+msgid "Duplicate bridge ID \"%s\"."
+msgstr ""
+
+msgid "Bridge %s has an invalid VLAN ID (expected 1-4094 or blank)."
+msgstr ""
+
+msgid "Bridge %s has an invalid 802.1p PCP priority (expected 0-7 or blank)."
+msgstr ""
+
+msgid "Bridge %s references unavailable LAN port %s."
+msgstr ""
+
+msgid "Bridge %s has an invalid tagged port entry \"%s\" (expected lanX:vid)."
+msgstr ""
+
+msgid "Bridge %s tagged port %s requires an explicit VLAN ID when uplink is transparent."
+msgstr ""
+
+msgid "Active interface \"%s\" still uses %s. Enable auto-disable or disable it manually to avoid DHCP/PPPoE interference."
+msgstr ""
+
+msgid "Firewall wan-zone auto-binding is off. Ensure every pb_* bridge interface belongs to a firewall zone with Hardware Flow Offloading enabled, otherwise L2 bridging falls back to CPU."
+msgstr ""
+
+msgid "Firewall Software/Hardware Flow Offloading is currently disabled. Enable it for 0% CPU hardware L2 bridging."
+msgstr ""
+
+msgid "OLT OMCI configured DSCP-to-Pbit mapping (unmarked=1) on a unicast GEM. Upstream L2 flows may safely fall back to CPU while downstream remains hardware-offloaded."
+msgstr ""
+
+msgid "PON L2 Bridge is enabled, but no bridge rules are enabled yet."
+msgstr ""
+
+msgid "Uplink %s mixes a transparent bridge with a VLAN-tagged bridge. Prefer separate VLAN bridges when possible."
+msgstr ""
+
+msgid "All physical ports bound to HW flowtable"
+msgstr ""
+
+msgid "Missing in flowtable: %s"
+msgstr ""
+
+msgid "HW flowtable inactive"
+msgstr ""
+
+msgid "PPE disabled"
+msgstr ""
+
+msgid "PON not attached to PPE"
+msgstr ""
+
+msgid "Broadband Bridge"
+msgstr ""
+
+msgid "Full Transparent Bridge"
+msgstr ""
+
+msgid "IPTV Tagged Mux"
+msgstr ""
+
+msgid "IPTV Dedicated Port"
+msgstr ""
+
+msgid "Preset loaded into draft. Verify the VLAN IDs and LAN ports, then click \"Save & Apply\" to activate."
+msgstr ""
+
+msgid "Failed to save configuration"
+msgstr ""
+
+msgid "Validation Failed"
+msgstr ""
+
+msgid "Failed to apply bridge configuration"
+msgstr ""
+
+msgid "Apply Failed"
+msgstr ""
+
+msgid "PON L2 Bridge configuration applied. Network and firewall are reloading; hardware flowtable status will refresh automatically."
+msgstr ""
+
+msgid "PON L2 Bridge disabled and managed network/firewall changes have been cleaned up."
+msgstr ""
+
+msgid "Error"
+msgstr ""
+
+msgid "Confirm Rollback"
+msgstr ""
+
+msgid "This will disable PON L2 Bridge, remove all pb_* managed bridges/interfaces, and restore br-lan ports, firewall settings, and disabled WAN interfaces from the saved snapshot."
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Original network and firewall configuration restored. Reloading services..."
+msgstr ""
+
+msgid "Restore Original Config"
+msgstr ""
+
+msgid "Preview Generated Configuration"
+msgstr ""
+
+msgid "Compiling UCI network and firewall plan..."
+msgstr ""
+
+msgid "Validation Errors"
+msgstr ""
+
+msgid "Warnings"
+msgstr ""
+
+msgid "Close"
+msgstr ""
+
+msgid "Save & Apply Now"
+msgstr ""
+
+msgid "e.g. Broadband Bridge"
+msgstr ""
+
+msgid "1-4094 (blank = transparent)"
+msgstr ""
+
+msgid "0-7 (optional)"
+msgstr ""
+
+msgid "VLAN ID"
+msgstr ""
+
+msgid "Remove"
+msgstr ""
+
+msgid "No tagged LAN ports added."
+msgstr ""
+
+msgid "Detected VLANs:"
+msgstr ""
+
+msgid "Edit Bridge Rule"
+msgstr ""
+
+msgid "Add Bridge Rule"
+msgstr ""
+
+msgid "Bridge ID"
+msgstr ""
+
+msgid "1-10 lowercase letters, digits or underscore (creates br-pb_<id>)."
+msgstr ""
+
+msgid "Display Name"
+msgstr ""
+
+msgid "Friendly label shown in the bridge table."
+msgstr ""
+
+msgid "Uplink Device"
+msgstr ""
+
+msgid "Usually pon0 for Airoha AN7581/AN7583 optical uplink."
+msgstr ""
+
+msgid "Uplink VLAN ID"
+msgstr ""
+
+msgid "Leave blank for full transparent pass-through (all VLANs)."
+msgstr ""
+
+msgid "802.1p Priority (PCP)"
+msgstr ""
+
+msgid "Optional egress QoS mapping (0-7), e.g. 0 or 4."
+msgstr ""
+
+msgid "Untagged Downstream LAN Ports (Stripped / Access)"
+msgstr ""
+
+msgid "Selected ports are detached from br-lan and connected directly to this bridge (e.g. main router WAN port)."
+msgstr ""
+
+msgid "Tagged Downstream LAN Ports (Single-Line Multiplexing)"
+msgstr ""
+
+msgid "Enter a valid VLAN ID (1-4094) for the tagged LAN port."
+msgstr ""
+
+msgid "Add Tagged Port"
+msgstr ""
+
+msgid "Creates <lanX>.<vid> so one cable can carry Internet untagged + IPTV tagged (or keep a port in br-lan while trunking a VLAN)."
+msgstr ""
+
+msgid "Enable this bridge rule"
+msgstr ""
+
+msgid "Uncheck to keep the rule saved without activating it."
+msgstr ""
+
+msgid "IGMP Snooping & IPTV HW Multicast"
+msgstr ""
+
+msgid "Recommended for IPTV bridges; sets igmp_snooping=1 and enables IGMP snooping."
+msgstr ""
+
+msgid "Downstream Port Isolation"
+msgstr ""
+
+msgid "Isolates multiple downstream LAN ports on the same bridge from each other."
+msgstr ""
+
+msgid "Update Rule"
+msgstr ""
+
+msgid "Add Rule"
+msgstr ""
+
+msgid "Multi-WAN Conflict Detected"
+msgstr ""
+
+msgid "luci-app-airoha-multiwan is currently enabled and manages br-lan / pon0. Use Multi-WAN for bridging or disable it before activating this plugin. "
+msgstr ""
+
+msgid "Open Multi-WAN"
+msgstr ""
+
+msgid "Unsaved Changes"
+msgstr ""
+
+msgid "Review your bridge rules below, then click \"Preview Plan\" or \"Save & Apply\" to activate."
+msgstr ""
+
+msgid "Validation Error"
+msgstr ""
+
+msgid "Notice"
+msgstr ""
+
+msgid "Hardware Bridge Offload Incomplete"
+msgstr ""
+
+msgid "Click to create a bridge rule for this VLAN"
+msgstr ""
+
+msgid "No VLAN reported by OLT OMCI or local config (normal for EPON / TR-069); enter your ISP VLAN manually."
+msgstr ""
+
+msgid "PON Optical Uplink"
+msgstr ""
+
+msgid "Link UP"
+msgstr ""
+
+msgid "Link DOWN"
+msgstr ""
+
+msgid "Absent"
+msgstr ""
+
+msgid "In Flowtable"
+msgstr ""
+
+msgid "Not in FT"
+msgstr ""
+
+msgid "%d unicast / %d multicast"
+msgstr ""
+
+msgid "Detected PON VLANs (OLT OMCI / Local Config):"
+msgstr ""
+
+msgid "Local %s"
+msgstr ""
+
+msgid "Local UCI"
+msgstr ""
+
+msgid "PPE Hardware Offload"
+msgstr ""
+
+msgid "HW Ready"
+msgstr ""
+
+msgid "Not Ready"
+msgstr ""
+
+msgid "HW Active"
+msgstr ""
+
+msgid "HW Inactive"
+msgstr ""
+
+msgid "Bindings %d"
+msgstr ""
+
+msgid "Total %d"
+msgstr ""
+
+msgid "IPTV HW Multicast"
+msgstr ""
+
+msgid "L2 IGMP snooping hardware replication"
+msgstr ""
+
+msgid "Enabled"
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "Physical LAN Ports"
+msgstr ""
+
+msgid "%d LAN ports"
+msgstr ""
+
+msgid "No LAN link detected"
+msgstr ""
+
+msgid "Unassigned"
+msgstr ""
+
+msgid "Bound in HW flowtable"
+msgstr ""
+
+msgid "Not in HW flowtable"
+msgstr ""
+
+msgid "Quick Bridge Presets & Port Topology"
+msgstr ""
+
+msgid "Pick a one-click topology template or click a detected VLAN below, then inspect live physical port & flowtable bindings."
+msgstr ""
+
+msgid "Broadband Pure Bridge"
+msgstr ""
+
+msgid "Bridge your ISP broadband VLAN untagged to a LAN port (e.g. %s) for main router PPPoE/DHCP dialing while keeping remaining ports in br-lan."
+msgstr ""
+
+msgid "Pass raw pon0 (all VLANs intact) straight to %s so your main router handles all local ISP VLAN tags without configuring VLAN IDs here."
+msgstr ""
+
+msgid "Internet + IPTV Single-Line"
+msgstr ""
+
+msgid "Trunk"
+msgstr ""
+
+msgid "Carry broadband VLAN untagged + IPTV VLAN tagged over one port (%s) with IGMP snooping & IGMP snooping."
+msgstr ""
+
+msgid "Internet + Dedicated IPTV"
+msgstr ""
+
+msgid "Bridge broadband VLAN to %s and IPTV VLAN to %s separately with hardware multicast enabled while keeping management ports safe."
+msgstr ""
+
+msgid "Configure Bridge Preset"
+msgstr ""
+
+msgid "Configure Broadband Pure Bridge Preset"
+msgstr ""
+
+msgid "Configure Internet + IPTV Single-Line Preset"
+msgstr ""
+
+msgid "Configure Internet + Dedicated IPTV Preset"
+msgstr ""
+
+msgid "Broadband VLAN ID (ISP)"
+msgstr ""
+
+msgid "Enter your ISP broadband VLAN (1-4094)"
+msgstr ""
+
+msgid "ISP VLAN varies by region and carrier. Check your original ONT or click a detected VLAN above."
+msgstr ""
+
+msgid "Primary Bridge LAN Port"
+msgstr ""
+
+msgid "Detached from br-lan to connect to your main router WAN port."
+msgstr ""
+
+msgid "IPTV VLAN ID (ISP)"
+msgstr ""
+
+msgid "Enter your ISP IPTV VLAN (1-4094)"
+msgstr ""
+
+msgid "Must differ from the broadband VLAN ID."
+msgstr ""
+
+msgid "Dedicated IPTV LAN Port"
+msgstr ""
+
+msgid "Must differ from the broadband port and leave at least one port in br-lan."
+msgstr ""
+
+msgid "Please enter a valid broadband VLAN ID (1-4094)."
+msgstr ""
+
+msgid "Please enter a valid IPTV VLAN ID (1-4094)."
+msgstr ""
+
+msgid "Broadband VLAN ID and IPTV VLAN ID must be different."
+msgstr ""
+
+msgid "Broadband port and dedicated IPTV port must be different."
+msgstr ""
+
+msgid "Load into Draft"
+msgstr ""
+
+msgid "Each rule compiles a vlan_filtering=0 hardware bridge, proto=none interface, and firewall4 wan-zone flowtable binding."
+msgstr ""
+
+msgid "Controls automatic firewall4 flowtable enrollment, native WAN conflict handling, and LAN lockout protection."
+msgstr ""
+
+msgid "Real-time L2 bridge entries currently offloaded in Airoha PPE ASIC (auto-refreshes every 5s)."
+msgstr ""
+
+msgid "Pending Apply"
+msgstr ""
+
+msgid "Standby"
+msgstr ""
+
+msgid "HW Bridge Learning"
+msgstr ""
+
+msgid "SW Fallback"
+msgstr ""
+
+msgid "Transparent"
+msgstr ""
+
+msgid "Untag"
+msgstr ""
+
+msgid "Tag"
+msgstr ""
+
+msgid "IGMP / HW-MC"
+msgstr ""
+
+msgid "Isolate"
+msgstr ""
+
+msgid "Disable"
+msgstr ""
+
+msgid "Enable"
+msgstr ""
+
+msgid "Edit"
+msgstr ""
+
+msgid "Delete"
+msgstr ""
+
+msgid "Bridge Rules"
+msgstr ""
+
+msgid "Bridge"
+msgstr ""
+
+msgid "Uplink"
+msgstr ""
+
+msgid "Downstream LAN Ports"
+msgstr ""
+
+msgid "Features"
+msgstr ""
+
+msgid "Offload Status"
+msgstr ""
+
+msgid "Actions"
+msgstr ""
+
+msgid "No bridge rules configured yet. Pick a Quick Preset above or click \"+ Add Bridge Rule\" to get started."
+msgstr ""
+
+msgid "Hardware Offload & Safety Options"
+msgstr ""
+
+msgid "Auto-bind bridges to firewall wan zone"
+msgstr ""
+
+msgid "Required on Airoha AN7581/AN7583 so firewall4 puts pon0 and bridged LAN ports into the hardware flowtable (airoha_ppe_offload)."
+msgstr ""
+
+msgid "Auto-enable Firewall HW Flow Offloading"
+msgstr ""
+
+msgid "Automatically ensures flow_offloading=1 and flow_offloading_hw=1 in /etc/config/firewall."
+msgstr ""
+
+msgid "Auto-disable conflicting native WAN interfaces"
+msgstr ""
+
+msgid "Safely disables default wan/wan6 sharing the bridged PON uplink (backed up for one-click Rollback)."
+msgstr ""
+
+msgid "Allow removing all management ports from br-lan"
+msgstr ""
+
+msgid "Dangerous: only enable if you manage this ONU via Wi-Fi, serial console, or a tagged management VLAN."
+msgstr ""
+
+msgid "Live PPE Hardware Bridge Flows"
+msgstr ""
+
+msgid "%d bridge flows"
+msgstr ""
+
+msgid "Direction"
+msgstr ""
+
+msgid "Source MAC"
+msgstr ""
+
+msgid "Destination MAC"
+msgstr ""
+
+msgid "Mode"
+msgstr ""
+
+msgid "Hash"
+msgstr ""
+
+msgid "L2 Unicast"
+msgstr ""
+
+msgid "No active hardware L2 bridge flows yet. Once traffic (such as PPPoE or IPTV) flows through a bridged port, PPE will automatically learn and display hardware bridge entries here."
+msgstr ""
+
+msgid "Enable PON L2 Bridge and apply a rule to monitor real-time hardware L2 bridge flows here."
+msgstr ""
+
+msgid "PON L2 Hardware Bridge"
+msgstr ""
+
+msgid "Zero-pitfall hardware-accelerated PON to LAN L2 bridge configurator for Airoha AN7581/AN7583 ONUs."
+msgstr ""
+
+msgid "Bridge Enabled"
+msgstr ""
+
+msgid "Bridge Disabled"
+msgstr ""
+
+msgid "Preview Plan"
+msgstr ""
+
+msgid "Applying..."
+msgstr ""
+
+msgid "Save & Apply"
+msgstr ""
+
+msgid "Discard"
+msgstr ""
+
+msgid "Rollback"
+msgstr ""
+
+msgid "Refresh"
+msgstr ""

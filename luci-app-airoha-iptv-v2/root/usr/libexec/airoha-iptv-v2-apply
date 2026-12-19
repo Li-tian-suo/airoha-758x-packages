@@ -1,0 +1,85 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// Runtime helper generating procd arguments and rp_filter state for airoha-iptv-v2.
+
+'use strict';
+
+import { access, open, popen, readfile } from 'fs';
+import { cursor } from 'uci';
+
+function ubus_iface_dev(iface) {
+	if (!iface || iface == '')
+		return '';
+	let fd = popen("ubus call network.interface." + "'" + replace(iface, "'", "") + "'" + " status 2>/dev/null", 'r');
+	if (!fd)
+		return '';
+	let raw = fd.read('all') ?? '';
+	fd.close();
+	try {
+		let d = json(raw);
+		return d.l3_device || d.device || '';
+	}
+	catch (e) {
+		return '';
+	}
+}
+
+let u = cursor();
+if (!u || !u.load('airoha_iptv_v2'))
+	exit(0);
+
+let g = u.get_all('airoha_iptv_v2', 'global') || {};
+let up = u.get_all('airoha_iptv_v2', 'uplink') || {};
+let msd = u.get_all('airoha_iptv_v2', 'msd') || {};
+let m2u = u.get_all('airoha_iptv_v2', 'm2u') || {};
+
+let enabled = (g.enabled ?? '0') == '1';
+let cmd = ARGV[0] || 'apply';
+
+if (cmd == 'msd_args') {
+	if (!enabled || (msd.enabled ?? '0') != '1')
+		exit(0);
+	let bind_ip = msd.bind_ip || '0.0.0.0';
+	let port = msd.port || '4088';
+	let mcast_if = msd.mcast_if || ubus_iface_dev(up.iface || 'iptv');
+	let ring_kb = msd.ring_kb || '1024';
+	let precache_kb = msd.precache_kb || '256';
+	let rejoin_sec = msd.rejoin_sec || '60';
+	print('-b\n' + bind_ip + '\n');
+	print('-p\n' + port + '\n');
+	if (mcast_if != '') {
+		print('-m\n' + mcast_if + '\n');
+		print('-g\n' + mcast_if + '\n');
+		print('-u\n' + mcast_if + '\n');
+	}
+	print('-R\n' + ring_kb + '\n');
+	print('-P\n' + precache_kb + '\n');
+	print('-j\n' + rejoin_sec + '\n');
+	if (msd.fcc_addr && msd.fcc_addr != '')
+		print('-F\n' + msd.fcc_addr + '\n');
+	print('-s\n/var/run/airoha-iptv-msd/status.json\n');
+}
+else if (cmd == 'joiner_args') {
+	if (!enabled || (m2u.enabled ?? '0') != '1')
+		exit(0);
+	let ifn = m2u.ifname || ubus_iface_dev(up.iface || 'iptv');
+	let grps = m2u.groups;
+	if (!ifn || !grps)
+		exit(0);
+	if (type(grps) == 'string')
+		grps = [grps];
+	if (type(grps) != 'array' || length(grps) == 0)
+		exit(0);
+	let rj = m2u.rejoin_sec || '60';
+	print(ifn + ' ' + rj + ' ' + join(' ', grps) + '\n');
+}
+else if (cmd == 'apply') {
+	if (enabled) {
+		for (let p in ['/proc/sys/net/ipv4/conf/all/rp_filter', '/proc/sys/net/ipv4/conf/default/rp_filter']) {
+			if (access(p, 'w')) {
+				let f = open(p, 'w');
+				if (f) { f.write('0\n'); f.close(); }
+			}
+		}
+	}
+}

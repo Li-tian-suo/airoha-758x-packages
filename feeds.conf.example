@@ -1,3 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
 # Add to OpenWrt / ImmortalWrt (Linux 6.18+) feeds.conf.default:
-# During private stealth validation, point to your private SSH Git org; flip to HTTPS on public GPL-2.0 launch.
-src-git airoha git@github.com:crysister/airoha-packages.git
+# Local checkout (recommended while the tree is not published):
+src-link airoha /absolute/path/to/airoha-packages
+# Optional FTTR carrier feed (for H3C HM2004-DU / FTTR OLT boards):
+# src-link fttr /absolute/path/to/openwrt-fttr
+# Or replace with your published Git URL:
+# src-git airoha https://example.invalid/airoha-packages.git

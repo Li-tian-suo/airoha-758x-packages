@@ -1,0 +1,168 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Runtime FTTR capability detector. The AN7583 native OLT MAC lives at
+// 0x1fbe4000 (AIROHA_FTTR_OLT_MAC_BASE) and the OLT PHY at 0x1fbe5000
+// (AIROHA_FTTR_OLT_PHY_BASE). The control CLI reports this as HAS_FTTR_OLT
+// in its caps JSON; the detector mirrors that answer into UCI so the LuCI
+// menu dependency (airoha_fttr.capability.has_fttr_olt) follows runtime state.
+
+'use strict';
+
+import { popen, access, glob, unlink, writefile } from 'fs';
+import { cursor } from 'uci';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+const UCI_CONFIG = 'airoha_fttr';
+const UCI_SECTION = 'capability';
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function truthy(v) {
+	if (v == null) return false;
+	if (type(v) == 'bool') return v;
+	if (type(v) == 'int' || type(v) == 'double') return v != 0;
+	if (type(v) == 'string') {
+		const s = lc(trim(v));
+		return s == '1' || s == 'true' || s == 'yes' || s == 'on' || s == 'present';
+	}
+	return false;
+}
+
+function detect() {
+	const cli = cli_path();
+
+	if (!cli)
+		return { ok: false, fttr: false, has: false, chip: null, reason: 'airoha-soc-ctl is not installed' };
+
+	let data = null;
+
+	try {
+		const fd = popen(shq(cli) + ' --json caps 2>&1', 'r');
+		if (!fd)
+			return { ok: false, fttr: false, has: false, chip: null, reason: 'failed to start airoha-soc-ctl' };
+		const raw = fd.read('all') ?? '';
+		const rc = fd.close();
+		if (rc != 0)
+			return { ok: false, fttr: false, has: false, chip: null, reason: sprintf('airoha-soc-ctl caps exited with status %d', rc) };
+		data = json(raw);
+	}
+	catch (e) {
+		return { ok: false, fttr: false, has: false, chip: null, reason: 'airoha-soc-ctl caps returned invalid JSON' };
+	}
+
+	if (type(data) != 'object' || data == null)
+		return { ok: false, fttr: false, has: false, chip: null, reason: 'airoha-soc-ctl caps returned unexpected JSON' };
+
+	const has = truthy(data.has_fttr_olt);
+	let chip = null;
+	if (data.chip_family != null)
+		chip = '' + data.chip_family;
+
+	let chipMismatch = false;
+	if (type(data.chip_family) == 'string')
+		chipMismatch = !match(lc(trim(data.chip_family)), /7583/);
+
+	const fttr = has && !chipMismatch;
+
+	return {
+		ok: true,
+		fttr: fttr,
+		has: has,
+		chip: chip,
+		reason: fttr ? 'HAS_FTTR_OLT reported: AN7583 native FTTR OLT MAC present'
+			: (has ? 'HAS_FTTR_OLT reported for a non-AN7583 chip family'
+			       : 'HAS_FTTR_OLT not reported by caps')
+	};
+}
+
+function apply(result) {
+	let ctx;
+
+	try {
+		ctx = cursor();
+		ctx.load(UCI_CONFIG);
+	}
+	catch (e) {
+		/* Recreate the UCI file if it was removed by the operator, so the menu
+		 * dependency always resolves to a hidden state instead of an error. */
+		try {
+			writefile('/etc/config/' + UCI_CONFIG,
+				"config capability 'capability'\n\toption has_fttr_olt '0'\n\toption has_fttr_capability '0'\n\toption detection_ok '0'\n");
+			ctx = cursor();
+			ctx.load(UCI_CONFIG);
+		}
+		catch (e2) {
+			return false;
+		}
+	}
+
+	try {
+		ctx.set(UCI_CONFIG, UCI_SECTION, 'has_fttr_olt', result.fttr ? '1' : '0');
+		ctx.set(UCI_CONFIG, UCI_SECTION, 'has_fttr_capability', result.has ? '1' : '0');
+		ctx.set(UCI_CONFIG, UCI_SECTION, 'detection_ok', result.ok ? '1' : '0');
+		ctx.set(UCI_CONFIG, UCI_SECTION, 'reason', result.reason ?? '');
+		ctx.set(UCI_CONFIG, UCI_SECTION, 'detected_at', '' + time());
+
+		if (result.chip != null) {
+			ctx.set(UCI_CONFIG, UCI_SECTION, 'chip_family', result.chip);
+		}
+		else {
+			try {
+				ctx.delete(UCI_CONFIG, UCI_SECTION, 'chip_family');
+			}
+			catch (e) {
+			}
+		}
+
+		ctx.commit(UCI_CONFIG);
+	}
+	catch (e) {
+		return false;
+	}
+
+	/* The menu tree caches dependency results; drop it so the next page load
+	 * re-evaluates the UCI dependency of admin/network/airoha-fttr. */
+	try {
+		for (let f in glob('/tmp/luci-indexcache*'))
+			unlink(f);
+	}
+	catch (e) {
+	}
+
+	return true;
+}
+
+function main() {
+	const result = detect();
+	const applied = apply(result);
+
+	try {
+		const msg = sprintf('FTTR OLT %s%s',
+			result.fttr ? 'detected, menu enabled' : 'not detected, menu hidden',
+			result.reason != null ? ' (' + result.reason + ')' : '');
+		const fd = popen('logger -t airoha-fttr-detect ' + shq(msg), 'r');
+		if (fd)
+			fd.close();
+	}
+	catch (e) {
+	}
+
+	exit(applied ? 0 : 1);
+}
+
+main();

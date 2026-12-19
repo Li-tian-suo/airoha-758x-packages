@@ -1,0 +1,1259 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Managed entities and attribute dictionaries for G.988 OMCI.
+//!
+//! The definition tables below are a clean-room transcription of the
+//! attribute numbers, widths, access and create ownership from ITU-T G.988
+//! clauses 9.1..9.3 and 9.5.  Attribute values are kept as big-endian OMCI
+//! octet strings; only netlink uses little-endian integers.
+
+use std::collections::BTreeMap;
+
+use crate::error::Error;
+use crate::omci::{mask_bit, mask_contains};
+
+pub const CLASS_ONU_DATA: u16 = 2;
+pub const CLASS_CIRCUIT_PACK: u16 = 6;
+pub const CLASS_SOFTWARE_IMAGE: u16 = 7;
+pub const CLASS_PPTP_ETHERNET_UNI: u16 = 11;
+pub const CLASS_MAC_BRIDGE_SVC: u16 = 45;
+pub const CLASS_MAC_BRIDGE_PORT_CFG: u16 = 47;
+pub const CLASS_VLAN_TAGGING_FILTER: u16 = 84;
+pub const CLASS_DOT1P_MAPPER: u16 = 130;
+pub const CLASS_ONU_REMOTE_DEBUG: u16 = 134;
+pub const CLASS_EXTENDED_VLAN: u16 = 171;
+pub const CLASS_ONU_G: u16 = 256;
+pub const CLASS_ONU2_G: u16 = 257;
+pub const CLASS_T_CONT: u16 = 262;
+pub const CLASS_ANI_G: u16 = 263;
+pub const CLASS_GEM_IW_TP: u16 = 266;
+pub const CLASS_GEM_PORT_NETWORK_CTP: u16 = 268;
+pub const CLASS_PRIORITY_QUEUE: u16 = 277;
+pub const CLASS_MULTICAST_GEM_IW: u16 = 281;
+pub const CLASS_VEIP: u16 = 329;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Creator {
+    Onu,
+    Olt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttrSpec {
+    pub index: u8,
+    pub name: &'static str,
+    pub size: usize,
+    pub writable: bool,
+    pub set_by_create: bool,
+    /// Zero `size` means a variable-length attribute that consumes the
+    /// remainder of a Set/Create content block.
+    pub variable: bool,
+    /// Table and other variable attributes are omitted from a baseline MIB
+    /// upload, matching G.988 clause 9.1.2 (MIB upload).
+    pub upload: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeSpec {
+    pub class_id: u16,
+    pub name: &'static str,
+    pub mask: u16,
+    pub creator: Creator,
+    pub attrs: &'static [AttrSpec],
+}
+
+const fn attr(
+    index: u8,
+    name: &'static str,
+    size: usize,
+    writable: bool,
+    set_by_create: bool,
+    variable: bool,
+    upload: bool,
+) -> AttrSpec {
+    AttrSpec { index, name, size, writable, set_by_create, variable, upload }
+}
+
+// ONU-G, class 256.
+static ONU_G_ATTRS: &[AttrSpec] = &[
+    attr(1, "Vendor ID", 4, false, false, false, true),
+    attr(2, "Version", 14, false, false, false, true),
+    attr(3, "Serial number", 8, false, false, false, true),
+    attr(4, "Traffic management option", 1, false, false, false, true),
+    attr(5, "Deprecated", 1, false, false, false, true),
+    attr(6, "Battery backup", 1, true, false, false, true),
+    attr(7, "Administrative state", 1, true, false, false, true),
+    attr(8, "Operational state", 1, false, false, false, true),
+    attr(9, "ONU survival time", 1, false, false, false, true),
+    attr(10, "Logical ONU ID", 24, false, false, false, true),
+    attr(11, "Logical password", 12, false, false, false, true),
+    attr(12, "Credentials status", 1, true, false, false, true),
+    attr(13, "Extended TC layer options", 2, false, false, false, true),
+];
+
+// ONU2-G, class 257.
+static ONU2_G_ATTRS: &[AttrSpec] = &[
+    attr(1, "Equipment ID", 20, false, false, false, true),
+    attr(2, "OMCC version", 1, false, false, false, true),
+    attr(3, "Vendor product code", 2, false, false, false, true),
+    attr(4, "Security capability", 1, false, false, false, true),
+    attr(5, "Security mode", 1, true, false, false, true),
+    attr(6, "Total priority queue number", 2, false, false, false, true),
+    attr(7, "Total traffic scheduler number", 1, false, false, false, true),
+    attr(8, "Deprecated", 1, false, false, false, true),
+    attr(9, "Total GEM port ID number", 2, false, false, false, true),
+    attr(10, "Sysuptime", 4, false, false, false, true),
+    attr(11, "Connectivity capability", 2, false, false, false, true),
+    attr(12, "Current connectivity mode", 1, true, false, false, true),
+    attr(13, "QoS configuration flexibility", 2, false, false, false, true),
+    attr(14, "Priority queue scale factor", 2, true, false, false, true),
+];
+
+// ANI-G, class 263.
+static ANI_G_ATTRS: &[AttrSpec] = &[
+    attr(1, "SR indication", 1, false, false, false, true),
+    attr(2, "Total T-CONT number", 2, false, false, false, true),
+    attr(3, "GEM block length", 2, true, false, false, true),
+    attr(4, "Piggyback DBA reporting", 1, false, false, false, true),
+    attr(5, "Deprecated", 1, false, false, false, true),
+    attr(6, "Signal fail threshold", 1, true, false, false, true),
+    attr(7, "Signal degrade threshold", 1, true, false, false, true),
+    attr(8, "ARC", 1, true, false, false, true),
+    attr(9, "ARC interval", 1, true, false, false, true),
+    attr(10, "Optical signal level", 2, false, false, false, true),
+    attr(11, "Lower optical threshold", 1, true, false, false, true),
+    attr(12, "Upper optical threshold", 1, true, false, false, true),
+    attr(13, "ONU response time", 2, false, false, false, true),
+    attr(14, "Transmit optical level", 2, false, false, false, true),
+    attr(15, "Lower transmit power threshold", 1, true, false, false, true),
+    attr(16, "Upper transmit power threshold", 1, true, false, false, true),
+];
+
+// T-CONT, class 262 (autonomously created by the ONU, set/get only).
+static T_CONT_ATTRS: &[AttrSpec] = &[
+    attr(1, "Alloc-ID", 2, true, false, false, true),
+    attr(2, "Deprecated", 1, false, false, false, true),
+    attr(3, "Policy", 1, true, false, false, true),
+];
+
+// GEM port network CTP, class 268 (created/deleted by the OLT).
+static GEM_PORT_CTP_ATTRS: &[AttrSpec] = &[
+    attr(1, "Port-ID", 2, true, true, false, true),
+    attr(2, "T-CONT pointer", 2, true, true, false, true),
+    attr(3, "Direction", 1, true, true, false, true),
+    attr(4, "Traffic management pointer for upstream", 2, true, true, false, true),
+    attr(5, "Traffic descriptor profile pointer for upstream", 2, true, true, false, true),
+    attr(6, "UNI counter", 1, false, false, false, true),
+    attr(7, "Priority queue pointer for downstream", 2, true, true, false, true),
+    attr(8, "Encryption state", 1, false, false, false, true),
+    attr(9, "Traffic descriptor profile pointer for downstream", 2, true, true, false, true),
+    attr(10, "Encryption key ring", 1, true, true, false, true),
+];
+
+// Priority queue, class 277 (autonomously created by the ONU).
+static PRIORITY_QUEUE_ATTRS: &[AttrSpec] = &[
+    attr(1, "Queue configuration option", 1, false, false, false, true),
+    attr(2, "Maximum queue size", 2, false, false, false, true),
+    attr(3, "Allocated queue size", 2, true, false, false, true),
+    attr(4, "Discard block counter reset interval", 2, true, false, false, true),
+    attr(5, "Threshold value for discarded blocks", 2, true, false, false, true),
+    attr(6, "Related port", 4, true, false, false, true),
+    attr(7, "Traffic scheduler pointer", 2, true, false, false, true),
+    attr(8, "Weight", 1, true, false, false, true),
+    attr(9, "Back pressure operation", 2, true, false, false, true),
+    attr(10, "Back pressure time", 4, true, false, false, true),
+    attr(11, "Back pressure occur queue threshold", 2, true, false, false, true),
+    attr(12, "Back pressure clear queue threshold", 2, true, false, false, true),
+    attr(13, "Packet drop queue thresholds", 8, true, false, false, true),
+    attr(14, "Packet drop max P", 2, true, false, false, true),
+    attr(15, "Queue drop WQ", 1, true, false, false, true),
+    attr(16, "Drop precedence colour marking", 1, true, false, false, true),
+];
+
+// Multicast GEM interworking TP, class 281 (created/deleted by the OLT).
+static MULTICAST_GEM_ATTRS: &[AttrSpec] = &[
+    attr(1, "GEM port network CTP connectivity pointer", 2, true, true, false, true),
+    attr(2, "Interworking option", 1, true, true, false, true),
+    attr(3, "Service profile pointer", 2, true, true, false, true),
+    attr(4, "Not used 1", 2, true, true, false, true),
+    attr(5, "PPTP counter", 1, false, false, false, true),
+    attr(6, "Operational state", 1, false, false, false, true),
+    attr(7, "GAL profile pointer", 2, true, true, false, true),
+    attr(8, "Not used 2", 1, true, true, false, true),
+    attr(9, "IPv4 multicast address table", 0, true, false, true, false),
+    attr(10, "IPv6 multicast address table", 0, true, false, true, false),
+];
+
+// PPTP Ethernet UNI, class 11 (created by the ONU).
+static PPTP_ETH_UNI_ATTRS: &[AttrSpec] = &[
+    attr(1, "Expected type", 1, true, false, false, true),
+    attr(2, "Sensed type", 1, false, false, false, true),
+    attr(3, "Auto-detection configuration", 1, true, false, false, true),
+    attr(4, "Ethernet loopback configuration", 1, true, false, false, true),
+    attr(5, "Administrative state", 1, true, false, false, true),
+    attr(6, "Operational state", 1, false, false, false, true),
+    attr(7, "Configuration ind", 1, false, false, false, true),
+    attr(8, "Max frame size", 2, true, false, false, true),
+    attr(9, "DTE or DCE ind", 1, true, false, false, true),
+    attr(10, "Pause time", 2, true, false, false, true),
+    attr(11, "Bridged or IP ind", 1, true, false, false, true),
+    attr(12, "ARC", 1, true, false, false, true),
+    attr(13, "ARC interval", 1, true, false, false, true),
+    attr(14, "PPPoE filter", 1, true, false, false, true),
+    attr(15, "Power control", 1, true, false, false, true),
+];
+
+// Virtual Ethernet interface point, class 329 (created by the ONU).
+static VEIP_ATTRS: &[AttrSpec] = &[
+    attr(1, "Administrative state", 1, true, false, false, true),
+    attr(2, "Operational state", 1, false, false, false, true),
+    attr(3, "Interdomain name", 25, true, false, false, true),
+    attr(4, "TCP/UDP pointer", 2, true, false, false, true),
+    attr(5, "IANA assigned port", 2, false, false, false, true),
+];
+
+// Extended VLAN tagging operation configuration data, class 171.
+static EXTENDED_VLAN_ATTRS: &[AttrSpec] = &[
+    attr(1, "Association type", 1, true, true, false, true),
+    attr(2, "Received frame VLAN tagging operation table max size", 2, false, false, false, true),
+    attr(3, "Input TPID", 2, true, false, false, true),
+    attr(4, "Output TPID", 2, true, false, false, true),
+    attr(5, "Downstream mode", 1, true, false, false, true),
+    attr(6, "Received frame VLAN tagging operation table", 0, true, false, true, false),
+    attr(7, "Associated ME pointer", 2, true, true, false, true),
+    attr(8, "DSCP to P-bit mapping", 24, true, false, false, true),
+    attr(9, "Enhanced mode", 1, true, true, false, true),
+    attr(10, "Enhanced classification and processing table", 0, true, false, true, false),
+];
+
+static ONU_G_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ONU_G,
+    name: "ONU-G",
+    mask: 0xfff8,
+    creator: Creator::Onu,
+    attrs: ONU_G_ATTRS,
+};
+static ONU2_G_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ONU2_G,
+    name: "ONU2-G",
+    mask: 0xfffc,
+    creator: Creator::Onu,
+    attrs: ONU2_G_ATTRS,
+};
+static ANI_G_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ANI_G,
+    name: "ANI-G",
+    mask: 0xffff,
+    creator: Creator::Onu,
+    attrs: ANI_G_ATTRS,
+};
+static T_CONT_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_T_CONT,
+    name: "T-CONT",
+    mask: 0xe000,
+    creator: Creator::Onu,
+    attrs: T_CONT_ATTRS,
+};
+static GEM_PORT_CTP_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_GEM_PORT_NETWORK_CTP,
+    name: "GEM port network CTP",
+    mask: 0xffc0,
+    creator: Creator::Olt,
+    attrs: GEM_PORT_CTP_ATTRS,
+};
+static PRIORITY_QUEUE_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_PRIORITY_QUEUE,
+    name: "Priority queue",
+    mask: 0xffff,
+    creator: Creator::Onu,
+    attrs: PRIORITY_QUEUE_ATTRS,
+};
+static MULTICAST_GEM_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MULTICAST_GEM_IW,
+    name: "Multicast GEM interworking termination point",
+    mask: 0xffc0,
+    creator: Creator::Olt,
+    attrs: MULTICAST_GEM_ATTRS,
+};
+static PPTP_ETH_UNI_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_PPTP_ETHERNET_UNI,
+    name: "PPTP Ethernet UNI",
+    mask: 0xfffe,
+    creator: Creator::Onu,
+    attrs: PPTP_ETH_UNI_ATTRS,
+};
+static VEIP_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_VEIP,
+    name: "Virtual Ethernet interface point (VEIP)",
+    mask: 0xf800,
+    creator: Creator::Onu,
+    attrs: VEIP_ATTRS,
+};
+static EXTENDED_VLAN_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_EXTENDED_VLAN,
+    name: "Extended VLAN tagging operation configuration data",
+    mask: 0xffc0,
+    creator: Creator::Olt,
+    attrs: EXTENDED_VLAN_ATTRS,
+};
+
+static ONU_DATA_ATTRS: &[AttrSpec] = &[
+    attr(1, "MIB data sync", 1, true, false, false, false),
+];
+
+static CIRCUIT_PACK_ATTRS: &[AttrSpec] = &[
+    attr(1, "Type", 1, false, true, false, true),
+    attr(2, "Number of ports", 1, false, false, false, true),
+    attr(3, "Serial number", 8, false, false, false, true),
+    attr(4, "Version", 14, false, false, false, true),
+    attr(5, "Vendor ID", 4, false, false, false, true),
+    attr(6, "Administrative state", 1, true, false, false, true),
+    attr(7, "Operational state", 1, false, false, false, true),
+    attr(8, "Bridged or IP ind", 1, true, false, false, true),
+    attr(9, "Equipment ID", 20, false, false, false, true),
+    attr(10, "Card configuration", 1, true, false, false, true),
+    attr(11, "Total T-CONT buffer number", 1, false, false, false, true),
+    attr(12, "Total priority queue number", 1, false, false, false, true),
+    attr(13, "Total traffic scheduler number", 1, false, false, false, true),
+    attr(14, "Power shed override", 4, true, false, false, true),
+];
+
+static SOFTWARE_IMAGE_ATTRS: &[AttrSpec] = &[
+    attr(1, "Version", 14, false, false, false, true),
+    attr(2, "Is committed", 1, false, false, false, true),
+    attr(3, "Is active", 1, false, false, false, true),
+    attr(4, "Is valid", 1, false, false, false, true),
+    attr(5, "Product code", 25, false, false, false, true),
+    attr(6, "Image hash", 16, false, false, false, true),
+];
+
+static MAC_BRIDGE_SVC_ATTRS: &[AttrSpec] = &[
+    attr(1, "Spanning tree ind", 1, true, true, false, true),
+    attr(2, "Learning ind", 1, true, true, false, true),
+    attr(3, "Port bridging ind", 1, true, true, false, true),
+    attr(4, "Priority", 2, true, true, false, true),
+    attr(5, "Max age", 2, true, true, false, true),
+    attr(6, "Hello time", 2, true, true, false, true),
+    attr(7, "Forward delay", 2, true, true, false, true),
+    attr(8, "Unknown MAC address discard", 1, true, true, false, true),
+    attr(9, "MAC learning depth", 1, true, true, false, true),
+    attr(10, "Dynamic filtering age time", 4, true, true, false, true),
+];
+
+static MAC_BRIDGE_PORT_CFG_ATTRS: &[AttrSpec] = &[
+    attr(1, "Bridge ID pointer", 2, true, true, false, true),
+    attr(2, "Port num", 1, true, true, false, true),
+    attr(3, "TP type", 1, true, true, false, true),
+    attr(4, "TP pointer", 2, true, true, false, true),
+    attr(5, "Port priority", 2, true, true, false, true),
+    attr(6, "Port path cost", 2, true, true, false, true),
+    attr(7, "Port spanning tree ind", 1, true, true, false, true),
+    attr(8, "Deprecated 1", 1, true, true, false, true),
+    attr(9, "Deprecated 2", 1, true, true, false, true),
+    attr(10, "Port MAC address", 6, false, false, false, true),
+    attr(11, "Outbound TD pointer", 2, true, false, false, true),
+    attr(12, "Inbound TD pointer", 2, true, false, false, true),
+    attr(13, "MAC learning depth", 1, true, true, false, true),
+];
+
+static VLAN_TAGGING_FILTER_ATTRS: &[AttrSpec] = &[
+    attr(1, "VLAN filter list", 0, true, true, true, false),
+    attr(2, "Forward operation", 1, true, true, false, true),
+    attr(3, "Number of entries", 1, true, true, false, true),
+];
+
+static DOT1P_MAPPER_ATTRS: &[AttrSpec] = &[
+    attr(1, "TP pointer", 2, true, true, false, true),
+    attr(2, "Interwork TP pointer priority 0", 2, true, true, false, true),
+    attr(3, "Interwork TP pointer priority 1", 2, true, true, false, true),
+    attr(4, "Interwork TP pointer priority 2", 2, true, true, false, true),
+    attr(5, "Interwork TP pointer priority 3", 2, true, true, false, true),
+    attr(6, "Interwork TP pointer priority 4", 2, true, true, false, true),
+    attr(7, "Interwork TP pointer priority 5", 2, true, true, false, true),
+    attr(8, "Interwork TP pointer priority 6", 2, true, true, false, true),
+    attr(9, "Interwork TP pointer priority 7", 2, true, true, false, true),
+    attr(10, "Unmarked frame option", 1, true, true, false, true),
+    attr(11, "DSCP to P-bit mapping", 24, true, false, false, true),
+    attr(12, "Default P-bit marking", 1, true, true, false, true),
+    attr(13, "TP type", 1, true, true, false, true),
+];
+
+static ONU_REMOTE_DEBUG_ATTRS: &[AttrSpec] = &[
+    attr(1, "Command format", 1, false, false, false, true),
+    attr(2, "Command", 0, true, false, true, false),
+    attr(3, "Reply table", 0, false, false, true, false),
+];
+
+static GEM_IW_TP_ATTRS: &[AttrSpec] = &[
+    attr(1, "GEM port network CTP connectivity pointer", 2, true, true, false, true),
+    attr(2, "Interworking option", 1, true, true, false, true),
+    attr(3, "Service profile pointer", 2, true, true, false, true),
+    attr(4, "Interworking termination point pointer", 2, true, true, false, true),
+    attr(5, "PPTP counter", 1, false, false, false, true),
+    attr(6, "Operational state", 1, false, false, false, true),
+    attr(7, "GAL profile pointer", 2, true, true, false, true),
+    attr(8, "GAL loopback configuration", 1, true, false, false, true),
+];
+
+static ONU_DATA_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ONU_DATA,
+    name: "ONU data",
+    mask: 0x8000,
+    creator: Creator::Onu,
+    attrs: ONU_DATA_ATTRS,
+};
+static CIRCUIT_PACK_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_CIRCUIT_PACK,
+    name: "Circuit pack",
+    mask: 0xfffc,
+    creator: Creator::Onu,
+    attrs: CIRCUIT_PACK_ATTRS,
+};
+static SOFTWARE_IMAGE_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_SOFTWARE_IMAGE,
+    name: "Software image",
+    mask: 0xfc00,
+    creator: Creator::Onu,
+    attrs: SOFTWARE_IMAGE_ATTRS,
+};
+static MAC_BRIDGE_SVC_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MAC_BRIDGE_SVC,
+    name: "MAC bridge service profile",
+    mask: 0xffc0,
+    creator: Creator::Olt,
+    attrs: MAC_BRIDGE_SVC_ATTRS,
+};
+static MAC_BRIDGE_PORT_CFG_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MAC_BRIDGE_PORT_CFG,
+    name: "MAC bridge port configuration data",
+    mask: 0xfff8,
+    creator: Creator::Olt,
+    attrs: MAC_BRIDGE_PORT_CFG_ATTRS,
+};
+static VLAN_TAGGING_FILTER_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_VLAN_TAGGING_FILTER,
+    name: "VLAN tagging filter data",
+    mask: 0xe000,
+    creator: Creator::Olt,
+    attrs: VLAN_TAGGING_FILTER_ATTRS,
+};
+static DOT1P_MAPPER_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_DOT1P_MAPPER,
+    name: "IEEE 802.1p mapper service profile",
+    mask: 0xfff8,
+    creator: Creator::Olt,
+    attrs: DOT1P_MAPPER_ATTRS,
+};
+static ONU_REMOTE_DEBUG_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ONU_REMOTE_DEBUG,
+    name: "ONU remote debug",
+    mask: 0xe000,
+    creator: Creator::Onu,
+    attrs: ONU_REMOTE_DEBUG_ATTRS,
+};
+static GEM_IW_TP_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_GEM_IW_TP,
+    name: "GEM interworking termination point",
+    mask: 0xff00,
+    creator: Creator::Olt,
+    attrs: GEM_IW_TP_ATTRS,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeKind {
+    OnuData,
+    CircuitPack,
+    SoftwareImage,
+    MacBridgeSvc,
+    MacBridgePortCfg,
+    VlanTaggingFilter,
+    Dot1pMapper,
+    OnuRemoteDebug,
+    OnuG,
+    Onu2G,
+    AniG,
+    TCont,
+    GemIwTp,
+    GemPortNetworkCtp,
+    PriorityQueue,
+    MulticastGemIw,
+    PptpEthernetUni,
+    Veip,
+    ExtendedVlan,
+}
+
+impl MeKind {
+    pub fn class_id(self) -> u16 {
+        self.spec().class_id
+    }
+
+    pub fn name(self) -> &'static str {
+        self.spec().name
+    }
+
+    pub fn spec(self) -> &'static MeSpec {
+        match self {
+            Self::OnuData => &ONU_DATA_SPEC,
+            Self::CircuitPack => &CIRCUIT_PACK_SPEC,
+            Self::SoftwareImage => &SOFTWARE_IMAGE_SPEC,
+            Self::MacBridgeSvc => &MAC_BRIDGE_SVC_SPEC,
+            Self::MacBridgePortCfg => &MAC_BRIDGE_PORT_CFG_SPEC,
+            Self::VlanTaggingFilter => &VLAN_TAGGING_FILTER_SPEC,
+            Self::Dot1pMapper => &DOT1P_MAPPER_SPEC,
+            Self::OnuRemoteDebug => &ONU_REMOTE_DEBUG_SPEC,
+            Self::OnuG => &ONU_G_SPEC,
+            Self::Onu2G => &ONU2_G_SPEC,
+            Self::AniG => &ANI_G_SPEC,
+            Self::TCont => &T_CONT_SPEC,
+            Self::GemIwTp => &GEM_IW_TP_SPEC,
+            Self::GemPortNetworkCtp => &GEM_PORT_CTP_SPEC,
+            Self::PriorityQueue => &PRIORITY_QUEUE_SPEC,
+            Self::MulticastGemIw => &MULTICAST_GEM_SPEC,
+            Self::PptpEthernetUni => &PPTP_ETH_UNI_SPEC,
+            Self::Veip => &VEIP_SPEC,
+            Self::ExtendedVlan => &EXTENDED_VLAN_SPEC,
+        }
+    }
+}
+
+pub const ALL_ME_KINDS: &[MeKind] = &[
+    MeKind::OnuData,
+    MeKind::CircuitPack,
+    MeKind::SoftwareImage,
+    MeKind::OnuG,
+    MeKind::Onu2G,
+    MeKind::AniG,
+    MeKind::OnuRemoteDebug,
+    MeKind::Veip,
+    MeKind::PptpEthernetUni,
+    MeKind::TCont,
+    MeKind::GemPortNetworkCtp,
+    MeKind::GemIwTp,
+    MeKind::MacBridgeSvc,
+    MeKind::MacBridgePortCfg,
+    MeKind::VlanTaggingFilter,
+    MeKind::Dot1pMapper,
+    MeKind::PriorityQueue,
+    MeKind::MulticastGemIw,
+    MeKind::ExtendedVlan,
+];
+
+pub fn kind_for_class(class_id: u16) -> Option<MeKind> {
+    match class_id {
+        CLASS_ONU_DATA => Some(MeKind::OnuData),
+        CLASS_CIRCUIT_PACK => Some(MeKind::CircuitPack),
+        CLASS_SOFTWARE_IMAGE => Some(MeKind::SoftwareImage),
+        CLASS_MAC_BRIDGE_SVC => Some(MeKind::MacBridgeSvc),
+        CLASS_MAC_BRIDGE_PORT_CFG => Some(MeKind::MacBridgePortCfg),
+        CLASS_VLAN_TAGGING_FILTER => Some(MeKind::VlanTaggingFilter),
+        CLASS_DOT1P_MAPPER => Some(MeKind::Dot1pMapper),
+        CLASS_ONU_REMOTE_DEBUG => Some(MeKind::OnuRemoteDebug),
+        CLASS_ONU_G => Some(MeKind::OnuG),
+        CLASS_ONU2_G => Some(MeKind::Onu2G),
+        CLASS_ANI_G => Some(MeKind::AniG),
+        CLASS_T_CONT => Some(MeKind::TCont),
+        CLASS_GEM_IW_TP => Some(MeKind::GemIwTp),
+        CLASS_GEM_PORT_NETWORK_CTP => Some(MeKind::GemPortNetworkCtp),
+        CLASS_PRIORITY_QUEUE => Some(MeKind::PriorityQueue),
+        CLASS_MULTICAST_GEM_IW => Some(MeKind::MulticastGemIw),
+        CLASS_PPTP_ETHERNET_UNI => Some(MeKind::PptpEthernetUni),
+        CLASS_VEIP => Some(MeKind::Veip),
+        CLASS_EXTENDED_VLAN => Some(MeKind::ExtendedVlan),
+        _ => None,
+    }
+}
+
+pub fn spec_for_class(class_id: u16) -> Option<&'static MeSpec> {
+    kind_for_class(class_id).map(MeKind::spec)
+}
+
+/// A concrete MIB instance: class/instance identify it, `attrs` maps the
+/// G.988 attribute number (1..16) to its big-endian octet string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedEntity {
+    pub class: u16,
+    pub instance: u16,
+    pub attrs: BTreeMap<u8, Vec<u8>>,
+}
+
+impl ManagedEntity {
+    pub fn new(class: u16, instance: u16) -> Self {
+        Self { class, instance, attrs: BTreeMap::new() }
+    }
+
+    pub fn set_attr(&mut self, index: u8, value: Vec<u8>) {
+        self.attrs.insert(index, value);
+    }
+
+    pub fn get_attr(&self, index: u8) -> Option<&[u8]> {
+        self.attrs.get(&index).map(Vec::as_slice)
+    }
+
+    pub fn spec(&self) -> Option<&'static MeSpec> {
+        spec_for_class(self.class)
+    }
+
+    /// Encode all present attributes covered by `mask`.  Missing fixed-size
+    /// attributes are returned as the zero value of their width; missing
+    /// variable attributes are omitted from the returned mask.
+    pub fn encode_mask(&self, mask: u16, fill_missing: bool) -> Result<(u16, Vec<u8>), Error> {
+        let spec = self
+            .spec()
+            .ok_or_else(|| Error::Protocol(format!("unknown ME class {}", self.class)))?;
+        let mut out = Vec::new();
+        let mut used_mask = 0u16;
+        for index in 1u8..=16 {
+            if !mask_contains(mask, index) {
+                continue;
+            }
+            let Some(attr_spec) = spec.attrs.iter().find(|attr| attr.index == index) else {
+                return Err(Error::Protocol(format!(
+                    "class {} has no attribute {index}",
+                    self.class
+                )));
+            };
+            if let Some(value) = self.attrs.get(&index) {
+                if !attr_spec.variable && value.len() != attr_spec.size {
+                    return Err(Error::Protocol(format!(
+                        "class {} attribute {index} has {} bytes, expected {}",
+                        self.class,
+                        value.len(),
+                        attr_spec.size
+                    )));
+                }
+                out.extend_from_slice(value);
+                used_mask |= mask_bit(index);
+            } else if fill_missing && !attr_spec.variable {
+                out.extend(std::iter::repeat(0u8).take(attr_spec.size));
+                used_mask |= mask_bit(index);
+            }
+        }
+        Ok((used_mask, out))
+    }
+
+    pub fn present_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for index in self.attrs.keys() {
+            mask |= mask_bit(*index);
+        }
+        mask
+    }
+
+}
+
+
+fn variable_unit(class_id: u16, attr_index: u8) -> usize {
+    match (class_id, attr_index) {
+        (CLASS_VLAN_TAGGING_FILTER, 1) => 2,
+        (CLASS_EXTENDED_VLAN, 6) => 16,
+        (CLASS_EXTENDED_VLAN, 10) => 28,
+        (CLASS_MULTICAST_GEM_IW, 9) => 12,
+        (CLASS_MULTICAST_GEM_IW, 10) => 24,
+        _ => 1,
+    }
+}
+
+impl MeSpec {
+    /// Parse a Create content block for this ME class.  All set-by-create
+    /// attributes occupy their fixed widths in attribute-number order even
+    /// when an optional attribute is not instantiated (G.988 Annex A.3.1).
+    pub fn parse_create(&self, data: &[u8]) -> Result<BTreeMap<u8, Vec<u8>>, Error> {
+        let mut attrs = BTreeMap::new();
+        let mut pos = 0usize;
+        for spec in self.attrs.iter().filter(|attr| attr.set_by_create) {
+            if spec.variable {
+                if pos > data.len() {
+                    return Err(Error::Protocol("create contents truncated".into()));
+                }
+                attrs.insert(spec.index, data[pos..].to_vec());
+                pos = data.len();
+                continue;
+            }
+            if pos + spec.size > data.len() {
+                return Err(Error::Protocol(format!(
+                    "class {} create contents need attribute {} ({} bytes)",
+                    self.class_id, spec.index, spec.size
+                )));
+            }
+            attrs.insert(spec.index, data[pos..pos + spec.size].to_vec());
+            pos += spec.size;
+        }
+        if data[pos..].iter().any(|byte| *byte != 0) {
+            return Err(Error::Protocol(format!(
+                "class {} create contents have {} non-zero trailing bytes",
+                self.class_id,
+                data[pos..].iter().filter(|byte| **byte != 0).count()
+            )));
+        }
+        Ok(attrs)
+    }
+
+    /// Parse Set content (after the 2-byte attribute mask) according to the
+    /// class attribute table.  Returns (attributes, execution_mask); a bit in
+    /// execution_mask denotes a malformed or read-only attribute.
+    ///
+    /// Baseline messages are fixed 48-byte PDUs, so variable table attributes
+    /// are followed by zero padding.  `extended` tells the parser whether the
+    /// content length is exact; for baseline table attributes it trims the
+    /// padded tail to the largest whole number of table entries.
+    pub fn parse_set(
+        &self,
+        mask: u16,
+        data: &[u8],
+        extended: bool,
+    ) -> Result<(BTreeMap<u8, Vec<u8>>, u16), Error> {
+        let mut attrs = BTreeMap::new();
+        let mut exec_mask = 0u16;
+        let mut pos = 0usize;
+        for index in 1u8..=16 {
+            if !mask_contains(mask, index) {
+                continue;
+            }
+            let Some(spec) = self.attrs.iter().find(|attr| attr.index == index) else {
+                exec_mask |= mask_bit(index);
+                continue;
+            };
+            if !spec.writable {
+                exec_mask |= mask_bit(index);
+                continue;
+            }
+            if spec.variable {
+                let mut end = data.len();
+                let unit = variable_unit(self.class_id, index);
+                if !extended && unit > 1 {
+                    let available = data.len().saturating_sub(pos);
+                    let usable = (available / unit) * unit;
+                    if usable == 0 {
+                        exec_mask |= mask_bit(index);
+                        break;
+                    }
+                    end = pos + usable;
+                }
+                attrs.insert(index, data[pos..end].to_vec());
+                pos = end;
+                continue;
+            }
+            if pos + spec.size > data.len() {
+                exec_mask |= mask_bit(index);
+                break;
+            }
+            attrs.insert(index, data[pos..pos + spec.size].to_vec());
+            pos += spec.size;
+        }
+        if pos < data.len() && data[pos..].iter().any(|byte| *byte != 0) {
+            return Err(Error::Protocol("set contents have non-zero trailing padding".into()));
+        }
+        Ok((attrs, exec_mask))
+    }
+}
+
+impl ManagedEntity {
+    pub fn parse_create_for(&self, data: &[u8]) -> Result<BTreeMap<u8, Vec<u8>>, Error> {
+        let spec = self
+            .spec()
+            .ok_or_else(|| Error::Protocol(format!("unknown ME class {}", self.class)))?;
+        spec.parse_create(data)
+    }
+
+    /// Split the entity's fixed-width attributes into MIB-upload-next chunks
+    /// of at most 26 octets (baseline content is 32 bytes minus the 6-byte
+    /// object identifier and attribute mask).
+    pub fn upload_chunks(&self) -> Vec<(u16, u16, u16, Vec<u8>)> {
+        let Some(spec) = self.spec() else {
+            return Vec::new();
+        };
+        let mut chunks = Vec::new();
+        let mut chunk_mask = 0u16;
+        let mut chunk_data = Vec::new();
+        for spec_attr in spec.attrs {
+            if !spec_attr.upload {
+                continue;
+            }
+            let Some(value) = self.attrs.get(&spec_attr.index) else {
+                continue;
+            };
+            if value.len() > 26 {
+                // Should not happen for fixed-width OMCI attributes; keep the
+                // attribute whole rather than silently corrupting it.
+                if !chunk_data.is_empty() {
+                    chunks.push((self.class, self.instance, chunk_mask, std::mem::take(&mut chunk_data)));
+                    chunk_mask = 0;
+                }
+                chunks.push((self.class, self.instance, mask_bit(spec_attr.index), value.clone()));
+                continue;
+            }
+            if chunk_data.len() + value.len() > 26 {
+                chunks.push((self.class, self.instance, chunk_mask, std::mem::take(&mut chunk_data)));
+                chunk_mask = 0;
+            }
+            chunk_data.extend_from_slice(value);
+            chunk_mask |= mask_bit(spec_attr.index);
+        }
+        if !chunk_data.is_empty() {
+            chunks.push((self.class, self.instance, chunk_mask, chunk_data));
+        }
+        chunks
+    }
+}
+
+// ----------------------------------------------------------------------
+// G.988 class 171 -- Extended VLAN tagging operation configuration data
+// ----------------------------------------------------------------------
+
+pub const TPID_8021Q: u16 = 0x8100;
+pub const TPID_8021AD: u16 = 0x88a8;
+pub const TPID_QINQ_LEGACY: u16 = 0x9100;
+
+pub fn valid_tpid(tpid: u16) -> bool {
+    matches!(tpid, TPID_8021Q | TPID_8021AD | TPID_QINQ_LEGACY)
+}
+
+/// One 16-byte entry of the Received frame VLAN tagging operation table.
+///
+/// G.988 table 9.3.13-1 divides the 128-bit entry into four 32-bit words
+/// (bits numbered 31..0, most significant first):
+///
+/// * word 0: filter outer priority(4), outer VID(13), outer TPID/DEI(3), pad(12)
+/// * word 1: filter inner priority(4), inner VID(13), inner TPID/DEI(3),
+///   extended criteria(8, formerly pad), filter Ethertype(4)
+/// * word 2: treatment tags-to-remove(2), pad(10), treatment outer priority(4),
+///   treatment outer VID(13), treatment outer TPID/DEI(3)
+/// * word 3: treatment inner priority(4), inner VID(13), inner TPID/DEI(3), pad(12)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VlanRule {
+    pub filter_outer_priority: u8,
+    pub filter_outer_vid: u16,
+    pub filter_outer_tpid_dei: u8,
+    pub filter_inner_priority: u8,
+    pub filter_inner_vid: u16,
+    pub filter_inner_tpid_dei: u8,
+    pub filter_ethertype: u8,
+    pub filter_extended_criteria: u8,
+    pub treatment_tags_to_remove: u8,
+    pub treatment_outer_priority: u8,
+    pub treatment_outer_vid: u16,
+    pub treatment_outer_tpid_dei: u8,
+    pub treatment_inner_priority: u8,
+    pub treatment_inner_vid: u16,
+    pub treatment_inner_tpid_dei: u8,
+}
+
+impl VlanRule {
+    /// Normal forwarding rule with no filtering and no tag modification.
+    /// The three argument values correspond to G.988's default zero-tag,
+    /// single-tag and double-tag rules.
+    pub fn default_rule(filter_inner_priority: u8, filter_outer_priority: u8, filter_inner_vid: u16) -> Self {
+        Self {
+            filter_outer_priority,
+            filter_outer_vid: 4096,
+            filter_outer_tpid_dei: 0,
+            filter_inner_priority,
+            filter_inner_vid,
+            filter_inner_tpid_dei: 0,
+            filter_ethertype: 0,
+            filter_extended_criteria: 0,
+            treatment_tags_to_remove: 0,
+            treatment_outer_priority: 15,
+            treatment_outer_vid: 0,
+            treatment_outer_tpid_dei: 0,
+            treatment_inner_priority: 15,
+            treatment_inner_vid: 0,
+            treatment_inner_tpid_dei: 0,
+        }
+    }
+
+    pub fn default_untagged() -> Self {
+        Self::default_rule(15, 15, 4096)
+    }
+
+    pub fn default_single_tagged() -> Self {
+        Self::default_rule(14, 15, 4096)
+    }
+
+    pub fn default_double_tagged() -> Self {
+        Self::default_rule(14, 14, 4096)
+    }
+
+    /// Add one tag to an untagged frame.  The per-G.988 convention uses the
+    /// inner treatment fields for a single added tag; `tpid_code` selects
+    /// 0b110 (output TPID, DEI=0) or 0b100 (fixed 0x8100).
+    pub fn add_single_tag(vid: u16, pcp: u8, tpid_code: u8) -> Result<Self, Error> {
+        if vid > 4094 || pcp > 7 || !matches!(tpid_code, 0b100 | 0b110) {
+            return Err(Error::InvalidInput("invalid single-tag add parameters".into()));
+        }
+        let mut rule = Self::default_untagged();
+        rule.treatment_inner_priority = pcp;
+        rule.treatment_inner_vid = vid;
+        rule.treatment_inner_tpid_dei = tpid_code;
+        Ok(rule)
+    }
+
+    /// Remove one VLAN tag.  Matches any single-tagged upstream frame.
+    pub fn strip_single_tag() -> Self {
+        let mut rule = Self::default_untagged();
+        rule.filter_inner_priority = 8;
+        rule.filter_inner_vid = 4096;
+        rule.treatment_tags_to_remove = 1;
+        rule
+    }
+
+    /// Replace the tag on a single-tagged frame (remove one, then add the
+    /// inner treatment tag).
+    pub fn translate_single_tag(
+        input_vid: u16,
+        output_vid: u16,
+        output_pcp: u8,
+        tpid_code: u8,
+    ) -> Result<Self, Error> {
+        if input_vid > 4094 || output_vid > 4094 || output_pcp > 7 || !matches!(tpid_code, 0b100 | 0b110) {
+            return Err(Error::InvalidInput("invalid VLAN translation parameters".into()));
+        }
+        let mut rule = Self::default_single_tagged();
+        rule.filter_inner_priority = 8;
+        rule.filter_inner_vid = input_vid;
+        rule.filter_inner_tpid_dei = 0;
+        rule.treatment_tags_to_remove = 1;
+        rule.treatment_inner_priority = output_pcp;
+        rule.treatment_inner_vid = output_vid;
+        rule.treatment_inner_tpid_dei = tpid_code;
+        Ok(rule)
+    }
+
+    pub fn encode(&self) -> [u8; 16] {
+        let w0 = ((self.filter_outer_priority as u32 & 0x0f) << 28)
+            | ((self.filter_outer_vid as u32 & 0x1fff) << 15)
+            | ((self.filter_outer_tpid_dei as u32 & 0x07) << 12);
+        let w1 = ((self.filter_inner_priority as u32 & 0x0f) << 28)
+            | ((self.filter_inner_vid as u32 & 0x1fff) << 15)
+            | ((self.filter_inner_tpid_dei as u32 & 0x07) << 12)
+            | ((self.filter_extended_criteria as u32 & 0xff) << 4)
+            | (self.filter_ethertype as u32 & 0x0f);
+        let w2 = ((self.treatment_tags_to_remove as u32 & 0x03) << 30)
+            | ((self.treatment_outer_priority as u32 & 0x0f) << 16)
+            | ((self.treatment_outer_vid as u32 & 0x1fff) << 3)
+            | (self.treatment_outer_tpid_dei as u32 & 0x07);
+        // Word 3 has 12 reserved bits in the most-significant positions,
+        // followed by inner priority (4), inner VID (13) and inner TPID/DEI (3).
+        let w3 = ((self.treatment_inner_priority as u32 & 0x0f) << 16)
+            | ((self.treatment_inner_vid as u32 & 0x1fff) << 3)
+            | (self.treatment_inner_tpid_dei as u32 & 0x07);
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&w0.to_be_bytes());
+        out[4..8].copy_from_slice(&w1.to_be_bytes());
+        out[8..12].copy_from_slice(&w2.to_be_bytes());
+        out[12..16].copy_from_slice(&w3.to_be_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != 16 {
+            return Err(Error::Protocol(format!("VLAN rule must be 16 bytes, got {}", bytes.len())));
+        }
+        let w0 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let w1 = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let w2 = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let w3 = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        Ok(Self {
+            filter_outer_priority: ((w0 >> 28) & 0x0f) as u8,
+            filter_outer_vid: ((w0 >> 15) & 0x1fff) as u16,
+            filter_outer_tpid_dei: ((w0 >> 12) & 0x07) as u8,
+            filter_inner_priority: ((w1 >> 28) & 0x0f) as u8,
+            filter_inner_vid: ((w1 >> 15) & 0x1fff) as u16,
+            filter_inner_tpid_dei: ((w1 >> 12) & 0x07) as u8,
+            filter_extended_criteria: ((w1 >> 4) & 0xff) as u8,
+            filter_ethertype: (w1 & 0x0f) as u8,
+            treatment_tags_to_remove: ((w2 >> 30) & 0x03) as u8,
+            treatment_outer_priority: ((w2 >> 16) & 0x0f) as u8,
+            treatment_outer_vid: ((w2 >> 3) & 0x1fff) as u16,
+            treatment_outer_tpid_dei: (w2 & 0x07) as u8,
+            treatment_inner_priority: ((w3 >> 16) & 0x0f) as u8,
+            treatment_inner_vid: ((w3 >> 3) & 0x1fff) as u16,
+            treatment_inner_tpid_dei: (w3 & 0x07) as u8,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendedVlan {
+    pub instance: u16,
+    pub association_type: u8,
+    pub max_table_size: u16,
+    pub input_tpid: u16,
+    pub output_tpid: u16,
+    pub downstream_mode: u8,
+    pub rules: Vec<VlanRule>,
+    pub associated_me_pointer: u16,
+    pub dscp_to_pbit_mapping: [u8; 24],
+    pub enhanced_mode: u8,
+}
+
+impl ExtendedVlan {
+    pub fn new(instance: u16, association_type: u8, associated_me_pointer: u16) -> Self {
+        Self {
+            instance,
+            association_type,
+            max_table_size: 16,
+            input_tpid: TPID_8021AD,
+            output_tpid: TPID_8021AD,
+            downstream_mode: 0,
+            rules: vec![
+                VlanRule::default_untagged(),
+                VlanRule::default_single_tagged(),
+                VlanRule::default_double_tagged(),
+            ],
+            associated_me_pointer,
+            dscp_to_pbit_mapping: [0u8; 24],
+            enhanced_mode: 0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_tpid(self.input_tpid) || !valid_tpid(self.output_tpid) {
+            return Err(Error::InvalidInput(format!(
+                "unsupported TPID input=0x{:04x} output=0x{:04x}",
+                self.input_tpid, self.output_tpid
+            )));
+        }
+        if self.association_type > 10 {
+            return Err(Error::InvalidInput(format!(
+                "association type {} outside 0..10",
+                self.association_type
+            )));
+        }
+        if self.downstream_mode > 8 {
+            return Err(Error::InvalidInput(format!(
+                "downstream mode {} outside 0..8",
+                self.downstream_mode
+            )));
+        }
+        if self.rules.len() > self.max_table_size as usize || self.rules.len() > 0xffff {
+            return Err(Error::InvalidInput(format!(
+                "{} VLAN rules exceed max table size {}",
+                self.rules.len(),
+                self.max_table_size
+            )));
+        }
+        if self.association_type == 10 && self.associated_me_pointer == 0 {
+            return Err(Error::InvalidInput("VEIP association requires a non-null ME pointer".into()));
+        }
+        Ok(())
+    }
+
+    pub fn encode_table(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.rules.len() * 16);
+        for rule in &self.rules {
+            out.extend_from_slice(&rule.encode());
+        }
+        out
+    }
+
+    pub fn decode_table(data: &[u8]) -> Result<Vec<VlanRule>, Error> {
+        if data.len() % 16 != 0 {
+            return Err(Error::Protocol(format!(
+                "VLAN tagging operation table length {} is not a multiple of 16",
+                data.len()
+            )));
+        }
+        let mut rules = Vec::with_capacity(data.len() / 16);
+        for chunk in data.chunks_exact(16) {
+            rules.push(VlanRule::decode(chunk)?);
+        }
+        Ok(rules)
+    }
+
+    /// Convert to the MIB representation.  Attribute 2 is the max table size,
+    /// attributes 3/4 are the input/output TPIDs and attribute 6 is the table.
+    pub fn to_entity(&self) -> Result<ManagedEntity, Error> {
+        self.validate()?;
+        let mut entity = ManagedEntity::new(CLASS_EXTENDED_VLAN, self.instance);
+        entity.set_attr(1, vec![self.association_type]);
+        entity.set_attr(2, self.max_table_size.to_be_bytes().to_vec());
+        entity.set_attr(3, self.input_tpid.to_be_bytes().to_vec());
+        entity.set_attr(4, self.output_tpid.to_be_bytes().to_vec());
+        entity.set_attr(5, vec![self.downstream_mode]);
+        entity.set_attr(6, self.encode_table());
+        entity.set_attr(7, self.associated_me_pointer.to_be_bytes().to_vec());
+        entity.set_attr(8, self.dscp_to_pbit_mapping.to_vec());
+        entity.set_attr(9, vec![self.enhanced_mode]);
+        Ok(entity)
+    }
+
+    pub fn from_entity(entity: &ManagedEntity) -> Result<Self, Error> {
+        if entity.class != CLASS_EXTENDED_VLAN {
+            return Err(Error::Protocol(format!(
+                "ME class {} is not extended VLAN class {CLASS_EXTENDED_VLAN}",
+                entity.class
+            )));
+        }
+        let read_u16 = |index: u8, default: u16| -> Result<u16, Error> {
+            match entity.attrs.get(&index) {
+                Some(value) if value.len() == 2 => Ok(u16::from_be_bytes([value[0], value[1]])),
+                Some(_) => Err(Error::Protocol(format!("ME171 attribute {index} is not 2 bytes"))),
+                None => Ok(default),
+            }
+        };
+        let read_u8 = |index: u8, default: u8| -> Result<u8, Error> {
+            match entity.attrs.get(&index) {
+                Some(value) if value.len() == 1 => Ok(value[0]),
+                Some(_) => Err(Error::Protocol(format!("ME171 attribute {index} is not 1 byte"))),
+                None => Ok(default),
+            }
+        };
+        let rules = match entity.attrs.get(&6) {
+            Some(value) => Self::decode_table(value)?,
+            None => Vec::new(),
+        };
+        let mapping = match entity.attrs.get(&8) {
+            Some(value) if value.len() == 24 => {
+                let mut out = [0u8; 24];
+                out.copy_from_slice(value);
+                out
+            }
+            Some(_) => return Err(Error::Protocol("ME171 DSCP mapping must be 24 bytes".into())),
+            None => [0u8; 24],
+        };
+        let vlan = Self {
+            instance: entity.instance,
+            association_type: read_u8(1, 0)?,
+            max_table_size: read_u16(2, 16)?,
+            input_tpid: read_u16(3, TPID_8021AD)?,
+            output_tpid: read_u16(4, TPID_8021AD)?,
+            downstream_mode: read_u8(5, 0)?,
+            rules,
+            associated_me_pointer: read_u16(7, 0)?,
+            dscp_to_pbit_mapping: mapping,
+            enhanced_mode: read_u8(9, 0)?,
+        };
+        vlan.validate()?;
+        Ok(vlan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn me171_tpid_and_default_rules() {
+        let vlan = ExtendedVlan::new(1, 10, 0x0100);
+        assert!(vlan.validate().is_ok());
+        assert_eq!(vlan.input_tpid, 0x88a8);
+        assert_eq!(vlan.output_tpid, 0x88a8);
+        let default = VlanRule::default_untagged();
+        assert_eq!(default.filter_outer_priority, 15);
+        assert_eq!(default.filter_inner_priority, 15);
+        assert_eq!(default.filter_outer_vid, 4096);
+        assert_eq!(default.filter_inner_vid, 4096);
+        assert_eq!(default.treatment_tags_to_remove, 0);
+        assert_eq!(default.treatment_outer_priority, 15);
+        assert_eq!(default.treatment_inner_priority, 15);
+        // Word encoding: f8000000 f8000000 000f0000 000f0000.
+        assert_eq!(
+            default.encode(),
+            [0xf8, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00]
+        );
+        assert_eq!(VlanRule::decode(&default.encode()).unwrap(), default);
+        // Public example of a single-tag treatment table entry (tag 10 with
+        // priority 0, outer tag not added): decodes the low-word layout.
+        let example = VlanRule::decode(&[
+            0xf8, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x80, 0x00,
+            0x00, 0x00, 0x00, 0x50,
+        ])
+        .unwrap();
+        assert_eq!(example.treatment_inner_priority, 0);
+        assert_eq!(example.treatment_inner_vid, 10);
+        assert_eq!(example.treatment_inner_tpid_dei, 0);
+        assert_eq!(example.treatment_outer_priority, 15);
+        let mut bad = vlan.clone();
+        bad.input_tpid = 0x1234;
+        assert!(bad.validate().is_err());
+        let mut bad_assoc = vlan;
+        bad_assoc.associated_me_pointer = 0;
+        assert!(bad_assoc.validate().is_err());
+    }
+
+    #[test]
+    fn me171_tag_add_strip_translate_roundtrip() {
+        let add = VlanRule::add_single_tag(100, 5, 0b110).unwrap();
+        assert_eq!(add.filter_outer_priority, 15);
+        assert_eq!(add.filter_inner_priority, 15);
+        assert_eq!(add.treatment_inner_priority, 5);
+        assert_eq!(add.treatment_inner_vid, 100);
+        assert_eq!(add.treatment_inner_tpid_dei, 0b110);
+        assert_eq!(VlanRule::decode(&add.encode()).unwrap(), add);
+
+        let strip = VlanRule::strip_single_tag();
+        assert_eq!(strip.treatment_tags_to_remove, 1);
+        assert_eq!(strip.filter_inner_priority, 8);
+        assert_eq!(strip.treatment_inner_priority, 15);
+        assert_eq!(VlanRule::decode(&strip.encode()).unwrap(), strip);
+
+        let translate = VlanRule::translate_single_tag(100, 200, 7, 0b100).unwrap();
+        assert_eq!(translate.filter_inner_vid, 100);
+        assert_eq!(translate.treatment_tags_to_remove, 1);
+        assert_eq!(translate.treatment_inner_vid, 200);
+        assert_eq!(translate.treatment_inner_priority, 7);
+        assert_eq!(VlanRule::decode(&translate.encode()).unwrap(), translate);
+
+        assert!(VlanRule::add_single_tag(4095, 0, 0b110).is_err());
+        assert!(VlanRule::translate_single_tag(1, 2, 3, 0b101).is_err());
+    }
+
+    #[test]
+    fn me171_entity_roundtrip_carries_tpids_and_rules() {
+        let mut vlan = ExtendedVlan::new(7, 10, 0x0100);
+        vlan.input_tpid = 0x88a8;
+        vlan.output_tpid = 0x8100;
+        vlan.downstream_mode = 1;
+        vlan.rules.push(VlanRule::translate_single_tag(10, 20, 3, 0b110).unwrap());
+        vlan.validate().unwrap();
+        let entity = vlan.to_entity().unwrap();
+        assert_eq!(entity.class, 171);
+        assert_eq!(entity.get_attr(3).unwrap(), &0x88a8u16.to_be_bytes());
+        assert_eq!(entity.get_attr(4).unwrap(), &0x8100u16.to_be_bytes());
+        let decoded = ExtendedVlan::from_entity(&entity).unwrap();
+        assert_eq!(decoded, vlan);
+        let (mask, data) = entity.encode_mask(0x0400, true).unwrap();
+        assert_eq!(mask, 0x0400);
+        assert_eq!(data.len(), 4 * 16);
+        // Upload must omit the variable table attribute but include TPIDs.
+        assert!(entity.present_mask() & mask_bit(6) != 0);
+        let chunks = entity.upload_chunks();
+        assert!(chunks.iter().all(|(_, _, _, data)| !data.is_empty()));
+        assert!(chunks.iter().all(|(_, _, chunk_mask, _)| chunk_mask & mask_bit(6) == 0));
+    }
+
+    #[test]
+    fn me_specs_have_expected_attributes() {
+        assert_eq!(spec_for_class(256).unwrap().mask, 0xfff8);
+        assert_eq!(spec_for_class(257).unwrap().mask, 0xfffc);
+        assert_eq!(spec_for_class(263).unwrap().mask, 0xffff);
+        assert_eq!(spec_for_class(329).unwrap().mask, 0xf800);
+        assert_eq!(spec_for_class(11).unwrap().mask, 0xfffe);
+        assert_eq!(spec_for_class(262).unwrap().attrs.len(), 3);
+        let tcont = T_CONT_SPEC;
+        assert_eq!(tcont.parse_create(&[]).unwrap().len(), 0);
+        let gem = GEM_PORT_CTP_SPEC;
+        let data = vec![0u8; 16];
+        let parsed = gem.parse_create(&data).unwrap();
+        assert!(parsed.contains_key(&1));
+        let vlan = ExtendedVlan::new(1, 2, 0x0101);
+        let entity = vlan.to_entity().unwrap();
+        assert_eq!(entity.encode_mask(0x8000, true).unwrap().1, vec![2]);
+    }
+
+    #[test]
+    fn priority_queue_upload_splits_at_26_bytes() {
+        let mut pq = ManagedEntity::new(CLASS_PRIORITY_QUEUE, 1);
+        for spec in PRIORITY_QUEUE_SPEC.attrs {
+            pq.set_attr(spec.index, vec![0u8; spec.size]);
+        }
+        let chunks = pq.upload_chunks();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|(_, _, _, data)| data.len() <= 26));
+        let mut mask = 0u16;
+        for (_, _, chunk_mask, _) in &chunks {
+            mask |= chunk_mask;
+        }
+        assert_eq!(mask, 0xffff);
+    }
+}

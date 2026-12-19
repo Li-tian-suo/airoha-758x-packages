@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-airoha-pon\n"
+"POT-Creation-Date: 2026-12-17 21:00+0800\n"
+"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"Last-Translator: Airoha Open SoC Enablement Stack\n"
+"Language-Team: Simplified Chinese\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "10G-EPON asymmetric"
+msgstr "10G-EPON 非对称"
+
+msgid "10G-EPON symmetric"
+msgstr "10G-EPON 对称"
+
+msgid "Airoha PON"
+msgstr "Airoha PON 光猫"
+
+msgid "Apply mode"
+msgstr "应用模式"
+
+msgid "Applying…"
+msgstr "正在应用…"
+
+msgid "Authentication details are unavailable"
+msgstr "认证信息不可用"
+
+msgid "Authentication saved"
+msgstr "认证信息已保存"
+
+msgid "Bias current"
+msgstr "偏置电流"
+
+msgid "Clear event log"
+msgstr "清空事件记录"
+
+msgid "Configured LOID"
+msgstr "已配置的 LOID"
+
+msgid "DRAM entries"
+msgstr "DRAM 表项"
+
+msgid "Disable TX"
+msgstr "关闭发射"
+
+msgid "Disable the optical transmitter now?"
+msgstr "现在关闭光发射机吗？"
+
+msgid "Down"
+msgstr "断开"
+
+msgid "EPON 1G"
+msgstr "EPON 千兆"
+
+msgid "Enable TX"
+msgstr "开启发射"
+
+msgid "Enable the optical transmitter now?"
+msgstr "现在开启光发射机吗？"
+
+msgid "GEM / LLID"
+msgstr "GEM / LLID 标识"
+
+msgid "GPON"
+msgstr "GPON 千兆"
+
+msgid "Initial state"
+msgstr "初始状态"
+
+msgid "LOID"
+msgstr "LOID（逻辑标识）"
+
+msgid "LOID must be 1 to 64 characters."
+msgstr "LOID 长度必须为 1 到 64 个字符。"
+
+msgid "Leave the password field empty to keep the currently configured password. The configured password is never read back into the browser."
+msgstr "密码留空表示保持当前已配置的密码。已配置的密码不会回读到浏览器。"
+
+msgid "Line events"
+msgstr "线路事件"
+
+msgid "Line mode applied"
+msgstr "线路模式已应用"
+
+msgid "Line protocol mode"
+msgstr "线路协议模式"
+
+msgid "Line state"
+msgstr "线路状态"
+
+msgid "Line state became unavailable"
+msgstr "线路状态变为不可用"
+
+msgid "Mode"
+msgstr "模式"
+
+msgid "Mode change failed"
+msgstr "模式切换失败"
+
+msgid "Network device"
+msgstr "网络设备"
+
+msgid "No T-CONTs reported by the SoC control CLI."
+msgstr "SoC 控制 CLI 未报告任何 T-CONT。"
+
+msgid "No line state transitions observed during this session."
+msgstr "本次会话期间未观察到线路状态切换。"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "Online (O5)"
+msgstr "在线（O5）"
+
+msgid "Optical DDMI readout is unavailable"
+msgstr "光模块 DDMI 读数不可用"
+
+msgid "Optical module (A2h DDMI)"
+msgstr "光模块（A2h DDMI）"
+
+msgid "Optical power, temperature, voltage, bias current and transmitter state are polled every 5 seconds."
+msgstr "光功率、温度、电压、偏置电流与发射状态每 5 秒轮询一次。"
+
+msgid "Optical telemetry is unavailable"
+msgstr "光模块遥测不可用"
+
+msgid "Optical telemetry updated"
+msgstr "光模块遥测已更新"
+
+msgid "Outer VID"
+msgstr "外层 VID"
+
+msgid "PLOAM state"
+msgstr "PLOAM 状态"
+
+msgid "PON authentication"
+msgstr "PON 认证"
+
+msgid "PPE entries"
+msgstr "PPE 表项"
+
+msgid "PPE offload overview"
+msgstr "PPE 卸载概览"
+
+msgid "PPE1"
+msgstr "PPE1 引擎"
+
+msgid "PPE2"
+msgstr "PPE2 引擎"
+
+msgid "Password"
+msgstr "密码"
+
+msgid "Protocol"
+msgstr "协议"
+
+msgid "RPC request failed"
+msgstr "RPC 请求失败"
+
+msgid "RX bytes"
+msgstr "接收字节数"
+
+msgid "RX packets"
+msgstr "接收报文数"
+
+msgid "RX power"
+msgstr "接收光功率"
+
+msgid "Registering"
+msgstr "注册中"
+
+msgid "Registration ID"
+msgstr "注册 ID"
+
+msgid "Registration ID must be an integer between 0 and 4294967295."
+msgstr "注册 ID 必须为 0 到 4294967295 之间的整数。"
+
+msgid "SRAM entries"
+msgstr "SRAM 表项"
+
+msgid "Save authentication"
+msgstr "保存认证信息"
+
+msgid "Saving authentication failed"
+msgstr "保存认证信息失败"
+
+msgid "Saving authentication…"
+msgstr "正在保存认证信息…"
+
+msgid "Serial number"
+msgstr "序列号"
+
+msgid "Serial number (16 hex digits)"
+msgstr "序列号（16 位十六进制）"
+
+msgid "Serial number must be exactly 16 hexadecimal digits."
+msgstr "序列号必须为 16 位十六进制数字。"
+
+msgid "T-CONT"
+msgstr "T-CONT 通道"
+
+msgid "T-CONT table is unavailable"
+msgstr "T-CONT 表不可用"
+
+msgid "T-CONTs"
+msgstr "T-CONT 列表"
+
+msgid "TX bytes"
+msgstr "发送字节数"
+
+msgid "TX disable"
+msgstr "发射禁用"
+
+msgid "TX disabled"
+msgstr "发射已禁用"
+
+msgid "TX enabled"
+msgstr "发射已开启"
+
+msgid "TX packets"
+msgstr "发送报文数"
+
+msgid "TX power"
+msgstr "发射光功率"
+
+msgid "Temperature"
+msgstr "温度"
+
+msgid "The Airoha control backend did not answer."
+msgstr "Airoha 控制后端未响应。"
+
+msgid "The SoC control CLI (airoha-soc-ctl) is not installed."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl）。"
+
+msgid "The SoC control CLI (airoha-soc-ctl) is not installed. Line, optical, PPE and T-CONT telemetry is unavailable."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），线路、光模块、PPE 与 T-CONT 遥测不可用。"
+
+msgid "This log records line state transitions observed by this page while it stays open."
+msgstr "本日志记录页面打开期间观察到的线路状态切换。"
+
+msgid "Transmitter control failed"
+msgstr "发射机控制失败"
+
+msgid "Transmitter disabled"
+msgstr "发射机已关闭"
+
+msgid "Transmitter enabled"
+msgstr "发射机已开启"
+
+msgid "Unbind age"
+msgstr "解绑老化"
+
+msgid "Updated at"
+msgstr "更新时间"
+
+msgid "Valid"
+msgstr "有效"
+
+msgid "Vendor"
+msgstr "厂商"
+
+msgid "Vendor must be 1 to 64 characters."
+msgstr "厂商长度必须为 1 到 64 个字符。"
+
+msgid "Voltage"
+msgstr "电压"
+
+msgid "XG-PON"
+msgstr "XG-PON 非对称"
+
+msgid "XGS-PON"
+msgstr "XGS-PON 对称"
+
+msgid "absent"
+msgstr "不存在"
+
+msgid "invalid"
+msgstr "无效"
+
+msgid "no data"
+msgstr "无数据"
+
+msgid "no response"
+msgstr "无响应"
+
+msgid "not set"
+msgstr "未设置"
+
+msgid "of"
+msgstr "共"
+
+msgid "present"
+msgstr "存在"
+
+msgid "set"
+msgstr "已设置"
+
+msgid "unavailable"
+msgstr "不可用"
+
+msgid "used"
+msgstr "已使用"
+
+msgid "valid"
+msgstr "有效"
+
+msgid "xPON line"
+msgstr "xPON 线路"

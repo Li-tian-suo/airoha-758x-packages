@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Populate persistent airoha-xpon defaults cleanly on first boot without forging calibration.
+
+[ -f /etc/config/airoha-xpon ] || exit 0
+. /lib/functions.sh
+
+chmod 0600 /etc/airoha/omci-identity.conf 2>/dev/null || true
+chmod 0600 /etc/config/airoha-xpon /etc/config/airoha-oamd 2>/dev/null || true
+
+config_load airoha-xpon
+config_get cur_serial main serial ""
+if [ -z "$cur_serial" ] && [ -r /sys/firmware/devicetree/base/chosen/airoha,gpon-sn ]; then
+	sn=$(tr -cd '0-9a-fA-F' < /sys/firmware/devicetree/base/chosen/airoha,gpon-sn | head -c 16)
+	[ ${#sn} -eq 16 ] && uci set airoha-xpon.main.serial="$sn"
+fi
+
+# Preserve existing non-empty mode; read DT default PON mode hint if explicitly present
+config_get cur_mode main mode "0"
+if [ "$cur_mode" = "0" ] && [ -r /sys/firmware/devicetree/base/chosen/airoha,pon-mode ]; then
+	dt_mode=$(tr -cd '0-6' < /sys/firmware/devicetree/base/chosen/airoha,pon-mode | head -c 1)
+	[ -n "$dt_mode" ] && uci set airoha-xpon.main.mode="$dt_mode"
+fi
+
+uci commit airoha-xpon 2>/dev/null || true
+exit 0

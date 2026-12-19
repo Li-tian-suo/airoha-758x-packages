@@ -1,19 +1,103 @@
-# airoha-packages — Open SoC Enablement Stack Clean-Room Scaffold
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+# airoha-packages — Open SoC Enablement Stack
 
-Clean-room, zero-proprietary-contamination hardware specification headers, cross-layer contracts,
-6/8-hart RISC-V 32-bit `OpenNPU` bare-metal microkernel skeleton, and ABI verification suite
-for **Airoha AN7581 (EN7581) / AN7583 / AN7552 (EN7552)** on Linux 6.18+ (OpenWrt / ImmortalWrt).
+Clean-room out-of-tree feed for **Airoha AN7581 / AN7583 / AN7552** on Linux
+6.18+ OpenWrt and ImmortalWrt. The authoritative architecture and hardware
+contract is `AIROHA_OPEN_SOC_ENABLEMENT_SPEC.md` in the workspace root.
 
-## Directory Layout (1:1 `rtl9617c-packages` Submodule Feed Style)
+The feed owns the NPU firmware and micro-applications, the dataplane kernel
+modules, xPON control, hardware crypto, Rust OMCI, C OAM/diagnostics and the
+bilingual LuCI cockpit. The mainline tree only receives a thin patch series
+that fixes known NPU/PPE/PCS defects and exports a read-only SoC bus handle.
 
-- `airoha-soc-specs/include/` — Clean-room C11 hardware truth headers (`_Static_assert` verified):
-  - `airoha_soc_map.h` — Full MMIO physical map, GICv3 SPI IRQs, PSE Force-Port IDs (`fpidx`)
-  - `airoha_foe_hw.h` — 80-byte Little-Endian PPE1/PPE2 FOE structs (`L2_BRIDGE`, `IPV4_HNAPT`, `IPV6_5T`)
-  - `airoha_ifc_hw.h` — Hardware 64-TCAM + Dual-LUT Ingress Frame Classifier CSRs & 16B `FERxMsg`
-  - `airoha_qdma_hw.h` — QDMA0 (LAN `0x1fb54000`) & QDMA1 (WAN `0x1fb56000`) descriptors, LMGR & trTCM
-  - `airoha_npu_mbox.h` — 256B-aligned Non-Coherent DMA Mailbox ABI (`MBQ0..8`, `MIB0..31`, DBA/Tunnel/WFO)
-  - `airoha_xpon_contract.h` — RCU contract between `kmod-airoha-xpon` and `kmod-airoha-ppe-ext` + 7-step T-CONT drain
-- `airoha-npu-firmware/` — Multi-hart RV32IMAC bare-metal microkernel (`npu_an758x.ld`, `Makefile`, `src/`)
-- `airoha-dataplane-core/` — Out-of-tree kernel module package skeleton (`Makefile`, VIP & Port2-IQ self-heal spec)
-- `airoha-pon-control/` — Native Rust OMCI + C11 OAM + SoC CLI package skeleton
-- `tests/verify_abi.c` — Host C11 compile-time & runtime byte-offset verification gate
+## Clean-room boundary
+
+- No vendor implementation code is copied. The vendor SDK is used only to
+  confirm register offsets, bit positions, and hardware sequences; every
+  source file is written from a blank file with an SPDX identifier.
+- Register access goes through `airoha-soc-specs/include/*.h`. Offsets found
+  during the work are recorded with their SDK evidence in
+  [HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md) and added there.
+- Private vendor hook symbols, user-space raw MMIO access, and forced
+  system-reset writes are forbidden and scanned by
+  [check_cleanroom.sh](scripts/check_cleanroom.sh).
+- No empty micro-apps or fake-success stubs: an unsupported hardware path must
+  return an explicit error.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `airoha-soc-specs/` | C11 hardware truth headers, Generic Netlink UAPI, bus/PPE/PHY contracts |
+| `host-patches/` | Linux 6.18 thin patch series and `apply-host-patches.sh` |
+| `airoha-npu-firmware/` | RV32IMAC multi-hart microkernel and DBA / tunnel / M2U / SQM / WFO plugins |
+| `airoha-npu-wfo/` | Kite/Eagle RRO/WED descriptor plugin and mt76-facing kernel glue |
+| `airoha-dataplane-core/` | `kmod-airoha-npu`, `kmod-airoha-ifc-qos`, `kmod-airoha-ppe-ext` |
+| `airoha-crypto-eip93/` | `kmod-airoha-eip93` Linux Crypto API driver |
+| `airoha-xpon-drv/` | `kmod-airoha-bosa`, `kmod-airoha-pon-phy`, `kmod-airoha-xpon` |
+| `airoha-pon-control/` | Rust `airoha-omcid`, C11 `airoha-oamd` and `airoha-soc-ctl` |
+| `luci-app-airoha-*` | PON, NPU, QoS v2, IPTV v2, multi-WAN and FTTR cockpits |
+| `tools/` | Portable traffic generator used by the torture self-test |
+| `tests/`, `scripts/` | ABI tests, clean-room gate and validation harnesses |
+
+## Build and verify
+
+```sh
+bash scripts/check_cleanroom.sh
+make -C airoha-npu-firmware SOC=AN7581 WIFI=NOWIFI
+make -C airoha-npu-firmware SOC=AN7583 WIFI=MT7992
+make -C airoha-npu-firmware SOC=AN7552 WIFI=NOWIFI
+```
+
+The firmware build requires `riscv64-unknown-elf-gcc`; each `npu_rv32.bin`
+must remain below 48 KiB. The Rust target `aarch64-unknown-linux-musl` is used
+for the user-space build checks.
+
+Host patch dry run:
+
+```sh
+bash host-patches/apply-host-patches.sh --check \
+	--target /path/to/linux-6.18-openwrt-airoha
+```
+
+The script is idempotent: it prints `apply` or `skip` per patch, never modifies
+files during `--check`, and supports `--reverse`. See
+[host-patches/README.md](host-patches/README.md) for the baseline used.
+
+Userspace:
+
+```sh
+cd airoha-pon-control/airoha-omcid && cargo test
+gcc -std=c11 -Wall -Wextra -Werror tools/airoha-flowgen.c -o airoha-flowgen
+```
+
+Kernel modules carry their Kbuild files and OpenWrt package Makefiles. A
+matching 6.18 Airoha build tree is required for a real module build; host
+header syntax checks are only a first pass.
+
+## OpenWrt feed
+
+```sh
+echo 'src-link airoha /absolute/path/to/airoha-packages' >> feeds.conf
+./scripts/feeds update airoha
+./scripts/feeds install -a -p airoha
+```
+
+Every package is guarded by `@TARGET_airoha`. The LuCI packages use native
+JavaScript views and rpcd ucode; they need no Node.js build and do not patch
+`feeds/luci`.
+
+## Hardware validation status
+
+Compile-time and host-side tests prove structure, ABI, and algorithm behavior.
+They do not prove silicon behavior. The repository was developed without an
+AN7581/AN7583/AN7552 board, so the M2–M4 tests remain hardware bring-up
+gates. The unresolved source ambiguities and the exact evidence are recorded
+in [HARDWARE_NOTES.md](docs/HARDWARE_NOTES.md). Results from a build session
+are recorded in [docs/VALIDATION_REPORT.md](docs/VALIDATION_REPORT.md).
+
+## Licences
+
+Kernel modules: `GPL-2.0-only`. Hardware headers and RV32 firmware:
+`GPL-2.0-only OR MIT`. User space, scripts and LuCI: `GPL-2.0-only`. Individual
+files carry the SPDX identifier that applies to them.

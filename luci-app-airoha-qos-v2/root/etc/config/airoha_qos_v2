@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Persisted DPI / QoS settings for luci-app-airoha-qos-v2.
+
+config global 'global'
+	option enabled '1'
+	option dpi_gate '1'
+	option nft_dscp '1'
+	option nft_ratelimit '0'

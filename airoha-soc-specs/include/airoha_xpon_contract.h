@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Clean-room inter-module dataplane contract between kmod-airoha-xpon
- * and kmod-airoha-ppe-ext (Zero __ECNT_HOOK, RCU-safe, eliminates ponmac-error).
+ * and kmod-airoha-ppe-ext (no private vendor hook, RCU-safe, eliminates ponmac-error).
  */
 #ifndef AIROHA_XPON_CONTRACT_H
 #define AIROHA_XPON_CONTRACT_H
@@ -32,12 +32,13 @@ struct airoha_pon_egress_target {
 /* GPON/XGS-PON & EPON MBI/MPI Stop Registers for 7-Step Safe T-CONT Drain */
 #define AIROHA_GPON_MBI_MPI_STOP_OFS    0x0160U /* Bit 0: RX stop, Bit 8: TX stop */
 #define AIROHA_EPON_GLB_CFG_OFS         0x0000U /* Bit 8: TX stop, Bit 9: RX stop */
-#define AIROHA_EPON_GLB_STS1_OFS        0x0004U /* Bit 28: MBI stopped, Bit 30: MPI stopped */
+#define AIROHA_EPON_GLB_STS1_OFS        0x0008U /* EN7581: txmbi_stop_sts bit26, txmpi_stop_sts bit28 */
 
 struct net_device;
 
 struct airoha_xpon_dp_ops {
     uint32_t abi_version;
+    struct net_device *xpon_netdev;
     enum airoha_pon_mode (*get_active_mode)(void);
     int (*resolve_egress)(const struct net_device *wan_dev, uint16_t uni_vid,
                           uint8_t dscp, struct airoha_pon_egress_target *out);

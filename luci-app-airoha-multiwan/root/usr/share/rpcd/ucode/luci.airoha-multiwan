@@ -1,0 +1,983 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Airoha multi-WAN LuCI rpcd/ucode backend.
+// Optical / 10G copper multi-dial and bridge / hybrid control are applied
+// through netifd (UCI network + ubus reload). The hardware source-MAC binding
+// table is stored in UCI airoha_multiwan; the current control contract has
+// no CLI command to program that table.
+
+'use strict';
+
+import { popen, access, readfile } from 'fs';
+import { cursor } from 'uci';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_cli(args) {
+	const cli = cli_path();
+
+	if (!cli)
+		return { ok: false, missing: true, error: 'airoha-soc-ctl is not installed' };
+
+	const argv = [shq(cli), '--json'];
+
+	for (let a in args)
+		push(argv, shq(a));
+
+	let fd = null, out = '', rc = null;
+
+	try {
+		fd = popen(join(' ', argv) + ' 2>&1', 'r');
+		if (!fd)
+			return { ok: false, error: 'failed to start airoha-soc-ctl' };
+		out = fd.read('all') ?? '';
+		rc = fd.close();
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to run airoha-soc-ctl' };
+	}
+
+	let data = null;
+
+	try {
+		data = json(out);
+	}
+	catch (e) {
+		data = null;
+	}
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false || rc != 0)
+			return {
+				ok: false,
+				error: '' + (data.error ?? sprintf('airoha-soc-ctl exited with status %d', rc))
+			};
+		return { ok: true, data: data };
+	}
+
+	if (rc != 0) {
+		const msg = trim(out);
+		return { ok: false, error: length(msg) ? msg : sprintf('airoha-soc-ctl exited with status %d', rc) };
+	}
+
+	return { ok: false, error: 'airoha-soc-ctl returned invalid JSON' };
+}
+
+function as_string(v) {
+	if (v == null) return null;
+	if (type(v) == 'string') return length(v) ? v : null;
+	if (type(v) == 'int' || type(v) == 'double') return '' + v;
+	if (type(v) == 'bool') return v ? 'true' : 'false';
+	return null;
+}
+
+function as_number(v) {
+	if (v == null) return null;
+	if (type(v) == 'int' || type(v) == 'double') return v;
+	if (type(v) == 'string' && length(v) && match(v, /^-?[0-9]+(\.[0-9]+)?$/))
+		return +v;
+	return null;
+}
+
+function as_int(v) {
+	const n = as_number(v);
+	return n == null ? null : int(n);
+}
+
+function as_bool(v) {
+	if (v == null) return null;
+	if (type(v) == 'bool') return v;
+	if (type(v) == 'int' || type(v) == 'double') return v != 0;
+	if (type(v) == 'string') {
+		const s = lc(trim(v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on' || s == 'up' ||
+		    s == 'online' || s == 'enabled' || s == 'ok' || s == 'active')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off' || s == 'down' ||
+		    s == 'offline' || s == 'disabled' || s == 'error' || s == 'inactive')
+			return false;
+	}
+	return null;
+}
+
+function pick(obj, names) {
+	if (type(obj) != 'object' || obj == null) return null;
+	for (let k in names) {
+		const v = obj[k];
+		if (v != null) return v;
+	}
+	return null;
+}
+
+function array_of(data, names) {
+	if (type(data) == 'array') return data;
+	if (type(data) == 'object' && data != null) {
+		for (let k in names) {
+			const v = data[k];
+			if (type(v) == 'array') return v;
+		}
+	}
+	return null;
+}
+
+function normalize_ports(v) {
+	const out = [];
+
+	if (v == null)
+		return out;
+
+	if (type(v) == 'array') {
+		for (let p in v) {
+			const s = as_string(p);
+			if (s != null) push(out, s);
+		}
+		return out;
+	}
+
+	if (type(v) == 'string') {
+		for (let p in split(trim(v), /\s+/)) {
+			if (length(p)) push(out, p);
+		}
+	}
+
+	return out;
+}
+
+function norm_caps(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		chip: as_string(pick(data, ['chip_family', 'chip', 'chip_name', 'family'])),
+		revision: as_number(pick(data, ['chip_revision', 'revision', 'rev'])),
+		harts: as_number(pick(data, ['hart_count', 'harts', 'npu_harts'])),
+		ppe2: as_bool(pick(data, ['has_ppe2', 'ppe2_present', 'ppe2'])),
+		fttr_olt: as_bool(pick(data, ['has_fttr_olt', 'fttr_olt', 'fttr'])),
+		driver_abi: as_number(pick(data, ['driver_abi', 'abi', 'abi_version']))
+	};
+}
+
+function norm_state(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		mode: as_int(pick(data, ['mode', 'pon_mode', 'active_mode'])),
+		line_state: as_int(pick(data, ['line_state', 'link_state', 'state'])),
+		netdev: as_string(pick(data, ['netdev', 'device', 'ifname']))
+	};
+}
+
+function norm_pcs(data) {
+	const arr = array_of(data, ['ports', 'pcs', 'records', 'items']);
+	if (arr == null) return null;
+
+	const out = [];
+	for (let r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+		push(out, {
+			port: as_int(pick(r, ['port', 'port_id', 'id'])),
+			link: as_bool(r.link),
+			speed_mbps: as_number(pick(r, ['speed_mbps', 'speed'])),
+			rate_adaptation: as_bool(pick(r, ['rate_adaptation', 'rate_adapt'])),
+			global_reset_count: as_number(pick(r, ['global_digital_reset_count', 'global_reset_count', 'reset_count']))
+		});
+	}
+	return out;
+}
+
+function norm_ifstatus(data) {
+	const arr = array_of(data, ['interface', 'interfaces']);
+	if (arr == null) return null;
+
+	const out = [];
+	for (let r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+
+		let ipv4 = null;
+		const addrs = pick(r, ['ipv4-address', 'ipv4_address']);
+		if (type(addrs) == 'array' && length(addrs) > 0 && type(addrs[0]) == 'object')
+			ipv4 = as_string(addrs[0].address);
+
+		push(out, {
+			name: as_string(pick(r, ['interface', 'name'])),
+			up: as_bool(r.up),
+			device: as_string(pick(r, ['l3_device', 'device'])),
+			proto: as_string(r.proto),
+			uptime: as_number(r.uptime),
+			ipv4: ipv4
+		});
+	}
+	return out;
+}
+
+function ubus_interfaces() {
+	try {
+		const fd = popen('ubus call network.interface dump 2>/dev/null', 'r');
+		if (!fd)
+			return { ok: false, error: 'ubus is unavailable' };
+		const raw = fd.read('all') ?? '';
+		const rc = fd.close();
+		if (rc != 0)
+			return { ok: false, error: 'ubus call network.interface dump failed' };
+		const list = norm_ifstatus(json(raw));
+		if (list == null)
+			return { ok: false, error: 'unexpected ubus reply' };
+		return { ok: true, data: list };
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to query interface status' };
+	}
+}
+
+function read_network_cfg() {
+	let ctx;
+
+	try {
+		ctx = cursor();
+		ctx.load('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'network configuration is unavailable' };
+	}
+
+	const devices = [], bridges = [], interfaces = [], parents = [];
+	const seenParent = {};
+
+	function add_parent(name, source) {
+		if (name == null || (name in seenParent)) return;
+		seenParent[name] = true;
+		push(parents, { name: name, source: source });
+	}
+
+	try {
+		ctx.foreach('network', null, function(s) {
+			const st = s['.type'];
+			const sect = as_string(s['.name']);
+
+			if (st == 'device') {
+				const type = as_string(s.type) ?? '';
+				const name = as_string(s.name) ?? sect;
+				const ports = normalize_ports(s.ports);
+				push(devices, {
+					section: sect,
+					name: name,
+					type: type,
+					ifname: as_string(s.ifname),
+					vid: as_int(s.vid),
+					ports: ports
+				});
+				if (type == 'bridge')
+					push(bridges, { name: name, section: sect, kind: 'device', ports: ports });
+				else if (type == '8021q') {
+					const base = as_string(s.ifname);
+					if (base != null) add_parent(base, 'base');
+				}
+				else if (name != null) add_parent(name, 'device');
+			}
+			else if (st == 'interface') {
+				const type = as_string(s.type) ?? '';
+				const dev = as_string(s.device) ?? as_string(s.ifname);
+				push(interfaces, {
+					section: sect,
+					name: sect,
+					proto: as_string(s.proto),
+					device: dev,
+					type: type || null
+				});
+				if (type == 'bridge')
+					push(bridges, { name: sect, section: sect, kind: 'interface', ports: normalize_ports(s.ports) });
+				else if (dev != null && type != 'bridge')
+					add_parent(dev, 'interface');
+			}
+		});
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to read the network configuration' };
+	}
+
+	/* The xPON netdev reported by the SoC CLI is a valid parent even before it
+	 * appears in a network device section. */
+	const st = run_cli(['xpon', 'state']);
+	if (st.ok) {
+		const nd = as_string(st.data.netdev);
+		if (nd != null) add_parent(nd, 'pon');
+	}
+
+	return {
+		ok: true,
+		data: { devices: devices, bridges: bridges, interfaces: interfaces, parents: parents }
+	};
+}
+
+function read_bindings() {
+	let ctx;
+
+	try {
+		ctx = cursor();
+		ctx.load('airoha_multiwan');
+	}
+	catch (e) {
+		return { ok: false, error: 'airoha_multiwan configuration is unavailable' };
+	}
+
+	const out = [];
+	try {
+		ctx.foreach('airoha_multiwan', 'binding', function(s) {
+			push(out, {
+				section: as_string(s['.name']),
+				mac: as_string(s.mac),
+				wan: as_string(s.wan),
+				enabled: as_string(s.enabled) ?? '1'
+			});
+		});
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to read the source-MAC binding table' };
+	}
+
+	return { ok: true, data: out };
+}
+
+function reload_network() {
+	let warning = null;
+
+	try {
+		const fd = popen('ubus call network reload >/dev/null 2>&1', 'r');
+		if (fd) {
+			const rc = fd.close();
+			if (rc != 0)
+				warning = sprintf('network reload exited with status %d', rc);
+		}
+	}
+	catch (e) {
+		warning = 'network reload failed';
+	}
+
+	return warning;
+}
+
+function section_exists(ctx, config, id) {
+	let found = false;
+	ctx.foreach(config, null, function(s) {
+		if (s['.name'] == id) {
+			found = true;
+			return false;
+		}
+	});
+	return found;
+}
+
+function find_bridge(ctx, name) {
+	let found = null;
+	ctx.foreach('network', null, function(s) {
+		if (found != null)
+			return false;
+		const st = s['.type'];
+		if (st == 'device' && as_string(s.type) == 'bridge') {
+			const nm = as_string(s.name) ?? as_string(s['.name']);
+			if (nm == name || s['.name'] == name)
+				found = { section: as_string(s['.name']), name: nm, ports: normalize_ports(s.ports) };
+		}
+		else if (st == 'interface' && as_string(s.type) == 'bridge') {
+			const nm = as_string(s['.name']);
+			if (nm == name)
+				found = { section: nm, name: nm, ports: normalize_ports(s.ports) };
+		}
+	});
+	return found;
+}
+
+function device_in_use(ctx, dev) {
+	let used = false;
+	ctx.foreach('network', null, function(s) {
+		if (used)
+			return false;
+		const st = s['.type'];
+		if (st == 'interface') {
+			const d = as_string(s.device) ?? as_string(s.ifname);
+			if (d == dev) used = true;
+		}
+		else if (st == 'device') {
+			const d = as_string(s.name) ?? as_string(s['.name']);
+			if (d == dev) return;
+			if (as_string(s.type) == 'bridge') {
+				for (let p in normalize_ports(s.ports))
+					if (p == dev) used = true;
+			}
+		}
+	});
+	return used;
+}
+
+function cleanup_vlan_device(ctx, dev) {
+	let target = null;
+	ctx.foreach('network', 'device', function(s) {
+		const nm = as_string(s.name) ?? as_string(s['.name']);
+		if (nm == dev && as_string(s.type) == '8021q')
+			target = as_string(s['.name']);
+	});
+	if (target == null)
+		return;
+	if (device_in_use(ctx, dev))
+		return;
+	ctx.delete('network', target);
+}
+
+function new_device_section(ctx, base) {
+	let id = base;
+	let n = 1;
+	while (section_exists(ctx, 'network', id)) {
+		n++;
+		id = base + '_' + n;
+	}
+	return id;
+}
+
+function ensure_vlan_device(ctx, parent, vlan) {
+	const devname = parent + '.' + vlan;
+	let existing = null;
+	let clash = false;
+
+	ctx.foreach('network', null, function(s) {
+		const st = s['.type'];
+		if (st == 'device') {
+			const nm = as_string(s.name) ?? as_string(s['.name']);
+			if (nm == devname && as_string(s.type) == '8021q' && existing == null)
+				existing = { section: as_string(s['.name']), ifname: as_string(s.ifname), vid: as_int(s.vid) };
+			else if (nm == devname)
+				clash = true;
+		}
+		else if (st == 'interface' && s['.name'] == devname) {
+			clash = true;
+		}
+	});
+
+	if (existing != null) {
+		if (existing.ifname == parent && existing.vid == vlan)
+			return { ok: true, name: devname, section: existing.section };
+		return { ok: false, error: sprintf('device %s already exists with different 802.1Q parameters', devname) };
+	}
+
+	if (clash)
+		return { ok: false, error: sprintf('a network section already uses the name %s', devname) };
+
+	const base = 'aiv_' + replace(replace(parent, /[^A-Za-z0-9]/g, '_'), /_+/g, '_') + '_' + vlan;
+	const section = new_device_section(ctx, base);
+
+	ctx.set('network', section, 'device');
+	ctx.set('network', section, 'name', devname);
+	ctx.set('network', section, 'type', '8021q');
+	ctx.set('network', section, 'ifname', parent);
+	ctx.set('network', section, 'vid', '' + vlan);
+
+	return { ok: true, name: devname, section: section };
+}
+
+function valid_parent_token(parent) {
+	return parent != null && length(parent) <= 32 && match(parent, /^[A-Za-z0-9_.:-]+$/);
+}
+
+function open_network() {
+	let ctx;
+	try {
+		ctx = cursor();
+		ctx.load('network');
+	}
+	catch (e) {
+		return null;
+	}
+	return ctx;
+}
+
+function read_tracking() {
+	let cfg = { enabled: false, track_interval: 5, tcn_enabled: false, probe_ip: '223.5.5.5', probe_port: 443 };
+	try {
+		const ctx = cursor();
+		if (ctx && ctx.load('airoha_multiwan')) {
+			const g = ctx.get_all('airoha_multiwan', 'global') || {};
+			cfg.enabled = (g.enabled ?? '0') == '1';
+			cfg.track_interval = as_int(g.track_interval) ?? 5;
+			cfg.tcn_enabled = (g.tcn_enabled ?? '0') == '1';
+			cfg.probe_ip = as_string(g.probe_ip) ?? '223.5.5.5';
+			cfg.probe_port = as_int(g.probe_port) ?? 443;
+		}
+	}
+	catch (e) {}
+
+	let runtime = null;
+	try {
+		const raw = readfile('/var/run/airoha-multiwan/status.json');
+		if (raw && length(trim(raw)))
+			runtime = json(raw);
+	}
+	catch (e) {}
+
+	return { config: cfg, runtime: runtime, tcn_binary: access('/usr/sbin/airoha-mwan-tcn', 'x') ? true : false };
+}
+
+function set_tracking(req) {
+	const enabled = (as_int(req.args?.enabled) ?? 0) != 0;
+	const interval = as_int(req.args?.track_interval) ?? 5;
+	const tcn_en = (as_int(req.args?.tcn_enabled) ?? 0) != 0;
+	const probe_ip = as_string(req.args?.probe_ip) ?? '223.5.5.5';
+
+	if (interval < 2 || interval > 60)
+		return { ok: false, error: 'track_interval must be between 2 and 60 seconds' };
+	if (!match(probe_ip, /^[0-9.]+$/))
+		return { ok: false, error: 'probe_ip must be an IPv4 address' };
+
+	let ctx;
+	try {
+		ctx = cursor();
+		ctx.load('airoha_multiwan');
+		ctx.set('airoha_multiwan', 'global', 'global');
+		ctx.set('airoha_multiwan', 'global', 'enabled', enabled ? '1' : '0');
+		ctx.set('airoha_multiwan', 'global', 'track_interval', '' + interval);
+		ctx.set('airoha_multiwan', 'global', 'tcn_enabled', tcn_en ? '1' : '0');
+		ctx.set('airoha_multiwan', 'global', 'probe_ip', probe_ip);
+		ctx.commit('airoha_multiwan');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to save airoha_multiwan tracking config' };
+	}
+
+	if (access('/etc/init.d/airoha-multiwan', 'x'))
+		system(['/etc/init.d/airoha-multiwan', enabled ? 'reload' : 'stop']);
+
+	return { ok: true, enabled: enabled, tcn_enabled: tcn_en };
+}
+
+function overview() {
+	const res = { cli: cli_path(), tracking: read_tracking() };
+
+	res.netcfg = read_network_cfg();
+	res.bindings = read_bindings();
+	res.ifstatus = ubus_interfaces();
+
+	if (!res.cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	const caps = run_cli(['caps']);
+	res.caps = caps.ok ? { ok: true, data: norm_caps(caps.data) } : { ok: false, error: caps.error };
+	if (res.caps.ok && res.caps.data == null)
+		res.caps = { ok: false, error: 'unexpected response from airoha-soc-ctl' };
+
+	const st = run_cli(['xpon', 'state']);
+	res.state = st.ok ? { ok: true, data: norm_state(st.data) } : { ok: false, error: st.error };
+	if (res.state.ok && res.state.data == null)
+		res.state = { ok: false, error: 'unexpected response from airoha-soc-ctl' };
+
+	const pcs = run_cli(['pcs']);
+	const pcsList = pcs.ok ? norm_pcs(pcs.data) : null;
+	res.pcs = pcsList != null ? { ok: true, data: pcsList } : { ok: false, error: pcs.ok ? 'unexpected response from airoha-soc-ctl' : pcs.error };
+
+	return res;
+}
+
+function add_dial(req) {
+	const name = as_string(req.args?.name);
+	const parent = as_string(req.args?.parent);
+	const vlan = as_int(req.args?.vlan ?? 0);
+	const proto = as_string(req.args?.proto);
+	const username = as_string(req.args?.username);
+	const password = (type(req.args?.password) == 'string') ? req.args.password : '';
+
+	if (name == null || !match(name, /^[A-Za-z0-9_]{1,15}$/))
+		return { ok: false, error: 'interface name must be 1 to 15 characters of letters, digits or underscore' };
+	if (!valid_parent_token(parent))
+		return { ok: false, error: 'parent device is missing or invalid' };
+	if (vlan == null || vlan < 0 || vlan > 4094)
+		return { ok: false, error: 'VLAN must be an integer between 0 and 4094' };
+	if (proto != 'pppoe' && proto != 'dhcp' && proto != 'dhcpv6')
+		return { ok: false, error: 'proto must be pppoe, dhcp or dhcpv6' };
+	if (proto == 'pppoe' && (username == null || length(username) > 64))
+		return { ok: false, error: 'PPPoE username is required and must be at most 64 characters' };
+	if (length(password) > 64)
+		return { ok: false, error: 'password must be at most 64 characters' };
+
+	const ctx = open_network();
+	if (ctx == null)
+		return { ok: false, error: 'network configuration is unavailable' };
+
+	if (section_exists(ctx, 'network', name))
+		return { ok: false, error: 'a network section with this interface name already exists' };
+
+	const cfg = read_network_cfg();
+	if (cfg.ok) {
+		let allowed = false;
+		for (let p in cfg.data.parents)
+			if (p.name == parent) allowed = true;
+		if (!allowed)
+			return { ok: false, error: 'parent device is not an available network device' };
+	}
+
+	let dev = parent;
+
+	if (vlan > 0) {
+		const r = ensure_vlan_device(ctx, parent, vlan);
+		if (!r.ok)
+			return r;
+		dev = r.name;
+	}
+
+	ctx.set('network', name, 'interface');
+	ctx.set('network', name, 'proto', proto);
+	ctx.set('network', name, 'device', dev);
+
+	if (proto == 'pppoe') {
+		ctx.set('network', name, 'username', username);
+		if (length(password))
+			ctx.set('network', name, 'password', password);
+	}
+
+	try {
+		ctx.commit('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to commit the network configuration' };
+	}
+
+	const out = { ok: true, interface: name, proto: proto, device: dev };
+	const warning = reload_network();
+	if (warning != null)
+		out.warning = warning;
+	return out;
+}
+
+function delete_dial(req) {
+	const name = as_string(req.args?.name);
+
+	if (name == null || !match(name, /^[A-Za-z0-9_]{1,15}$/))
+		return { ok: false, error: 'invalid interface name' };
+
+	const ctx = open_network();
+	if (ctx == null)
+		return { ok: false, error: 'network configuration is unavailable' };
+
+	let target = null;
+	ctx.foreach('network', null, function(s) {
+		if (s['.name'] == name && s['.type'] == 'interface')
+			target = s;
+	});
+
+	if (target == null)
+		return { ok: false, error: 'interface not found' };
+
+	const proto = as_string(target.proto);
+	if (proto != 'pppoe' && proto != 'dhcp' && proto != 'dhcpv6')
+		return { ok: false, error: 'refusing to delete an interface that is not a dial protocol' };
+
+	const dev = as_string(target.device) ?? as_string(target.ifname);
+
+	ctx.delete('network', name);
+	if (dev != null)
+		cleanup_vlan_device(ctx, dev);
+
+	try {
+		ctx.commit('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to commit the network configuration' };
+	}
+
+	const out = { ok: true, interface: name, device: dev };
+	const warning = reload_network();
+	if (warning != null)
+		out.warning = warning;
+	return out;
+}
+
+function attach_bridge(req) {
+	const bridge = as_string(req.args?.bridge);
+	const parent = as_string(req.args?.parent);
+	const vlan = as_int(req.args?.vlan ?? 0);
+
+	if (bridge == null || length(bridge) > 32)
+		return { ok: false, error: 'bridge name is required' };
+	if (!valid_parent_token(parent))
+		return { ok: false, error: 'parent device is missing or invalid' };
+	if (vlan == null || vlan < 0 || vlan > 4094)
+		return { ok: false, error: 'VLAN must be an integer between 0 and 4094' };
+
+	const ctx = open_network();
+	if (ctx == null)
+		return { ok: false, error: 'network configuration is unavailable' };
+
+	const br = find_bridge(ctx, bridge);
+	if (br == null)
+		return { ok: false, error: 'bridge not found in /etc/config/network' };
+
+	const cfg = read_network_cfg();
+	if (cfg.ok) {
+		let allowed = false;
+		for (let p in cfg.data.parents)
+			if (p.name == parent) allowed = true;
+		if (!allowed)
+			return { ok: false, error: 'parent device is not an available network device' };
+	}
+
+	let dev = parent;
+
+	if (vlan > 0) {
+		const r = ensure_vlan_device(ctx, parent, vlan);
+		if (!r.ok)
+			return r;
+		dev = r.name;
+	}
+
+	for (let p in br.ports)
+		if (p == dev) {
+			try {
+				ctx.commit('network');
+			}
+			catch (e) {
+				return { ok: false, error: 'unable to commit the network configuration' };
+			}
+			const again = reload_network();
+			const out = { ok: true, bridge: bridge, port: dev, already: true };
+			if (again != null)
+				out.warning = again;
+			return out;
+		}
+
+	let usedBy = null;
+	ctx.foreach('network', null, function(s) {
+		if (s['.type'] != 'interface') return;
+		const d = as_string(s.device) ?? as_string(s.ifname);
+		if (d == dev) usedBy = as_string(s['.name']);
+	});
+	if (usedBy != null) {
+		ctx.revert('network');
+		return { ok: false, error: sprintf('device %s is used by interface %s', dev, usedBy) };
+	}
+
+	const ports = [];
+	for (let p in br.ports)
+		push(ports, p);
+	push(ports, dev);
+
+	ctx.set('network', br.section, 'ports', ports);
+
+	try {
+		ctx.commit('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to commit the network configuration' };
+	}
+
+	const out = { ok: true, bridge: bridge, port: dev };
+	const warning = reload_network();
+	if (warning != null)
+		out.warning = warning;
+	return out;
+}
+
+function detach_bridge(req) {
+	const bridge = as_string(req.args?.bridge);
+	const port = as_string(req.args?.port);
+
+	if (bridge == null || length(bridge) > 32)
+		return { ok: false, error: 'bridge name is required' };
+	if (!valid_parent_token(port))
+		return { ok: false, error: 'port name is missing or invalid' };
+
+	const ctx = open_network();
+	if (ctx == null)
+		return { ok: false, error: 'network configuration is unavailable' };
+
+	const br = find_bridge(ctx, bridge);
+	if (br == null)
+		return { ok: false, error: 'bridge not found in /etc/config/network' };
+
+	const ports = [];
+	let removed = false;
+	for (let p in br.ports) {
+		if (p == port) {
+			removed = true;
+			continue;
+		}
+		push(ports, p);
+	}
+
+	if (!removed)
+		return { ok: false, error: 'port is not a member of the bridge' };
+
+	if (length(ports) == 0)
+		ctx.delete('network', br.section, 'ports');
+	else
+		ctx.set('network', br.section, 'ports', ports);
+
+	cleanup_vlan_device(ctx, port);
+
+	try {
+		ctx.commit('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to commit the network configuration' };
+	}
+
+	const out = { ok: true, bridge: bridge, port: port };
+	const warning = reload_network();
+	if (warning != null)
+		out.warning = warning;
+	return out;
+}
+
+function add_binding(req) {
+	const macRaw = as_string(req.args?.mac);
+	const wan = as_string(req.args?.wan);
+
+	if (macRaw == null || !match(lc(macRaw), /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+		return { ok: false, error: 'MAC address must be six hexadecimal octets' };
+	if (wan == null || !match(wan, /^[A-Za-z0-9_]{1,15}$/))
+		return { ok: false, error: 'interface name must be 1 to 15 characters of letters, digits or underscore' };
+
+	const mac = lc(macRaw);
+	const cfg = read_network_cfg();
+	if (!cfg.ok)
+		return { ok: false, error: cfg.error };
+
+	let wanExists = false;
+	for (let i in cfg.data.interfaces)
+		if (cfg.data.interfaces[i].name == wan) wanExists = true;
+	if (!wanExists)
+		return { ok: false, error: 'interface not found in /etc/config/network' };
+
+	let ctx;
+	try {
+		ctx = cursor();
+		ctx.load('airoha_multiwan');
+	}
+	catch (e) {
+		return { ok: false, error: 'airoha_multiwan configuration is unavailable' };
+	}
+
+	let existing = null;
+	try {
+		ctx.foreach('airoha_multiwan', 'binding', function(s) {
+			if (as_string(s.mac) == mac)
+				existing = as_string(s['.name']);
+		});
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to read the source-MAC binding table' };
+	}
+
+	const section = existing ?? ('bind_' + replace(mac, /:/g, ''));
+
+	if (existing == null) {
+		if (section_exists(ctx, 'airoha_multiwan', section))
+			return { ok: false, error: 'binding section name is already taken' };
+		ctx.set('airoha_multiwan', section, 'binding');
+	}
+
+	ctx.set('airoha_multiwan', section, 'mac', mac);
+	ctx.set('airoha_multiwan', section, 'wan', wan);
+	ctx.set('airoha_multiwan', section, 'enabled', '1');
+
+	try {
+		ctx.commit('airoha_multiwan');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to commit the source-MAC binding table' };
+	}
+
+	if (access('/usr/libexec/airoha-multiwan-apply', 'x'))
+		system(['/usr/libexec/airoha-multiwan-apply', 'apply']);
+
+	return { ok: true, mac: mac, wan: wan, updated: existing != null };
+}
+
+function del_binding(req) {
+	const macRaw = as_string(req.args?.mac);
+
+	if (macRaw == null || !match(lc(macRaw), /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+		return { ok: false, error: 'MAC address must be six hexadecimal octets' };
+
+	const mac = lc(macRaw);
+	let ctx;
+	try {
+		ctx = cursor();
+		ctx.load('airoha_multiwan');
+	}
+	catch (e) {
+		return { ok: false, error: 'airoha_multiwan configuration is unavailable' };
+	}
+
+	let target = null;
+	try {
+		ctx.foreach('airoha_multiwan', 'binding', function(s) {
+			if (as_string(s.mac) == mac)
+				target = as_string(s['.name']);
+		});
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to read the source-MAC binding table' };
+	}
+
+	if (target == null)
+		return { ok: false, error: 'binding not found' };
+
+	ctx.delete('airoha_multiwan', target);
+	try {
+		ctx.commit('airoha_multiwan');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to commit the source-MAC binding table' };
+	}
+
+	if (access('/usr/libexec/airoha-multiwan-apply', 'x'))
+		system(['/usr/libexec/airoha-multiwan-apply', 'apply']);
+
+	return { ok: true, mac: mac };
+}
+
+return {
+	'luci.airoha-multiwan': {
+		overview: {
+			call: overview
+		},
+		addDial: {
+			args: { name: '', parent: '', vlan: 0, proto: '', username: '', password: '' },
+			call: add_dial
+		},
+		deleteDial: {
+			args: { name: '' },
+			call: delete_dial
+		},
+		attachBridge: {
+			args: { bridge: '', parent: '', vlan: 0 },
+			call: attach_bridge
+		},
+		detachBridge: {
+			args: { bridge: '', port: '' },
+			call: detach_bridge
+		},
+		addBinding: {
+			args: { mac: '', wan: '' },
+			call: add_binding
+		},
+		delBinding: {
+			args: { mac: '' },
+			call: del_binding
+		},
+		setTracking: {
+			args: { enabled: 0, track_interval: 5, tcn_enabled: 0, probe_ip: '223.5.5.5' },
+			call: set_tracking
+		}
+	}
+};

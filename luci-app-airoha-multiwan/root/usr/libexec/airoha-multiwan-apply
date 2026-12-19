@@ -1,0 +1,162 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// Apply MAC-to-WAN policy steering via ctmark 0x00ff0000 (isolated from
+// kmod-airoha-dpi top byte 0xff000000) and per-WAN ip rules/tables 201+.
+
+'use strict';
+
+import { access, popen, readfile, unlink, writefile } from 'fs';
+import { cursor } from 'uci';
+
+const NFT_TABLE = 'airoha_mwan';
+const NFT_FILE = '/tmp/airoha-multiwan.nft';
+const STATUS_FILE = '/var/run/airoha-multiwan/status.json';
+
+function nft_bin() {
+	if (access('/usr/sbin/nft', 'x')) return '/usr/sbin/nft';
+	if (access('/sbin/nft', 'x')) return '/sbin/nft';
+	return null;
+}
+
+function read_cmd(cmd) {
+	let fd = popen(cmd + ' 2>/dev/null', 'r');
+	if (!fd) return '';
+	let out = fd.read('all') ?? '';
+	fd.close();
+	return out;
+}
+
+function cleanup_rules() {
+	let raw = read_cmd('ip -4 rule show');
+	for (let line in split(raw, '\n')) {
+		let m = match(line, /^([0-9]+):.*fwmark 0x[0-9a-fA-F]+\/0xff0000 lookup ([0-9]+)/);
+		if (m && int(m[1]) >= 2010 && int(m[1]) <= 2200) {
+			system(['ip', '-4', 'rule', 'del', 'pref', m[1]]);
+			system(['ip', '-4', 'route', 'flush', 'table', m[2]]);
+		}
+	}
+	let nft = nft_bin();
+	if (nft)
+		system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
+}
+
+function ubus_wan_ifaces() {
+	let out = {};
+	let raw = read_cmd('ubus call network.interface dump');
+	if (raw == '') return out;
+	try {
+		let d = json(raw);
+		for (let it in (d.interface || [])) {
+			if (!it.interface || !it.up) continue;
+			if (it.interface == 'loopback' || it.interface == 'lan') continue;
+			let dev = it.l3_device || it.device || '';
+			if (dev == '') continue;
+			let gw = null;
+			for (let rt in (it.route || [])) {
+				if (rt.target == '0.0.0.0' && (rt.mask == 0 || rt.mask == null) && rt.nexthop) {
+					gw = rt.nexthop;
+					break;
+				}
+			}
+			let ip4 = null;
+			for (let ad in (it['ipv4-address'] || [])) {
+				if (ad.address) { ip4 = ad.address; break; }
+			}
+			out[it.interface] = { iface: it.interface, dev: dev, gw: gw, ip4: ip4 };
+		}
+	}
+	catch (e) {}
+	return out;
+}
+
+let mode = ARGV[0] || 'apply';
+if (mode == 'cleanup' || mode == 'stop') {
+	cleanup_rules();
+	exit(0);
+}
+
+let u = cursor();
+if (!u || !u.load('airoha_multiwan')) {
+	cleanup_rules();
+	exit(0);
+}
+
+let g = u.get_all('airoha_multiwan', 'global') || {};
+if ((g.enabled ?? '0') != '1') {
+	cleanup_rules();
+	exit(0);
+}
+
+let health = {};
+try {
+	let sraw = readfile(STATUS_FILE);
+	if (sraw && length(trim(sraw))) {
+		let st = json(sraw);
+		for (let id, info in (st.services || {}))
+			health[id] = info;
+	}
+}
+catch (e) {}
+
+let wans = ubus_wan_ifaces();
+let wan_list = sort(keys(wans));
+let bindings = [];
+u.foreach('airoha_multiwan', 'binding', function(s) {
+	if ((s.enabled ?? '1') != '1') return;
+	let mac = lc(trim('' + (s.mac || '')));
+	let wan = trim('' + (s.wan || ''));
+	if (match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) && wan != '')
+		push(bindings, { mac: mac, wan: wan });
+});
+
+cleanup_rules();
+if (length(bindings) == 0)
+	exit(0);
+
+let mark_map = {};
+let next_id = 1;
+for (let wname in wan_list) {
+	if (next_id > 63) break;
+	let info = wans[wname];
+	if (health[wname] && health[wname].ok === false)
+		continue;
+	let tid = 200 + next_id;
+	let mark_hex = sprintf('0x%02x0000', next_id);
+	let pref = 2010 + next_id;
+	mark_map[wname] = mark_hex;
+	if (info.gw) {
+		system(['ip', '-4', 'route', 'replace', 'default', 'via', info.gw, 'dev', info.dev, 'table', '' + tid]);
+	} else {
+		system(['ip', '-4', 'route', 'replace', 'default', 'dev', info.dev, 'table', '' + tid]);
+	}
+	system(['ip', '-4', 'rule', 'add', 'pref', '' + pref, 'fwmark', mark_hex + '/0x00ff0000', 'lookup', '' + tid]);
+	next_id++;
+}
+
+let nft = nft_bin();
+if (!nft || length(keys(mark_map)) == 0)
+	exit(0);
+
+let lines = [
+	sprintf('add table inet %s', NFT_TABLE),
+	sprintf('flush table inet %s', NFT_TABLE),
+	sprintf('table inet %s {', NFT_TABLE),
+	'\tchain prerouting {',
+	'\t\ttype filter hook prerouting priority mangle; policy accept;',
+	'\t\tct mark and 0x00ff0000 != 0 meta mark set (ct mark and 0x00ff0000) counter accept'
+];
+
+for (let b in bindings) {
+	let mk = mark_map[b.wan];
+	if (!mk) continue;
+	push(lines, sprintf('\t\tether saddr %s ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } ct mark set (ct mark and ~0x00ff0000) | %s counter', b.mac, mk));
+	push(lines, sprintf('\t\tether saddr %s ip6 daddr != { ::1/128, fc00::/7, fe80::/10, ff00::/8 } ct mark set (ct mark and ~0x00ff0000) | %s counter', b.mac, mk));
+}
+
+push(lines, '\t\tct mark and 0x00ff0000 != 0 meta mark set (ct mark and 0x00ff0000) counter');
+push(lines, '\t}');
+push(lines, '}');
+
+writefile(NFT_FILE, join('\n', lines) + '\n');
+system([nft, '-f', NFT_FILE]);
+unlink(NFT_FILE);

@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// In-process rpcd ucode backend for Airoha SoC thermals and board capabilities.
+
+'use strict';
+
+import { access, glob, popen, readfile, readlink } from 'fs';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+function read_trim(path) {
+	const raw = readfile(path);
+	return raw != null ? trim(raw) : null;
+}
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function run_cli_json(args) {
+	const cli = cli_path();
+	if (!cli)
+		return null;
+
+	let quoted = [ "'" + replace(cli, "'", "'\\''") + "'", '--json' ];
+	for (let a in args)
+		push(quoted, "'" + replace('' + a, "'", "'\\''") + "'");
+
+	const fd = popen(join(' ', quoted) + ' 2>&1', 'r');
+	if (!fd)
+		return null;
+
+	const raw = fd.read('all') ?? '';
+	const rc = fd.close();
+	if (rc != 0)
+		return null;
+
+	try {
+		const data = json(raw);
+		return type(data) == 'object' ? data : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function read_thermals() {
+	const zones = [];
+	let max_mc = null;
+
+	const tz_dirs = glob('/sys/class/thermal/thermal_zone*') || [];
+	for (let dir in sort(tz_dirs)) {
+		const raw_t = read_trim(dir + '/temp');
+		if (raw_t == null || !match(raw_t, /^-?[0-9]+$/))
+			continue;
+		const mc = int(raw_t);
+		const name = read_trim(dir + '/type') || replace(dir, /^.*\//, '');
+		push(zones, { name: name, source: 'thermal', temp_mC: mc });
+		if (mc > -50000 && mc < 150000 && (max_mc == null || mc > max_mc))
+			max_mc = mc;
+	}
+
+	const hw_dirs = glob('/sys/class/hwmon/hwmon*') || [];
+	for (let dir in sort(hw_dirs)) {
+		const chip = read_trim(dir + '/name') || replace(dir, /^.*\//, '');
+		const inputs = glob(dir + '/temp*_input') || [];
+		for (let inp in sort(inputs)) {
+			const raw_t = read_trim(inp);
+			if (raw_t == null || !match(raw_t, /^-?[0-9]+$/))
+				continue;
+			let mc = int(raw_t);
+			/* Some SFP/BOSA hwmon drivers report raw mC while others report C < 200 */
+			if (mc > 0 && mc < 200)
+				mc = mc * 1000;
+			const lbl_path = replace(inp, /_input$/, '_label');
+			const lbl = read_trim(lbl_path) || chip;
+			push(zones, { name: lbl, chip: chip, source: 'hwmon', temp_mC: mc });
+			if (max_mc == null && mc > -50000 && mc < 150000)
+				max_mc = mc;
+		}
+	}
+
+	let bosa_mc = null;
+	const bosa = run_cli_json(['xpon', 'bosa']);
+	if (bosa != null && bosa.temperature_c != null) {
+		const bt = +bosa.temperature_c;
+		if (bt > -50 && bt < 150)
+			bosa_mc = int(bt * 1000);
+	}
+
+	return {
+		temperature_mC: max_mc,
+		bosa_temp_mC: bosa_mc,
+		zones: zones
+	};
+}
+
+function detect_wifi_profile() {
+	const phys = [];
+	let profile = 'none';
+	const phy_dirs = glob('/sys/class/ieee80211/phy*') || [];
+
+	for (let dir in sort(phy_dirs)) {
+		const phy = replace(dir, /^.*\//, '');
+		const drv_link = readlink(dir + '/device/driver') || '';
+		const drv = replace(drv_link, /^.*\//, '');
+		push(phys, { phy: phy, driver: drv });
+		if (match(drv, /mt799/))
+			profile = 'mt7996';
+		else if (match(drv, /mt79/))
+			profile = drv;
+		else if (profile == 'none' && length(drv))
+			profile = drv;
+	}
+
+	return { wifi_profile: profile, wifi_phys: phys };
+}
+
+function detect_caps() {
+	const board_name = read_trim('/tmp/sysinfo/board_name') || 'unknown';
+	const model = read_trim('/tmp/sysinfo/model') || board_name;
+	const has_xpon = access('/sys/class/net/pon0', 'r') ? true : false;
+	const wifi = detect_wifi_profile();
+	const ctl_caps = run_cli_json(['caps']);
+
+	const hart_count = (ctl_caps != null && ctl_caps.hart_count != null) ? int(ctl_caps.hart_count) : 0;
+	const has_fttr_olt = (ctl_caps != null && ctl_caps.has_fttr_olt === true) ||
+		match(board_name, /hm2004/) != null;
+	const has_npu = hart_count > 0 || access('/sys/kernel/debug/airoha_npu', 'r') ? true : false;
+
+	return {
+		board_name: board_name,
+		model: model,
+		has_xpon: has_xpon,
+		has_npu: has_npu,
+		hart_count: hart_count,
+		has_fttr_olt: has_fttr_olt,
+		has_ppe2: (ctl_caps != null && ctl_caps.has_ppe2 === true),
+		wifi_profile: wifi.wifi_profile,
+		wifi_phys: wifi.wifi_phys
+	};
+}
+
+return {
+	'luci.airoha-system': {
+		status: {
+			call: function() {
+				const t = read_thermals();
+				const c = detect_caps();
+				return {
+					ok: true,
+					temperature_mC: t.temperature_mC,
+					bosa_temp_mC: t.bosa_temp_mC,
+					zones: t.zones,
+					caps: c
+				};
+			}
+		},
+		caps: {
+			call: function() {
+				const c = detect_caps();
+				c.ok = true;
+				return c;
+			}
+		}
+	}
+};

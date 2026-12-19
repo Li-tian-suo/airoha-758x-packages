@@ -1,0 +1,64 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=91
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	local enabled netdev mode oui loid password sn regid vendor poll oam report
+	local xpon_mode auth_file="/var/run/airoha-oamd.auth"
+
+	config_load airoha-xpon
+	config_get xpon_mode main mode "0"
+	config_load airoha-oamd
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = "1" ] || return 0
+	config_get netdev main netdev ""
+	config_get mode main mode ""
+	if [ -z "$mode" ]; then
+		case "$xpon_mode" in
+		4|5|6) ;;
+		*) return 0 ;;
+		esac
+	fi
+	config_get oui main ctc_oui "111111"
+	config_get loid main loid ""
+	config_get password main password ""
+	config_get sn main serial ""
+	config_get regid main reg_id ""
+	config_get vendor main vendor ""
+	config_get poll main poll_ms "1000"
+	config_get oam main oam_interval_ms "1000"
+	config_get report main report_interval_ms "1000"
+
+	rm -f "$auth_file"
+	if [ -n "$loid$password$vendor" ]; then
+		umask 077
+		: > "$auth_file"
+		[ -n "$loid" ] && printf 'loid=%s\n' "$loid" >> "$auth_file"
+		[ -n "$password" ] && printf 'password=%s\n' "$password" >> "$auth_file"
+		[ -n "$vendor" ] && printf 'vendor=%s\n' "$vendor" >> "$auth_file"
+		chmod 0600 "$auth_file"
+	fi
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/airoha-oamd
+	[ -n "$netdev" ] && procd_append_param command --netdev "$netdev"
+	[ -n "$mode" ] && procd_append_param command --mode "$mode"
+	[ -n "$oui" ] && procd_append_param command --ctc-oui "$oui"
+	[ -f "$auth_file" ] && procd_append_param command --auth-file "$auth_file"
+	[ -n "$sn" ] && procd_append_param command --sn "$sn"
+	[ -n "$regid" ] && procd_append_param command --reg-id "$regid"
+	[ -n "$poll" ] && procd_append_param command --poll-ms "$poll"
+	[ -n "$oam" ] && procd_append_param command --oam-interval-ms "$oam"
+	[ -n "$report" ] && procd_append_param command --report-interval-ms "$report"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "airoha-oamd" "airoha-xpon"
+}

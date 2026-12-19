@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "airoha-omcid"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "Clean-room Airoha xPON OMCI daemon and control utility"
+repository = "https://example.invalid/airoha-packages"
+publish = false
+
+[lib]
+name = "airoha_omcid"
+path = "src/lib.rs"
+
+[[bin]]
+name = "airoha-omcid"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

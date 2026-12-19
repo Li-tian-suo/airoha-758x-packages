@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "IPv6 address"
+msgstr "IPv6 地址"
+
+msgid "Upload rate"
+msgstr "上传速率"
+
+msgid "Download rate"
+msgstr "下载速率"
+
+msgid "Total traffic (up / down)"
+msgstr "累计流量 (上传 / 下载)"

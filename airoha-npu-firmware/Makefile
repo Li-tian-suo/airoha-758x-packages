@@ -1,35 +1,72 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-SOC  ?= AN7581
-WIFI ?= NOWIFI
+#
+# Dual-entry Makefile:
+#   TOPDIR unset  -> standalone firmware build (firmware.mk)
+#   TOPDIR set    -> OpenWrt package airoha-npu-firmware
+#
+# Standalone usage:
+#   make SOC=AN7552 WIFI=NOWIFI
+#   make SOC=AN7583 WIFI=MT7992
+#   make SOC=AN7581 WIFI=NOWIFI
+#   make test
 
-CROSS_COMPILE ?= riscv32-unknown-elf-
-CC      := $(CROSS_COMPILE)gcc
-OBJCOPY := $(CROSS_COMPILE)objcopy
-OBJDUMP := $(CROSS_COMPILE)objdump
+ifeq ($(TOPDIR),)
+include firmware.mk
+else
+include $(TOPDIR)/rules.mk
 
-BUILD_DIR := build/$(SOC)_$(WIFI)
-INCLUDES  := -I../airoha-soc-specs/include
+PKG_NAME:=airoha-npu-firmware
+PKG_VERSION:=1.0.0
+PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-only OR MIT
+PKG_MAINTAINER:=Airoha Open SoC Clean-Room Project
+PKG_BUILD_DEPENDS:=airoha-soc-specs
 
-CFLAGS := -march=rv32imac_zicsr -mabi=ilp32 -mcmodel=medany \
-          -Os -ffreestanding -fno-builtin -fno-stack-protector \
-          -Wall -Wextra -Werror -std=c11 \
-          -DSOC_$(SOC) -DWIFI_$(WIFI) $(INCLUDES)
+include $(INCLUDE_DIR)/package.mk
 
-LDFLAGS := -nostdlib -Wl,-T,npu_an758x.ld -Wl,--gc-sections
+AIROHA_FIRMWARE_CROSS ?= riscv64-unknown-elf-
 
-all: $(BUILD_DIR)/npu_rv32.bin $(BUILD_DIR)/npu_data.bin
+ifeq ($(CONFIG_TARGET_airoha_an7583),y)
+AIROHA_FIRMWARE_SOC:=AN7583
+AIROHA_FIRMWARE_WIFI:=MT7992
+else
+AIROHA_FIRMWARE_SOC:=AN7581
+AIROHA_FIRMWARE_WIFI:=NOWIFI
+endif
 
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
+define Package/airoha-npu-firmware
+  SECTION:=firmware
+  CATEGORY:=Firmware
+  TITLE:=Airoha OpenNPU clean-room RV32 microkernel
+  DEPENDS:=@TARGET_airoha
+  PKGARCH:=all
+endef
 
-$(BUILD_DIR)/npu_rv32.elf: src/npu_core.c npu_an758x.ld | $(BUILD_DIR)
-	$(CC) $(CFLAGS) src/npu_core.c $(LDFLAGS) -o $@
+define Package/airoha-npu-firmware/description
+  Clean-room OpenNPU RV32IMAC microkernel and initialized shared table for
+  Airoha AN7581/AN7583/AN7552. Installs npu_rv32.bin and npu_data.bin for
+  kmod-airoha-npu. The firmware is built from source in this feed.
+endef
 
-$(BUILD_DIR)/npu_rv32.bin: $(BUILD_DIR)/npu_rv32.elf
-	$(OBJCOPY) -O binary -R .shared_dsram $< $@
+define Build/Prepare
+	rm -rf $(PKG_BUILD_DIR)
+	mkdir -p $(PKG_BUILD_DIR)
+endef
 
-$(BUILD_DIR)/npu_data.bin: $(BUILD_DIR)/npu_rv32.elf
-	$(OBJCOPY) -O binary -j .shared_dsram $< $@
+define Build/Compile
+	$(MAKE) -C $(CURDIR) TOPDIR= \
+		SOC=$(AIROHA_FIRMWARE_SOC) \
+		WIFI=$(AIROHA_FIRMWARE_WIFI) \
+		CROSS_COMPILE=$(AIROHA_FIRMWARE_CROSS)
+endef
 
-clean:
-	rm -rf build
+define Package/airoha-npu-firmware/install
+	$(INSTALL_DIR) $(1)/lib/firmware/airoha
+	$(INSTALL_DATA) $(CURDIR)/build/$(AIROHA_FIRMWARE_SOC)_$(AIROHA_FIRMWARE_WIFI)/npu_rv32.bin \
+		$(1)/lib/firmware/airoha/npu_rv32.bin
+	$(INSTALL_DATA) $(CURDIR)/build/$(AIROHA_FIRMWARE_SOC)_$(AIROHA_FIRMWARE_WIFI)/npu_data.bin \
+		$(1)/lib/firmware/airoha/npu_data.bin
+endef
+
+$(eval $(call BuildPackage,airoha-npu-firmware))
+endif

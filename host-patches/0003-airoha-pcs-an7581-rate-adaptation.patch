@@ -1,0 +1,370 @@
+SPDX-License-Identifier: GPL-2.0-only
+From: Airoha Open SoC Enablement <airoha-openwrt@localhost>
+Subject: [PATCH 0003/0004] net: pcs: airoha: update USXGMII rate
+ adaptation on speed change and reset AN7581 data path
+
+The OpenWrt Airoha target series (310-09, 604-01, 605, 606) already
+provides drivers/net/pcs/airoha/pcs-an7581.c and the common PCS core.
+Two defects remain for USXGMII speed changes inside one interface mode:
+
+1. airoha_pcs_link_up() only updates the USXGMII rate-adaptation word in
+   the !PHYLINK_PCS_NEG_INBAND_ENABLED branch.  USXGMII uses in-band
+   autonegotiation and PHYLINK only calls pcs_link_up() (not pcs_config())
+   when the negotiated speed changes, so the rate adaptation divider kept
+   the previous speed's value.  Move the divider update out of the
+   forced-mode branch so it runs regardless of neg_mode.  Per the vendor
+   sequence (air_eth_xsgmii.c usxgmii_pcs_an_ctrl7(): rate-update bit and
+   mode are only written when AN is disabled; with AN enabled bit 12 is
+   cleared and the mode field is left alone), in-band links update only
+   the HSGMII RATE_ADAPT_CTRL_11 forced-mode divider and leave
+   AN_CONTROL_7 untouched.  Forced-mode links keep the existing
+   AN_CONTROL_7 mode programming.  The SGMII in-band FIFO tweak and the
+   forced SGMII/1000BASE-X/2500BASE-X programming stay in their original
+   gates.
+
+2. an7581_pcs_phya_link_up() only resets TXPCS.  On a USXGMII/10GBASE-R
+   speed change the RX path (RXPCS, FIFOs, PMA digital logic) must also be
+   reinitialised with a global PCS/PMA digital reset, as already done by
+   an7581_pcs_phya_bringup().  Add that sequence, tracked per port via the
+   speed reported by pcs_link_up(), and keep the existing AN7581 pre-E2
+   protection: airoha_pcs_probe() sets priv->manual_rx_calib when
+   AIROHA_SCU_PDIDR (SCX 0x1fb0005c) reports product ID < 2; on those
+   parts the global reset path runs the manual RX frequency calibration
+   and re-checks the FreqDet FBCK_LOCK bit, retrying calibration instead of
+   trusting post-reset auto mode.  E2+ parts only need the CDR reset.
+
+Register offsets and fields were verified against the vendor SDK headers:
+rate_adaption_csr_XGMII_hal_reg.h (HAL_rg_rate_adapt_ctrl_0 and _11),
+xfi_pcs_20210924_reg.h (_rg_usxgmii_an_control_7 = 0x320, mode bits 10:8,
+rate-update bit 12), en7581_xfi_pma_reg.h/en7581_xfi_pma_hal_reg.h
+(SW_RST_SET at 0xb460 / block offset 0x460, reset bits, RX_FREQDET at
+0xb530, FBCK_LOCK bit 0) and the existing target driver's SCU PDIDR
+definition (0x5c).  This modifies the existing PCS driver; no second
+driver or duplicate registration is added.
+diff --git a/drivers/net/pcs/airoha/pcs-airoha-common.c b/drivers/net/pcs/airoha/pcs-airoha-common.c
+index f6363d0..015f6ba 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -505,6 +505,8 @@ static int airoha_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 
+ 	maps = &priv->maps[port->index];
+ 	priv->interface = interface;
++	port->link_speed = SPEED_UNKNOWN;
++	port->last_global_reset_speed = SPEED_UNKNOWN;
+ 	data = priv->data;
+ 
+ 	/* Apply Analog and Digital configuration for PCS */
+@@ -735,6 +737,67 @@ static void airoha_pcs_an_restart(struct phylink_pcs *pcs)
+ 	}
+ }
+ 
++static void airoha_pcs_usxgmii_rate_adapt(struct airoha_pcs_maps *maps,
++					  int speed, bool inband)
++{
++	u32 mode, rate_adapt;
++
++	switch (speed) {
++	case SPEED_10000:
++		rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_10000;
++		mode = AIROHA_PCS_USXGMII_MODE_10000;
++		break;
++	case SPEED_5000:
++		rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_5000;
++		mode = AIROHA_PCS_USXGMII_MODE_5000;
++		break;
++	case SPEED_2500:
++		rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_2500;
++		mode = AIROHA_PCS_USXGMII_MODE_2500;
++		break;
++	case SPEED_1000:
++		rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_1000;
++		mode = AIROHA_PCS_USXGMII_MODE_1000;
++		break;
++	case SPEED_100:
++		rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_100;
++		mode = AIROHA_PCS_USXGMII_MODE_100;
++		break;
++	default:
++		return;
++	}
++
++	/*
++	 * USXGMII uses in-band autonegotiation, so PHYLINK only calls
++	 * pcs_link_up() (not pcs_config()) when the negotiated speed changes.
++	 * The forced rate-adaptation divider (ctrl_11) must therefore be
++	 * updated regardless of neg_mode; otherwise the PHY keeps the
++	 * previous speed's divider.
++	 *
++	 * Rate adaptation ctrl_11: bit 8 = force mode enable, bits 15:12 =
++	 * forced divider (0=10G, 1=5G, 2=2.5G, 4=1G, 6=100M).
++	 * Vendor truth: rate_adaption_csr_XGMII_hal_reg.h
++	 * (HAL_rg_rate_adapt_ctrl_11) and an7583/air_eth_xsgmii.c
++	 * usxgmii_pcs_an_ctrl7() / xfi_pcs_20210924_reg.h
++	 * (_rg_usxgmii_an_control_7 at 0x320, mode bits 10:8, rate update
++	 * bit 12).
++	 *
++	 * AN_CONTROL_7 is only programmed in forced mode; with in-band AN
++	 * the vendor sequence clears the rate-update bit and leaves the mode
++	 * field alone.
++	 */
++	regmap_update_bits(maps->hsgmii_rate_adp,
++			   AIROHA_PCS_HSGMII_RATE_ADAPT_CTRL_11,
++			   AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_EN |
++			   AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE,
++			   AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_EN |
++			   rate_adapt);
++	if (!inband)
++		regmap_update_bits(maps->usxgmii_pcs,
++				   AIROHA_PCS_USXGMII_PCS_AN_CONTROL_7,
++				   AIROHA_PCS_USXGMII_MODE, mode);
++}
++
+ static void airoha_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 			       phy_interface_t interface, int speed, int duplex)
+ {
+@@ -745,64 +808,32 @@ static void airoha_pcs_link_up(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 
+ 	maps = &priv->maps[port->index];
+ 	data = priv->data;
++	port->link_speed = speed;
++
++	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED &&
++	    interface == PHY_INTERFACE_MODE_SGMII) {
++		regmap_update_bits(maps->hsgmii_rate_adp,
++				   AIROHA_PCS_HSGMII_RATE_ADAPT_CTRL_1,
++				   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR |
++				   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR,
++				   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR, 0x0) |
++				   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR, 0x0));
++		udelay(1);
++		regmap_update_bits(maps->hsgmii_rate_adp,
++				   AIROHA_PCS_HSGMII_RATE_ADAPT_CTRL_1,
++				   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR |
++				   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR,
++				   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR, 0xf) |
++				   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR, 0x5));
++	}
+ 
+-	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED) {
+-		if (interface == PHY_INTERFACE_MODE_SGMII) {
+-			regmap_update_bits(maps->hsgmii_rate_adp,
+-					   AIROHA_PCS_HSGMII_RATE_ADAPT_CTRL_1,
+-					   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR |
+-					   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR,
+-					   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR, 0x0) |
+-					   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR, 0x0));
+-			udelay(1);
+-			regmap_update_bits(maps->hsgmii_rate_adp,
+-					   AIROHA_PCS_HSGMII_RATE_ADAPT_CTRL_1,
+-					   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR |
+-					   AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR,
+-					   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_WR_THR, 0xf) |
+-					   FIELD_PREP(AIROHA_PCS_HSGMII_RATE_ADAPT_RX_AFIFO_RD_THR, 0x5));
+-		}
+-	} else {
+-		if (interface == PHY_INTERFACE_MODE_USXGMII ||
+-		    interface == PHY_INTERFACE_MODE_10GBASER) {
+-			u32 mode;
+-			u32 rate_adapt;
+-
+-			switch (speed) {
+-			case SPEED_10000:
+-				rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_10000;
+-				mode = AIROHA_PCS_USXGMII_MODE_10000;
+-				break;
+-			case SPEED_5000:
+-				rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_5000;
+-				mode = AIROHA_PCS_USXGMII_MODE_5000;
+-				break;
+-			case SPEED_2500:
+-				rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_2500;
+-				mode = AIROHA_PCS_USXGMII_MODE_2500;
+-				break;
+-			case SPEED_1000:
+-				rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_1000;
+-				mode = AIROHA_PCS_USXGMII_MODE_1000;
+-				break;
+-			case SPEED_100:
+-				rate_adapt = AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_100;
+-				mode = AIROHA_PCS_USXGMII_MODE_100;
+-				break;
+-			}
+-
+-			/* Force USXGMII to selected speed */
+-			regmap_update_bits(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_CONTROL_7,
+-					   AIROHA_PCS_USXGMII_MODE, mode);
+-
+-			if (interface == PHY_INTERFACE_MODE_10GBASER)
+-				regmap_update_bits(maps->hsgmii_rate_adp, AIROHA_PCS_HSGMII_RATE_ADAPT_CTRL_11,
+-						   AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_EN |
+-						   AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE,
+-						   AIROHA_PCS_HSGMII_RATE_ADPT_FORCE_RATE_ADAPT_MODE_EN |
+-						   rate_adapt);
+-		}
++	/* In-band USXGMII still needs its rate-adaptation divider updated. */
++	if (interface == PHY_INTERFACE_MODE_USXGMII ||
++	    interface == PHY_INTERFACE_MODE_10GBASER)
++		airoha_pcs_usxgmii_rate_adapt(maps, speed,
++					      neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED);
+ 
++	if (neg_mode != PHYLINK_PCS_NEG_INBAND_ENABLED) {
+ 		if (interface == PHY_INTERFACE_MODE_SGMII ||
+ 		    interface == PHY_INTERFACE_MODE_1000BASEX) {
+ 			u32 force_speed;
+@@ -1336,6 +1367,8 @@ static int airoha_pcs_probe(struct platform_device *pdev)
+ 
+ 		port->priv = priv;
+ 		port->index = index;
++		port->link_speed = SPEED_UNKNOWN;
++		port->last_global_reset_speed = SPEED_UNKNOWN;
+ 		port->pcs.poll = true;
+ 		port->pcs.ops = &airoha_pcs_ops;
+ 
+diff --git a/drivers/net/pcs/airoha/pcs-airoha.h b/drivers/net/pcs/airoha/pcs-airoha.h
+index 59bbb4b..b8fac00 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1666,6 +1666,11 @@ struct airoha_pcs_port {
+ 	struct airoha_pcs_priv *priv;
+ 	int index;
+ 
++	/* Speed reported by the current pcs_link_up() call. */
++	int link_speed;
++	/* Last speed for which AN7581 performed a global digital reset. */
++	int last_global_reset_speed;
++
+ 	struct phylink_pcs pcs;
+ };
+ 
+diff --git a/drivers/net/pcs/airoha/pcs-an7581.c b/drivers/net/pcs/airoha/pcs-an7581.c
+index 4c0e072..20f7ea7 100644
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -1989,9 +1989,92 @@ int an7581_pcs_usb_bringup(struct airoha_pcs_priv *priv,
+ 	return 0;
+ }
+ 
++static int an7581_pcs_link_up_global_reset(struct airoha_pcs_priv *priv,
++					   int index,
++					   phy_interface_t interface)
++{
++	struct regmap *pcs_pma = priv->pcs_pma[index];
++	int calibration_try = 0;
++	u32 val;
++
++retry_calibration:
++	/*
++	 * Pre-E2 SoCs require the manual RX frequency calibration sequence
++	 * (AIROHA_SCU_PDIDR at SCX 0x1fb0005c reports product ID < 2, so
++	 * priv->manual_rx_calib is set).  E2+ self-calibrates and only needs
++	 * the CDR lock reset.
++	 */
++	an7581_pcs_cdr_reset(priv, index, interface, priv->manual_rx_calib);
++
++	/* Assert the global PCS/PMA digital reset, keeping REF out of reset. */
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++			   AIROHA_PCS_PMA_SW_HSG_RXPCS_RST_N |
++			   AIROHA_PCS_PMA_SW_HSG_TXPCS_RST_N |
++			   AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N |
++			   AIROHA_PCS_PMA_SW_XFI_RXPCS_RST_N |
++			   AIROHA_PCS_PMA_SW_XFI_TXPCS_RST_N |
++			   AIROHA_PCS_PMA_SW_TX_FIFO_RST_N |
++			   AIROHA_PCS_PMA_SW_REF_RST_N |
++			   AIROHA_PCS_PMA_SW_ALLPCS_RST_N |
++			   AIROHA_PCS_PMA_SW_PMA_RST_N |
++			   AIROHA_PCS_PMA_SW_TX_RST_N |
++			   AIROHA_PCS_PMA_SW_RX_RST_N |
++			   AIROHA_PCS_PMA_SW_RX_FIFO_RST_N,
++			   AIROHA_PCS_PMA_SW_REF_RST_N);
++
++	usleep_range(100, 200);
++
++	/* Release the global reset. */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++			AIROHA_PCS_PMA_SW_HSG_RXPCS_RST_N |
++			AIROHA_PCS_PMA_SW_HSG_TXPCS_RST_N |
++			AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N |
++			AIROHA_PCS_PMA_SW_XFI_RXPCS_RST_N |
++			AIROHA_PCS_PMA_SW_XFI_TXPCS_RST_N |
++			AIROHA_PCS_PMA_SW_TX_FIFO_RST_N |
++			AIROHA_PCS_PMA_SW_REF_RST_N |
++			AIROHA_PCS_PMA_SW_ALLPCS_RST_N |
++			AIROHA_PCS_PMA_SW_PMA_RST_N |
++			AIROHA_PCS_PMA_SW_TX_RST_N |
++			AIROHA_PCS_PMA_SW_RX_RST_N |
++			AIROHA_PCS_PMA_SW_RX_FIFO_RST_N);
++
++	usleep_range(5000, 7000);
++
++	an7581_pcs_cdr_reset(priv, index, interface, false);
++
++	/*
++	 * Pre-E2 protection: do not let the post-reset auto mode leave the
++	 * FreqDet module unlocked.  Check FBCK_LOCK and redo the manual
++	 * calibration if the frequency-level output drifted.
++	 */
++	if (!priv->manual_rx_calib)
++		return 0;
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FREQDET, &val);
++	if (!(val & AIROHA_PCS_PMA_FBCK_LOCK)) {
++		if (calibration_try > AIROHA_PCS_MAX_CALIBRATION_TRY) {
++			dev_err(priv->dev,
++				"No FBCK Lock from FreqDet module after global reset (%d calibration tries).\n",
++				AIROHA_PCS_MAX_CALIBRATION_TRY);
++			return -EIO;
++		}
++		calibration_try++;
++		dev_dbg(priv->dev,
++			"No FBCK Lock from FreqDet module after global reset, retry calibration.\n");
++		goto retry_calibration;
++	}
++
++	return 0;
++}
++
+ void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index)
+ {
++	struct airoha_pcs_port *port = &priv->ports[index];
+ 	struct regmap *pcs_pma = priv->pcs_pma[index];
++	phy_interface_t interface = priv->interface;
++	int speed = port->link_speed;
++	int err;
+ 
+ 	/* Reset TXPCS on link up */
+ 	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
+@@ -2001,6 +2084,34 @@ void an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index)
+ 
+ 	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
+ 			AIROHA_PCS_PMA_SW_HSG_TXPCS_RST_N);
++
++	/*
++	 * A USXGMII/10GBASE-R speed change inside the same interface mode is
++	 * reported through pcs_link_up() only.  The rate adaptation word is
++	 * updated in the common code; here the RX/TX digital data path is
++	 * reinitialised with a global PCS/PMA reset.  PLL setup is speed
++	 * independent for USXGMII.  The first link_up after probe/config is
++	 * skipped because bringup() already performed a full global reset.
++	 */
++	if ((interface == PHY_INTERFACE_MODE_USXGMII ||
++	     interface == PHY_INTERFACE_MODE_10GBASER) &&
++	    speed != SPEED_UNKNOWN) {
++		if (port->last_global_reset_speed == SPEED_UNKNOWN ||
++		    port->last_global_reset_speed == speed) {
++			port->last_global_reset_speed = speed;
++		} else {
++			err = an7581_pcs_link_up_global_reset(priv, index,
++							      interface);
++			if (err) {
++				dev_err(priv->dev,
++					"global PCS reset failed after speed change %d -> %d: %d\n",
++					port->last_global_reset_speed, speed,
++					err);
++			} else {
++				port->last_global_reset_speed = speed;
++			}
++		}
++	}
+ }
+ 
+ static int __an7581_pcs_alloc_regmap_fields(struct airoha_pcs_priv *priv, int index,

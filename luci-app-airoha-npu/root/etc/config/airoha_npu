@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Persisted OpenNPU hart role overrides for luci-app-airoha-npu / iptv-v2.
+
+config global 'global'
+	option enabled '1'

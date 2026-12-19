@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Host build/test convenience targets.  OpenWrt uses the top-level Makefile.
+
+CARGO ?= cargo
+CC ?= gcc
+CFLAGS ?= -O2 -g
+WARNINGS := -std=c11 -Wall -Wextra -Werror
+CPPFLAGS := -Icommon -I../airoha-soc-specs/include
+
+.PHONY: all omcid oamd soc-ctl test clean
+
+all: omcid oamd soc-ctl
+
+omcid:
+	$(CARGO) build --release --manifest-path airoha-omcid/Cargo.toml
+
+oamd:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -o airoha-oamd/airoha-oamd \
+		airoha-oamd/src/main.c common/airoha_nl.c $(LDFLAGS)
+
+soc-ctl:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -o airoha-soc-ctl/airoha-soc-ctl \
+		airoha-soc-ctl/src/main.c common/airoha_nl.c $(LDFLAGS)
+
+test:
+	cd airoha-omcid && $(CARGO) test && $(CARGO) check --tests
+
+clean:
+	rm -rf airoha-omcid/target airoha-oamd/airoha-oamd airoha-soc-ctl/airoha-soc-ctl

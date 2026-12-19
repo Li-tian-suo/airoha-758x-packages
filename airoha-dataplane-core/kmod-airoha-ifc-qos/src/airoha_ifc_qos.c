@@ -1,0 +1,1360 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Airoha IFC / FE-VIP QoS and control-plane cage driver.
+ *
+ * Owns IFC TCAM slots 0..7 plus FE_VIP slots 0..7 (non-removable
+ * control-plane cage) and exposes TCAM slots 8..63, 16 UDF extractors,
+ * 64 hardware counters, first-packet DPI marking and QDMA WRR weights
+ * through Generic Netlink family "airoha_qos".
+ *
+ * Hardware access is limited to the IFC indirect table protocol from
+ * airoha-soc-specs/include/airoha_ifc_hw.h, the paired UDF selector
+ * registers, the FE_VIP table and the QDMA1 WRR/TXQOS registers.
+ */
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/bitmap.h>
+#include <linux/math64.h>
+#include <linux/genetlink.h>
+#include <net/genetlink.h>
+
+#include "airoha_soc_map.h"
+#include "airoha_ifc_hw.h"
+#include "airoha_qdma_hw.h"
+#include "airoha_netlink_uapi.h"
+#include "airoha_dp_local.h"
+#include "airoha_ifc_tcam_hw.h"
+
+#define IFC_VIP_SLOTS		AIROHA_NL_IFC_VIP_SLOTS		/* 0..7 */
+#define IFC_FE_VIP_SLOTS	10U				/* 0..9 */
+#define IFC_FIRST_USER_SLOT	AIROHA_NL_IFC_FIRST_USER_SLOT	/* 8 */
+#define IFC_SLOTS		AIROHA_NL_IFC_SLOTS		/* 64 */
+#define IFC_VIP_RING		15U
+#define IFC_MAX_DPI_RULES	16U
+
+/* Built-in first-packet DPI app signatures (L4 protocol + destination port). */
+static const struct ifc_dpi_sig {
+	const char *name;
+	u8 l4_proto;
+	u16 dport;
+} ifc_dpi_sigs[] = {
+	{ "http", 6, 80 }, { "https", 6, 443 }, { "tls", 6, 443 },
+	{ "quic", 17, 443 }, { "dns", 17, 53 }, { "ssh", 6, 22 },
+	{ "smtp", 6, 25 }, { "ntp", 17, 123 }, { "rtsp", 6, 554 },
+	{ "youtube", 6, 443 }, { "netflix", 6, 443 }, { "tiktok", 6, 443 },
+	{ "zoom", 17, 8801 },
+};
+
+struct ifc_dpi_rule {
+	bool used;
+	char name[AIROHA_NL_MAX_APP_NAME_LEN];
+	u32 dscp;
+	u32 rate_kbps;
+	u8 slot;
+};
+
+struct ifc_udf_cfg {
+	bool configured;
+	u32 offset;
+	u32 length;
+	u32 mask;
+};
+
+struct airoha_ifc {
+	struct device *dev;
+	void __iomem *fe;
+	void __iomem *qdma1;
+	struct mutex lock;		/* serializes indirect table access */
+	DECLARE_BITMAP(user_used, IFC_SLOTS);
+	struct ifc_udf_cfg udf[AIROHA_NL_UDF_COUNT];
+	struct ifc_dpi_rule dpi[IFC_MAX_DPI_RULES];
+	u64 shaper_bps[AIROHA_NL_QDMA_CHANNELS];
+	u32 omci_gem;
+	u32 vip_hits_max;
+};
+
+static struct airoha_ifc *g_ifc;
+
+static unsigned int omci_gem = 0xFFFF;
+module_param(omci_gem, uint, 0444);
+MODULE_PARM_DESC(omci_gem, "OMCI GEM port / LLID programmed into VIP TCAM rule 0");
+
+/* ---------------------------------------------------------------------- */
+/* IFC indirect table access                                              */
+/* ---------------------------------------------------------------------- */
+
+static int ifc_table_rw(struct airoha_ifc *ifc, u8 sel, u8 cmd, u16 id,
+			u8 ofst, u32 data[4])
+{
+	void __iomem *c = ifc->fe + AIROHA_FE_IFC_CTRL_REG;
+	u32 ctrl;
+	int i, ret;
+
+	if (cmd == AIROHA_IFC_CMD_WRITE) {
+		for (i = 0; i < 4; i++)
+			iowrite32(data[i], ifc->fe + AIROHA_FE_IFC_DATA0_REG +
+				  (i << 2));
+		dma_wmb();
+	}
+
+	/* clear a possibly latched ACK from a previous transfer */
+	iowrite32(0, c);
+	wmb();
+
+	ctrl = AIROHA_IFC_CTRL_REQ |
+	       ((u32)(cmd & 0x3U) << AIROHA_IFC_CTRL_CMD_SHIFT) |
+	       ((u32)(sel & 0x7U) << AIROHA_IFC_CTRL_SEL_SHIFT) |
+	       ((u32)(ofst & 0xFU) << AIROHA_IFC_CTRL_OFST_SHIFT) |
+	       ((u32)(id & 0x1FFU) << AIROHA_IFC_CTRL_ID_SHIFT);
+	iowrite32(ctrl, c);
+
+	ret = readl_poll_timeout(c, ctrl, ctrl & AIROHA_IFC_CTRL_ACK, 10, 1000);
+	if (ret)
+		return -ETIMEDOUT;
+
+	if (cmd == AIROHA_IFC_CMD_READ) {
+		for (i = 0; i < 4; i++)
+			data[i] = ioread32(ifc->fe + AIROHA_FE_IFC_DATA0_REG +
+					   (i << 2));
+	}
+	return 0;
+}
+
+/* ofst is a word offset (0, 4, 8) per the 4-word data window contract. */
+static int ifc_write_words(struct airoha_ifc *ifc, u8 sel, u16 id,
+			   const u32 *words, unsigned int nwords)
+{
+	u32 chunk[4];
+	unsigned int off;
+	int ret;
+
+	for (off = 0; off < nwords; off += 4) {
+		memset(chunk, 0, sizeof(chunk));
+		memcpy(chunk, words + off,
+		       min_t(unsigned int, 4, nwords - off) * sizeof(u32));
+		ret = ifc_table_rw(ifc, sel, AIROHA_IFC_CMD_WRITE, id,
+				   (u8)off, chunk);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int ifc_rule_write(struct airoha_ifc *ifc, u16 slot,
+			  const u32 rule[AIROHA_IFC_RULE_WORDS],
+			  const u32 act[AIROHA_IFC_ACTION_WORDS])
+{
+	int ret;
+
+	/* action first: rule_en comes from the action table, so the rule
+	 * never becomes active before its action is in place.
+	 */
+	ret = ifc_write_words(ifc, AIROHA_IFC_SEL_ACT, slot, act,
+			      AIROHA_IFC_ACTION_WORDS);
+	if (ret)
+		return ret;
+	return ifc_write_words(ifc, AIROHA_IFC_SEL_TCAM, slot, rule,
+			       AIROHA_IFC_RULE_WORDS);
+}
+
+static int ifc_rule_clear(struct airoha_ifc *ifc, u16 slot)
+{
+	u32 zero_act[AIROHA_IFC_ACTION_WORDS] = { 0 };
+	u32 zero_rule[AIROHA_IFC_RULE_WORDS] = { 0 };
+	int ret;
+
+	ret = ifc_write_words(ifc, AIROHA_IFC_SEL_ACT, slot, zero_act,
+			      AIROHA_IFC_ACTION_WORDS);
+	if (ret)
+		return ret;
+	return ifc_write_words(ifc, AIROHA_IFC_SEL_TCAM, slot, zero_rule,
+			       AIROHA_IFC_RULE_WORDS);
+}
+
+static int ifc_read_mib(struct airoha_ifc *ifc, u32 idx, u64 *packets,
+			u64 *bytes)
+{
+	u32 d[4];
+	int ret;
+
+	mutex_lock(&ifc->lock);
+	ret = ifc_table_rw(ifc, AIROHA_IFC_SEL_MIB, AIROHA_IFC_CMD_READ,
+			   idx, 0, d);
+	mutex_unlock(&ifc->lock);
+	if (ret)
+		return ret;
+	/* Word order is hardware-unverified: packets in words 0..1,
+	 * bytes in words 2..3.  Reported as such in the hand-off notes.
+	 */
+	*packets = ((u64)d[1] << 32) | d[0];
+	*bytes = ((u64)d[3] << 32) | d[2];
+	return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* VIP cage construction                                                  */
+/* ---------------------------------------------------------------------- */
+
+static void ifc_vip_build_action(u32 act[AIROHA_IFC_ACTION_WORDS], u8 mib_id,
+				 u8 ring)
+{
+	memset(act, 0, AIROHA_IFC_ACTION_WORDS * sizeof(u32));
+	act[0] = IFC_ACT_W0_RULE_EN | IFC_ACT_W0_RULE_END |
+		 IFC_ACT_W0_FORCE_CPU | IFC_ACT_W0_MIB_EN |
+		 ((u32)(mib_id & 0x1F) << IFC_ACT_W0_MIB_ID_SHIFT);
+	/* Enable CHN (Ring ID) + ForcePort (CPU port 0) in enable_low bits[1:0]. */
+	act[2] = IFC_ACT_W2_EN_CHN | IFC_ACT_W2_EN_FORCE_PORT;
+	act[4] = IFC_ACT_W4_NDP;
+	act[5] = ((u32)ring & IFC_ACT_W5_CHNL_MASK) |
+		 (IFC_ACT_W5_FORCE_PORT_CPU << IFC_ACT_W5_FORCE_PORT_SHIFT);
+}
+
+static void ifc_vip_set(struct airoha_ifc *ifc, unsigned int slot, u32 patn,
+			u32 en)
+{
+	/* pattern first, enable register last */
+	iowrite32(patn, ifc->fe + AIROHA_FE_VIP_PATN_REG(slot));
+	wmb();
+	iowrite32(en, ifc->fe + AIROHA_FE_VIP_EN_REG(slot));
+}
+
+static void ifc_program_vip_table(struct airoha_ifc *ifc)
+{
+	unsigned int base = IFC_VIP_EN_CPU | IFC_VIP_EN_ENABLE;
+
+	/* slot 0: ARP */
+	ifc_vip_set(ifc, 0, 0x0806, base | (IFC_VIP_TYPE_ETHERTYPE << 1));
+	/* slot 1: PPPoE discovery */
+	ifc_vip_set(ifc, 1, 0x8863, base | (IFC_VIP_TYPE_ETHERTYPE << 1));
+	/* slot 2: PPP LCP */
+	ifc_vip_set(ifc, 2, 0xc021, base | (IFC_VIP_TYPE_PPP_PROTO << 1));
+	/* slot 3: PPP CHAP */
+	ifc_vip_set(ifc, 3, 0xc223, base | (IFC_VIP_TYPE_PPP_PROTO << 1));
+	/* slot 4: ICMPv4 */
+	ifc_vip_set(ifc, 4, 0x01, base | (IFC_VIP_TYPE_IP_PROTO << 1));
+	/* slot 5: ICMPv6 */
+	ifc_vip_set(ifc, 5, 0x3a, base | (IFC_VIP_TYPE_IP_PROTO << 1));
+	/* slot 6: DHCPv4 client source port 68 (vendor PATN layout:
+	 * destination port in [31:16], source port in [15:0]).
+	 */
+	ifc_vip_set(ifc, 6, 68, base | IFC_VIP_EN_SPEN |
+		    (IFC_VIP_TYPE_L4_PORT << 1));
+	/* slot 7: DHCPv6 client source port 546 */
+	ifc_vip_set(ifc, 7, 546, base | IFC_VIP_EN_SPEN |
+		    (IFC_VIP_TYPE_L4_PORT << 1));
+	/* slot 8: DHCPv4 server->client destination port 68 */
+	ifc_vip_set(ifc, 8, 68U << 16, base | IFC_VIP_EN_DPEN |
+		    (IFC_VIP_TYPE_L4_PORT << 1));
+	/* slot 9: DHCPv6 server->client destination port 546 */
+	ifc_vip_set(ifc, 9, 546U << 16, base | IFC_VIP_EN_DPEN |
+		    (IFC_VIP_TYPE_L4_PORT << 1));
+}
+
+static void ifc_rule_build_type0(u32 r[AIROHA_IFC_RULE_WORDS], u32 word1,
+				 u32 word3)
+{
+	memset(r, 0, AIROHA_IFC_RULE_WORDS * sizeof(u32));
+	r[0] = IFC_RULE_TYPE0 << IFC_R0_RULE_TYPE_SHIFT;
+	r[1] = word1;
+	r[3] = word3;
+}
+
+static void ifc_rule_build_type1(u32 r[AIROHA_IFC_RULE_WORDS], u32 word0,
+				 u32 word1, u32 word2, u32 word7)
+{
+	memset(r, 0, AIROHA_IFC_RULE_WORDS * sizeof(u32));
+	r[0] = (IFC_RULE_TYPE1 << IFC_R0_RULE_TYPE_SHIFT) | word0;
+	r[1] = word1;
+	r[2] = word2;
+	r[7] = word7;
+}
+
+/*
+ * Program the non-removable control-plane cage.  Slot budget:
+ *   0 OMCI GEM port             5 ARP
+ *   1 MPCP 0x8808               6 ICMPv6 (next header 58, covers ND/RA)
+ *   2 OAM 0x8809                7 DHCPv4 UDP 68 -> 67
+ *   3 PPPoE discovery 0x8863
+ *   4 PPPoE session 0x8864 (is_PPPoE; LCP/CHAP/PAP all caught)
+ *
+ * DHCPv6 is caught by VIP slot 7 and DHCPv4 additionally by VIP slot 6.
+ * The server->client direction and ICMPv6 type sub-filtering need more
+ * than the 8-entry cage and are reported as unresolved in v1.
+ */
+static int ifc_program_vip_rules(struct airoha_ifc *ifc)
+{
+	const u32 ring = IFC_VIP_RING;
+	u32 rule[AIROHA_IFC_RULE_WORDS];
+	u32 act[AIROHA_IFC_ACTION_WORDS];
+	unsigned int slot;
+	int ret;
+
+	for (slot = 0; slot < IFC_VIP_SLOTS; slot++) {
+		ret = ifc_rule_clear(ifc, slot);
+		if (ret)
+			return ret;
+	}
+
+	/* 0: OMCI GEM port (leave disabled until a valid 12-bit GEM is set) */
+	if (ifc->omci_gem < 4096U) {
+		ifc_rule_build_type0(rule,
+				     ((u32)ifc->omci_gem) << IFC_T0_W1_GEM_LLID_SHIFT,
+				     0);
+		ifc_vip_build_action(act, 0, ring);
+		ret = ifc_rule_write(ifc, 0, rule, act);
+		if (ret)
+			return ret;
+	}
+
+	/* 1: MPCP 0x8808 */
+	ifc_rule_build_type0(rule, 0, 0x8808);
+	ifc_vip_build_action(act, 1, ring);
+	ret = ifc_rule_write(ifc, 1, rule, act);
+	if (ret)
+		return ret;
+
+	/* 2: OAM 0x8809 */
+	ifc_rule_build_type0(rule, 0, 0x8809);
+	ifc_vip_build_action(act, 2, ring);
+	ret = ifc_rule_write(ifc, 2, rule, act);
+	if (ret)
+		return ret;
+
+	/* 3: PPPoE discovery */
+	ifc_rule_build_type0(rule, 0, 0x8863);
+	ifc_vip_build_action(act, 3, ring);
+	ret = ifc_rule_write(ifc, 3, rule, act);
+	if (ret)
+		return ret;
+
+	/* 4: IGMP (IPv4 protocol 2; PPP LCP/CHAP already trapped by FE_VIP 2/3) */
+	ifc_rule_build_type1(rule, IFC_R0_IPV4_VLD,
+			     2U | IFC_T1_W1_L4_PROTO_VLD, 0, 0);
+	ifc_vip_build_action(act, 4, ring);
+	ret = ifc_rule_write(ifc, 4, rule, act);
+	if (ret)
+		return ret;
+
+	/* 5: ARP */
+	ifc_rule_build_type0(rule, 0, 0x0806);
+	ifc_vip_build_action(act, 5, ring);
+	ret = ifc_rule_write(ifc, 5, rule, act);
+	if (ret)
+		return ret;
+
+	/* 6: ICMPv6 (IPv6 next header 58) */
+	ifc_rule_build_type1(rule, IFC_R0_IPV6_VLD, 0, 0,
+			     58U << IFC_T1_W7_NEXT_HEADER_SHIFT);
+	ifc_vip_build_action(act, 6, ring);
+	ret = ifc_rule_write(ifc, 6, rule, act);
+	if (ret)
+		return ret;
+
+	/* 7: DHCPv4 UDP sport 68 dport 67 */
+	ifc_rule_build_type1(rule, IFC_R0_IPV4_VLD,
+			     17U | IFC_T1_W1_L4_PROTO_VLD | IFC_T1_W1_L4_PORT_VLD,
+			     (67U << IFC_T1_W2_DPORT_SHIFT) |
+			     (68U << IFC_T1_W2_SPORT_SHIFT), 0);
+	ifc_vip_build_action(act, 7, ring);
+	return ifc_rule_write(ifc, 7, rule, act);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Generic Netlink "airoha_qos"                                           */
+/* ---------------------------------------------------------------------- */
+
+static const struct nla_policy qos_policy[AIROHA_QOS_A_MAX + 1] = {
+	[AIROHA_QOS_A_SLOT] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_PRIORITY] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_TCAM_WORDS] = { .type = NLA_BINARY,
+				       .len = AIROHA_NL_TCAM_WORDS * 4 },
+	[AIROHA_QOS_A_ACTION_WORDS] = { .type = NLA_BINARY,
+					.len = AIROHA_NL_ACTION_WORDS * 4 },
+	[AIROHA_QOS_A_UDF_INDEX] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_UDF_OFFSET] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_UDF_LENGTH] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_UDF_MASK] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_APP_NAME] = { .type = NLA_NUL_STRING,
+				    .len = AIROHA_NL_MAX_APP_NAME_LEN },
+	[AIROHA_QOS_A_DSCP] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_RATE_KBPS] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_CHANNEL] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_QUEUE] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_WEIGHT] = { .type = NLA_U32 },
+	[AIROHA_QOS_A_SHAPER_BPS] = { .type = NLA_U64 },
+};
+
+static struct genl_family airoha_qos_genl_family;
+
+static int qos_reply_attrs(struct genl_info *info,
+			   int (*fill)(struct sk_buff *skb, void *arg),
+			   void *arg)
+{
+	struct sk_buff *msg;
+	void *hdr;
+
+	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq,
+			  &airoha_qos_genl_family, 0, info->genlhdr->cmd);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -ENOMEM;
+	}
+	if (fill(msg, arg)) {
+		genlmsg_cancel(msg, hdr);
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+	genlmsg_end(msg, hdr);
+	return genlmsg_reply(msg, info);
+}
+
+struct qos_ack_slot {
+	u32 slot;
+};
+
+static int qos_fill_slot(struct sk_buff *skb, void *arg)
+{
+	struct qos_ack_slot *a = arg;
+
+	return nla_put_u32(skb, AIROHA_QOS_A_SLOT, a->slot);
+}
+
+/* ---- TCAM rule management -------------------------------------------- */
+
+static int ifc_user_slot_alloc(struct airoha_ifc *ifc, u32 *slot)
+{
+	unsigned int idx = find_next_zero_bit(ifc->user_used, IFC_SLOTS,
+					      IFC_FIRST_USER_SLOT);
+
+	if (idx >= IFC_SLOTS)
+		return -ENOSPC;
+	set_bit(idx, ifc->user_used);
+	*slot = idx;
+	return 0;
+}
+
+static void ifc_user_slot_free(struct airoha_ifc *ifc, u32 slot)
+{
+	if (slot >= IFC_FIRST_USER_SLOT && slot < IFC_SLOTS)
+		clear_bit(slot, ifc->user_used);
+}
+
+static int qos_add_ifc_rule_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_slot ack;
+	const u32 *rule, *act;
+	u32 slot;
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_SLOT] ||
+	    !info->attrs[AIROHA_QOS_A_TCAM_WORDS] ||
+	    !info->attrs[AIROHA_QOS_A_ACTION_WORDS])
+		return -EINVAL;
+	slot = nla_get_u32(info->attrs[AIROHA_QOS_A_SLOT]);
+	if (slot < IFC_FIRST_USER_SLOT || slot >= IFC_SLOTS)
+		return -EPERM;
+	if (nla_len(info->attrs[AIROHA_QOS_A_TCAM_WORDS]) !=
+	    AIROHA_NL_TCAM_WORDS * 4 ||
+	    nla_len(info->attrs[AIROHA_QOS_A_ACTION_WORDS]) !=
+	    AIROHA_NL_ACTION_WORDS * 4)
+		return -EINVAL;
+	rule = nla_data(info->attrs[AIROHA_QOS_A_TCAM_WORDS]);
+	act = nla_data(info->attrs[AIROHA_QOS_A_ACTION_WORDS]);
+
+	mutex_lock(&ifc->lock);
+	if (test_bit(slot, ifc->user_used)) {
+		ret = -EBUSY;
+	} else {
+		set_bit(slot, ifc->user_used);
+		ret = ifc_rule_write(ifc, slot, rule, act);
+		if (ret)
+			clear_bit(slot, ifc->user_used);
+	}
+	mutex_unlock(&ifc->lock);
+	if (ret)
+		return ret;
+	ack.slot = slot;
+	return qos_reply_attrs(info, qos_fill_slot, &ack);
+}
+
+static int qos_del_ifc_rule_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_slot ack;
+	u32 slot;
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_SLOT])
+		return -EINVAL;
+	slot = nla_get_u32(info->attrs[AIROHA_QOS_A_SLOT]);
+	if (slot < IFC_FIRST_USER_SLOT || slot >= IFC_SLOTS)
+		return -EPERM;
+
+	mutex_lock(&ifc->lock);
+	ret = ifc_rule_clear(ifc, slot);
+	if (!ret)
+		ifc_user_slot_free(ifc, slot);
+	mutex_unlock(&ifc->lock);
+	if (ret)
+		return ret;
+	ack.slot = slot;
+	return qos_reply_attrs(info, qos_fill_slot, &ack);
+}
+
+/* ---- UDF extractors --------------------------------------------------- */
+
+struct qos_ack_udf {
+	u32 index;
+	u32 offset;
+};
+
+static int qos_fill_udf(struct sk_buff *skb, void *arg)
+{
+	struct qos_ack_udf *a = arg;
+
+	return nla_put_u32(skb, AIROHA_QOS_A_UDF_INDEX, a->index) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_UDF_OFFSET, a->offset);
+}
+
+static int qos_set_udf_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_udf ack;
+	u32 idx, off, len, mask = 0xffff;
+	void __iomem *reg;
+	u32 val;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_UDF_INDEX] ||
+	    !info->attrs[AIROHA_QOS_A_UDF_OFFSET])
+		return -EINVAL;
+	idx = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_INDEX]);
+	off = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_OFFSET]);
+	if (idx >= AIROHA_NL_UDF_COUNT)
+		return -EINVAL;
+	if (info->attrs[AIROHA_QOS_A_UDF_LENGTH])
+		len = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_LENGTH]);
+	else
+		len = 2;
+	if (len < 1 || len > 4)
+		return -EINVAL;
+	if (info->attrs[AIROHA_QOS_A_UDF_MASK])
+		mask = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_MASK]);
+	if (off > 0x3fff)
+		return -EINVAL;
+
+	mutex_lock(&ifc->lock);
+	/* Paired selector register, base 0 = L2/frame start, 14-bit byte
+	 * offset.  Hardware extracts 16 bits; len/mask are kept for
+	 * diagnostics (the raw IFC match uses the 16-bit extractor only).
+	 */
+	reg = ifc->fe + AIROHA_FE_IFC_UDF_PAIR_REG(idx);
+	val = ioread32(reg);
+	val &= ~(AIROHA_FE_IFC_UDF_BASE_MASK(idx) |
+		 AIROHA_FE_IFC_UDF_OFFSET_MASK(idx));
+	val |= (0U << AIROHA_FE_IFC_UDF_BASE_SHIFT(idx)) &
+	       AIROHA_FE_IFC_UDF_BASE_MASK(idx);
+	val |= (off << AIROHA_FE_IFC_UDF_OFFSET_SHIFT(idx)) &
+	       AIROHA_FE_IFC_UDF_OFFSET_MASK(idx);
+	iowrite32(val, reg);
+
+	ifc->udf[idx].configured = true;
+	ifc->udf[idx].offset = off;
+	ifc->udf[idx].length = len;
+	ifc->udf[idx].mask = mask;
+	mutex_unlock(&ifc->lock);
+
+	ack.index = idx;
+	ack.offset = off;
+	return qos_reply_attrs(info, qos_fill_udf, &ack);
+}
+
+/* ---- first-packet DPI marking ---------------------------------------- */
+
+static const struct ifc_dpi_sig *ifc_dpi_lookup(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ifc_dpi_sigs); i++)
+		if (!strcmp(ifc_dpi_sigs[i].name, name))
+			return &ifc_dpi_sigs[i];
+	return NULL;
+}
+
+static void ifc_dpi_build(const struct ifc_dpi_sig *sig, u8 dscp, u8 slot,
+			  u32 rule[AIROHA_IFC_RULE_WORDS],
+			  u32 act[AIROHA_IFC_ACTION_WORDS])
+
+{
+	memset(rule, 0, AIROHA_IFC_RULE_WORDS * sizeof(u32));
+	memset(act, 0, AIROHA_IFC_ACTION_WORDS * sizeof(u32));
+
+	/* IPv4 TCP/UDP destination-port classification */
+	rule[0] = (IFC_RULE_TYPE1 << IFC_R0_RULE_TYPE_SHIFT) | IFC_R0_IPV4_VLD;
+	rule[1] = ((u32)sig->l4_proto << IFC_T1_W1_L4_PROTO_SHIFT) |
+		  IFC_T1_W1_L4_PROTO_VLD | IFC_T1_W1_L4_PORT_VLD;
+	rule[2] = (u32)sig->dport << IFC_T1_W2_DPORT_SHIFT;
+
+	/* Mark DSCP + DPI flag and increment MIB in hardware without forcing
+	 * every established packet (e.g. TCP/UDP 443) to the CPU.
+	 */
+	act[0] = IFC_ACT_W0_RULE_EN | IFC_ACT_W0_RULE_END |
+		 IFC_ACT_W0_MIB_EN |
+		 ((u32)slot << IFC_ACT_W0_MIB_ID_SHIFT);
+	act[1] = IFC_ACT_EN_H_DSCP | IFC_ACT_EN_H_DPI;
+	act[2] = IFC_ACT_W2_DPI;
+	act[3] = (u32)dscp << IFC_ACT_W3_DSCP_SHIFT;
+	act[4] = 0;
+}
+
+static int qos_add_dpi_rule_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	const struct ifc_dpi_sig *sig;
+	const char *name;
+	struct ifc_dpi_rule *rule = NULL;
+	u32 dscp, rate = 0, slot;
+	u32 rw[AIROHA_IFC_RULE_WORDS], aw[AIROHA_IFC_ACTION_WORDS];
+	struct qos_ack_slot ack;
+	unsigned int i;
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_APP_NAME] ||
+	    !info->attrs[AIROHA_QOS_A_DSCP])
+		return -EINVAL;
+	name = nla_data(info->attrs[AIROHA_QOS_A_APP_NAME]);
+	dscp = nla_get_u32(info->attrs[AIROHA_QOS_A_DSCP]);
+	if (dscp > 63)
+		return -EINVAL;
+	if (info->attrs[AIROHA_QOS_A_RATE_KBPS])
+		rate = nla_get_u32(info->attrs[AIROHA_QOS_A_RATE_KBPS]);
+	sig = ifc_dpi_lookup(name);
+	if (!sig)
+		return -ENOENT;
+
+	mutex_lock(&ifc->lock);
+	for (i = 0; i < IFC_MAX_DPI_RULES; i++) {
+		if (ifc->dpi[i].used && !strcmp(ifc->dpi[i].name, name)) {
+			rule = &ifc->dpi[i];
+			break;
+		}
+		if (!ifc->dpi[i].used && !rule)
+			rule = &ifc->dpi[i];
+	}
+	if (!rule) {
+		mutex_unlock(&ifc->lock);
+		return -ENOSPC;
+	}
+	if (rule->used) {
+		/* replacing an existing app rule: release its old hardware slot */
+		ret = ifc_rule_clear(ifc, rule->slot);
+		if (!ret)
+			ifc_user_slot_free(ifc, rule->slot);
+		if (ret) {
+			mutex_unlock(&ifc->lock);
+			return ret;
+		}
+		memset(rule, 0, sizeof(*rule));
+	}
+	ret = ifc_user_slot_alloc(ifc, &slot);
+	if (ret) {
+		mutex_unlock(&ifc->lock);
+		return ret;
+	}
+	ifc_dpi_build(sig, dscp, slot, rw, aw);
+	ret = ifc_rule_write(ifc, slot, rw, aw);
+	if (ret) {
+		ifc_user_slot_free(ifc, slot);
+		mutex_unlock(&ifc->lock);
+		return ret;
+	}
+	memset(rule, 0, sizeof(*rule));
+	rule->used = true;
+	strscpy(rule->name, name, sizeof(rule->name));
+	rule->dscp = dscp;
+	rule->rate_kbps = rate;
+	rule->slot = slot;
+	mutex_unlock(&ifc->lock);
+
+	ack.slot = slot;
+	return qos_reply_attrs(info, qos_fill_slot, &ack);
+}
+
+struct qos_ack_dpi {
+	const char *name;
+	u32 dscp;
+};
+
+static int qos_fill_dpi(struct sk_buff *skb, void *arg)
+{
+	struct qos_ack_dpi *a = arg;
+
+	return nla_put_string(skb, AIROHA_QOS_A_APP_NAME, a->name) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_DSCP, a->dscp);
+}
+
+static int qos_del_dpi_rule_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_dpi ack;
+	const char *name;
+	unsigned int i;
+	int ret = -ENOENT;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_APP_NAME])
+		return -EINVAL;
+	name = nla_data(info->attrs[AIROHA_QOS_A_APP_NAME]);
+
+	mutex_lock(&ifc->lock);
+	for (i = 0; i < IFC_MAX_DPI_RULES; i++) {
+		struct ifc_dpi_rule *r = &ifc->dpi[i];
+
+		if (!r->used || strcmp(r->name, name))
+			continue;
+		ret = ifc_rule_clear(ifc, r->slot);
+		if (!ret) {
+			ifc_user_slot_free(ifc, r->slot);
+			memset(r, 0, sizeof(*r));
+		}
+		break;
+	}
+	mutex_unlock(&ifc->lock);
+	if (ret)
+		return ret;
+	ack.name = name;
+	ack.dscp = 0;
+	return qos_reply_attrs(info, qos_fill_dpi, &ack);
+}
+
+static int ifc_dpi_fill(struct sk_buff *skb, void *arg,
+			struct netlink_callback *cb, int idx)
+{
+	struct ifc_dpi_rule *r = arg;
+	u32 active = r->used;
+	u64 hits = 0;
+	u64 bytes = 0;
+
+	if (r->used) {
+		struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+
+		if (ifc)
+			ifc_read_mib(ifc, r->slot, &hits, &bytes);
+	}
+	return nla_put_string(skb, AIROHA_QOS_A_APP_NAME, r->name) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_DSCP, r->dscp) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_RATE_KBPS, r->rate_kbps) ||
+	       nla_put_u8(skb, AIROHA_QOS_A_ACTIVE, active) ||
+	       nla_put_u64_64bit(skb, AIROHA_QOS_A_HITS, hits,
+				 AIROHA_QOS_A_UNSPEC);
+}
+
+static int qos_get_dpi_rules_dumpit(struct sk_buff *skb,
+				    struct netlink_callback *cb)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	unsigned int i = cb->args[0];
+
+	if (!ifc)
+		return -ENODEV;
+	for (; i < IFC_MAX_DPI_RULES; i++) {
+		void *hdr;
+
+		if (!ifc->dpi[i].used)
+			continue;
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &airoha_qos_genl_family,
+				  NLM_F_MULTI, AIROHA_QOS_CMD_GET_DPI_RULES);
+		if (!hdr)
+			break;
+		if (ifc_dpi_fill(skb, &ifc->dpi[i], cb, i)) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+		genlmsg_end(skb, hdr);
+	}
+	cb->args[0] = i;
+	return skb->len;
+}
+
+/* ---- IFC counters ----------------------------------------------------- */
+
+static int qos_get_ifc_counters_dumpit(struct sk_buff *skb,
+				       struct netlink_callback *cb)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	unsigned int idx = cb->args[0];
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+
+	for (; idx < AIROHA_NL_IFC_SLOTS; idx++) {
+		u64 packets, bytes;
+		void *hdr;
+
+		ret = ifc_read_mib(ifc, idx, &packets, &bytes);
+		if (ret)
+			break;
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &airoha_qos_genl_family,
+				  NLM_F_MULTI,
+				  AIROHA_QOS_CMD_GET_IFC_COUNTERS);
+		if (!hdr)
+			break;
+		if (nla_put_u32(skb, AIROHA_QOS_A_SLOT, idx) ||
+		    nla_put_u64_64bit(skb, AIROHA_QOS_A_PACKETS, packets,
+				       AIROHA_QOS_A_UNSPEC) ||
+		    nla_put_u64_64bit(skb, AIROHA_QOS_A_BYTES, bytes,
+				       AIROHA_QOS_A_UNSPEC)) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+		genlmsg_end(skb, hdr);
+	}
+	cb->args[0] = idx;
+	return skb->len;
+}
+
+/* ---- QDMA WRR weights ------------------------------------------------- */
+
+struct qos_ack_wrr {
+	u32 channel;
+	u32 queue;
+	u32 weight;
+};
+
+static int qos_fill_wrr(struct sk_buff *skb, void *arg)
+{
+	struct qos_ack_wrr *a = arg;
+
+	return nla_put_u32(skb, AIROHA_QOS_A_CHANNEL, a->channel) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_QUEUE, a->queue) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_WEIGHT, a->weight);
+}
+
+static int qos_set_wrr_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_wrr ack;
+	void __iomem *reg;
+	u32 ch, q, w, val;
+	void __iomem *mode_reg;
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_CHANNEL] ||
+	    !info->attrs[AIROHA_QOS_A_QUEUE] ||
+	    !info->attrs[AIROHA_QOS_A_WEIGHT])
+		return -EINVAL;
+	ch = nla_get_u32(info->attrs[AIROHA_QOS_A_CHANNEL]);
+	q = nla_get_u32(info->attrs[AIROHA_QOS_A_QUEUE]);
+	w = nla_get_u32(info->attrs[AIROHA_QOS_A_WEIGHT]);
+	if (ch >= AIROHA_NL_QDMA_CHANNELS || q >= AIROHA_NL_QDMA_QUEUES_PER_CHANNEL)
+		return -EINVAL;
+	if (w > 0xffff)
+		return -EINVAL;
+
+	mutex_lock(&ifc->lock);
+	reg = ifc->qdma1 + AIROHA_QDMA_TXWRR_WEIGHT_CFG;
+	val = AIROHA_QDMA_TXWRR_RWCMD |
+	      ((w & IFC_QDMA_WRR_VALUE_MASK) << IFC_QDMA_WRR_VALUE_SHIFT) |
+	      ((q & 0x7U) << IFC_QDMA_WRR_QUEUE_SHIFT) |
+	      ((ch & 0x1FU) << IFC_QDMA_WRR_CHNL_SHIFT);
+	iowrite32(val, reg);
+	ret = readl_poll_timeout(reg, val, val & IFC_QDMA_WRR_DONE, 10, 1000);
+	if (ret) {
+		mutex_unlock(&ifc->lock);
+		return -ETIMEDOUT;
+	}
+	/* select WRR8 scheduling for this channel */
+	mode_reg = ifc->qdma1 + AIROHA_QDMA_PERCHNL_QOS_MODE(ch >> 3);
+	val = ioread32(mode_reg);
+	val &= ~AIROHA_QDMA_TXQOS_MODE_MASK(ch & 7);
+	val |= AIROHA_QDMA_TXQOS_MODE_VAL(ch & 7, IFC_QDMA_TXQOS_MODE_WRR8);
+	iowrite32(val, mode_reg);
+	mutex_unlock(&ifc->lock);
+
+	ack.channel = ch;
+	ack.queue = q;
+	ack.weight = w;
+	return qos_reply_attrs(info, qos_fill_wrr, &ack);
+}
+
+/* ---- PPE overview (data provided by kmod-airoha-ppe-ext) -------------- */
+
+struct qos_ppe_ack {
+	struct airoha_ppe_overview ov;
+};
+
+static int qos_fill_ppe(struct sk_buff *skb, void *arg)
+{
+	struct qos_ppe_ack *a = arg;
+
+	return nla_put_u32(skb, AIROHA_QOS_A_PPE_ENTRIES, a->ov.entries) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_PPE_SRAM, a->ov.sram_used) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_PPE_DRAM, a->ov.dram_used) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_PPE_UNBIND_AGE, a->ov.unbind_age) ||
+	       nla_put_u8(skb, AIROHA_QOS_A_PPE2_PRESENT, a->ov.ppe2_present);
+}
+
+static int qos_get_ppe_overview_doit(struct sk_buff *skb,
+				     struct genl_info *info)
+{
+	struct qos_ppe_ack ack;
+	int (*fn)(struct airoha_ppe_overview *);
+	int ret;
+
+	fn = symbol_get(airoha_ppe_overview_get);
+	if (!fn)
+		return -ENODEV;
+	memset(&ack, 0, sizeof(ack));
+	ret = fn(&ack.ov);
+	symbol_put(airoha_ppe_overview_get);
+	if (ret)
+		return ret;
+	return qos_reply_attrs(info, qos_fill_ppe, &ack);
+}
+
+struct qos_ack_queue_stats {
+	u32 channel;
+	u32 queue;
+	u64 packets;
+	u64 bytes;
+	u8 active;
+};
+
+static int qos_fill_queue_stats(struct sk_buff *skb, void *arg)
+{
+	struct qos_ack_queue_stats *a = arg;
+
+	return nla_put_u32(skb, AIROHA_QOS_A_CHANNEL, a->channel) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_QUEUE, a->queue) ||
+	       nla_put_u64_64bit(skb, AIROHA_QOS_A_PACKETS, a->packets,
+				 AIROHA_QOS_A_UNSPEC) ||
+	       nla_put_u64_64bit(skb, AIROHA_QOS_A_BYTES, a->bytes,
+				 AIROHA_QOS_A_UNSPEC) ||
+	       nla_put_u8(skb, AIROHA_QOS_A_ACTIVE, a->active);
+}
+
+static void ifc_read_queue_hw_stats(struct airoha_ifc *ifc, u32 ch, u32 q,
+				    struct qos_ack_queue_stats *out)
+{
+	u32 close_val, slot, cfg, pkts;
+
+	out->channel = ch;
+	out->queue = q;
+	close_val = ioread32(ifc->qdma1 + AIROHA_QDMA_QUEUE_CLOSE_REG(ch));
+	out->active = (close_val & AIROHA_QDMA_QUEUE_CLOSE_Q(q, ch)) ? 0 : 1;
+
+	/* Use upper half (slots 32..63) of DBG_CNTR to avoid colliding with
+	 * host QDMA1 default debug slots 0..27. */
+	slot = 32U + ((ch & 0x3U) * 8U) + (q & 0x7U);
+	cfg = AIROHA_QDMA_DBG_CNTR_EN |
+	      (AIROHA_QDMA_DBG_CNTR_SRC_FWD_TX << AIROHA_QDMA_DBG_CNTR_SRC_SHIFT) |
+	      AIROHA_QDMA_DBG_CNTR_ALL_RING |
+	      ((ch & 0x1fU) << AIROHA_QDMA_DBG_CNTR_CHNL_SHIFT) |
+	      ((q & 0x7U) << AIROHA_QDMA_DBG_CNTR_QUEUE_SHIFT);
+	if (ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot)) != cfg)
+		iowrite32(cfg, ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot));
+	pkts = ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_VAL(slot));
+	out->packets = pkts;
+	out->bytes = 0;
+}
+
+static int qos_get_queue_stats_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_queue_stats st;
+	u32 ch = 0, q = 0;
+
+	if (!ifc)
+		return -ENODEV;
+	if (info->attrs[AIROHA_QOS_A_CHANNEL])
+		ch = nla_get_u32(info->attrs[AIROHA_QOS_A_CHANNEL]);
+	if (info->attrs[AIROHA_QOS_A_QUEUE])
+		q = nla_get_u32(info->attrs[AIROHA_QOS_A_QUEUE]);
+	if (ch >= AIROHA_NL_QDMA_CHANNELS || q >= AIROHA_NL_QDMA_QUEUES_PER_CHANNEL)
+		return -EINVAL;
+
+	mutex_lock(&ifc->lock);
+	ifc_read_queue_hw_stats(ifc, ch, q, &st);
+	mutex_unlock(&ifc->lock);
+	return qos_reply_attrs(info, qos_fill_queue_stats, &st);
+}
+
+static int qos_get_queue_stats_dumpit(struct sk_buff *skb,
+				      struct netlink_callback *cb)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	u32 idx = cb->args[0], total;
+
+	if (!ifc)
+		return -ENODEV;
+	total = AIROHA_NL_QDMA_CHANNELS * AIROHA_NL_QDMA_QUEUES_PER_CHANNEL;
+	for (; idx < total; idx++) {
+		u32 ch = idx / AIROHA_NL_QDMA_QUEUES_PER_CHANNEL;
+		u32 q = idx % AIROHA_NL_QDMA_QUEUES_PER_CHANNEL;
+		struct qos_ack_queue_stats st;
+		void *hdr;
+
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &airoha_qos_genl_family,
+				  NLM_F_MULTI, AIROHA_QOS_CMD_GET_QUEUE_STATS);
+		if (!hdr)
+			break;
+		mutex_lock(&ifc->lock);
+		ifc_read_queue_hw_stats(ifc, ch, q, &st);
+		mutex_unlock(&ifc->lock);
+		if (qos_fill_queue_stats(skb, &st)) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+		genlmsg_end(skb, hdr);
+	}
+	cb->args[0] = idx;
+	return skb->len;
+}
+
+static int trtcm_param_rw(struct airoha_ifc *ifc, u32 ch, u8 type, u8 rate_type,
+			  bool write, u32 *val)
+{
+	u32 idx = ch & 0x7fU;
+	u32 grp = (ch >> 8) & 0x3U;
+	u32 cmd = (write ? AIROHA_QDMA_TRTCM_PARA_RWCMD : 0) |
+		  ((u32)(type & 0x3U) << AIROHA_QDMA_TRTCM_PARA_TYPE_SHIFT) |
+		  (grp << AIROHA_QDMA_TRTCM_PARA_GRP_SHIFT) |
+		  (idx << AIROHA_QDMA_TRTCM_PARA_IDX_SHIFT) |
+		  ((u32)(rate_type & 0x1U) << AIROHA_QDMA_TRTCM_PARA_RATE_SHIFT);
+	u32 poll;
+	int ret;
+
+	if (write)
+		iowrite32(*val, ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_DATA_LO);
+	iowrite32(cmd, ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_PARAM);
+	ret = readl_poll_timeout(ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_PARAM,
+				 poll, poll & AIROHA_QDMA_TRTCM_PARA_DONE,
+				 10, 10000);
+	if (!ret && !write)
+		*val = ioread32(ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_DATA_LO);
+	return ret ? -ETIMEDOUT : 0;
+}
+
+struct qos_ack_shaper {
+	u32 channel;
+	u32 queue;
+	u64 bps;
+};
+
+static int qos_fill_shaper(struct sk_buff *skb, void *arg)
+{
+	struct qos_ack_shaper *a = arg;
+
+	return nla_put_u32(skb, AIROHA_QOS_A_CHANNEL, a->channel) ||
+	       nla_put_u32(skb, AIROHA_QOS_A_QUEUE, a->queue) ||
+	       nla_put_u64_64bit(skb, AIROHA_QOS_A_SHAPER_BPS, a->bps,
+				 AIROHA_QOS_A_UNSPEC);
+}
+
+static int qos_set_shaper_doit(struct sk_buff *skb, struct genl_info *info)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	struct qos_ack_shaper ack;
+	u32 ch, q = 0, kbps, cfg, tick, unit, rate_int, rate_frac, rate_reg;
+	u32 bucket_shift, mode;
+	u64 bps;
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+	if (!info->attrs[AIROHA_QOS_A_CHANNEL] ||
+	    !info->attrs[AIROHA_QOS_A_SHAPER_BPS])
+		return -EINVAL;
+	ch = nla_get_u32(info->attrs[AIROHA_QOS_A_CHANNEL]);
+	if (info->attrs[AIROHA_QOS_A_QUEUE])
+		q = nla_get_u32(info->attrs[AIROHA_QOS_A_QUEUE]);
+	if (ch >= AIROHA_NL_QDMA_CHANNELS || q >= AIROHA_NL_QDMA_QUEUES_PER_CHANNEL)
+		return -EINVAL;
+
+	bps = nla_get_u64(info->attrs[AIROHA_QOS_A_SHAPER_BPS]);
+	kbps = (u32)min_t(u64, div_u64(bps, 1000U), 10000000U);
+
+	mutex_lock(&ifc->lock);
+	cfg = ioread32(ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_CFG);
+	if (!(cfg & AIROHA_QDMA_TRTCM_FAST_TICK_MASK))
+		cfg = AIROHA_QDMA_TRTCM_EN | (40U << AIROHA_QDMA_TRTCM_SLOW_RATIO_SHIFT) | 25U;
+	else
+		cfg |= AIROHA_QDMA_TRTCM_EN;
+	iowrite32(cfg, ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_CFG);
+
+	tick = cfg & AIROHA_QDMA_TRTCM_FAST_TICK_MASK;
+	unit = 8000U / tick;
+	if (!unit)
+		unit = 1U;
+
+	rate_int = kbps / unit;
+	rate_frac = ((kbps % unit) << AIROHA_QDMA_TRTCM_TOKEN_INT_SHIFT) / unit;
+	rate_reg = ((rate_int << AIROHA_QDMA_TRTCM_TOKEN_INT_SHIFT) &
+		    AIROHA_QDMA_TRTCM_TOKEN_INT_MASK) |
+		   (rate_frac & AIROHA_QDMA_TRTCM_TOKEN_FRAC_MASK);
+	/* 64 KiB burst (fls(65536) - 1 = 16, bounded cleanly to <= 17) */
+	bucket_shift = 16U;
+
+	for (mode = 0; mode <= 1; mode++) {
+		u32 misc = 0;
+
+		ret = trtcm_param_rw(ifc, ch, 0 /* MISC */, mode, false, &misc);
+		if (ret)
+			goto out_unlock;
+		if (kbps)
+			misc |= AIROHA_QDMA_TRTCM_MISC_METER_EN;
+		else
+			misc &= ~AIROHA_QDMA_TRTCM_MISC_METER_EN;
+		misc &= ~(AIROHA_QDMA_TRTCM_MISC_TICK_SEL |
+			  AIROHA_QDMA_TRTCM_MISC_PKT_MODE);
+		ret = trtcm_param_rw(ifc, ch, 0 /* MISC */, mode, true, &misc);
+		if (ret)
+			goto out_unlock;
+		ret = trtcm_param_rw(ifc, ch, 1 /* RATE */, mode, true, &rate_reg);
+		if (ret)
+			goto out_unlock;
+		ret = trtcm_param_rw(ifc, ch, 2 /* BUCKET */, mode, true, &bucket_shift);
+		if (ret)
+			goto out_unlock;
+	}
+	ifc->shaper_bps[ch] = bps;
+	ret = 0;
+out_unlock:
+	mutex_unlock(&ifc->lock);
+	if (ret)
+		return ret;
+	ack.channel = ch;
+	ack.queue = q;
+	ack.bps = bps;
+	return qos_reply_attrs(info, qos_fill_shaper, &ack);
+}
+
+static const struct genl_ops airoha_qos_genl_ops[] = {
+	{
+		.cmd = AIROHA_QOS_CMD_GET_IFC_COUNTERS,
+		.flags = GENL_ADMIN_PERM,
+		.dumpit = qos_get_ifc_counters_dumpit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_GET_QUEUE_STATS,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_get_queue_stats_doit,
+		.dumpit = qos_get_queue_stats_dumpit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_ADD_IFC_RULE,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_add_ifc_rule_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_DEL_IFC_RULE,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_del_ifc_rule_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_SET_UDF,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_set_udf_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_ADD_DPI_RULE,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_add_dpi_rule_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_DEL_DPI_RULE,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_del_dpi_rule_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_GET_DPI_RULES,
+		.flags = GENL_ADMIN_PERM,
+		.dumpit = qos_get_dpi_rules_dumpit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_SET_WRR,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_set_wrr_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_SET_SHAPER,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_set_shaper_doit,
+	},
+	{
+		.cmd = AIROHA_QOS_CMD_GET_PPE_OVERVIEW,
+		.flags = GENL_ADMIN_PERM,
+		.doit = qos_get_ppe_overview_doit,
+	},
+};
+
+static struct genl_family airoha_qos_genl_family = {
+	.name = AIROHA_NL_QOS_FAMILY,
+	.version = AIROHA_NL_VERSION,
+	.maxattr = AIROHA_QOS_A_MAX,
+	.module = THIS_MODULE,
+	.ops = airoha_qos_genl_ops,
+	.n_ops = ARRAY_SIZE(airoha_qos_genl_ops),
+	.policy = qos_policy,
+};
+
+/* ---------------------------------------------------------------------- */
+/* Probe / remove                                                         */
+/* ---------------------------------------------------------------------- */
+
+static int ifc_enable_engine(struct airoha_ifc *ifc)
+{
+	u32 val = ioread32(ifc->fe + AIROHA_FE_IFC_CFG_REG);
+
+	val |= AIROHA_IFC_CFG_GLOBAL_EN | AIROHA_IFC_CFG_P0_EN |
+	       AIROHA_IFC_CFG_OTHERS_EN | AIROHA_IFC_CFG_DPI_EN;
+	iowrite32(val, ifc->fe + AIROHA_FE_IFC_CFG_REG);
+	return 0;
+}
+
+static int ifc_probe(struct platform_device *pdev)
+{
+	struct airoha_ifc *ifc;
+	struct resource *res;
+	u32 ring_base, ring_size;
+	int ret;
+
+	ifc = devm_kzalloc(&pdev->dev, sizeof(*ifc), GFP_KERNEL);
+	if (!ifc)
+		return -ENOMEM;
+	ifc->dev = &pdev->dev;
+	ifc->omci_gem = omci_gem;
+	mutex_init(&ifc->lock);
+	bitmap_zero(ifc->user_used, IFC_SLOTS);
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (res)
+		ifc->fe = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	else
+		ifc->fe = devm_ioremap(&pdev->dev, AIROHA_FE_BASE, 0x4000);
+	if (!ifc->fe)
+		return -ENOMEM;
+	ifc->qdma1 = devm_ioremap(&pdev->dev, AIROHA_QDMA1_WAN_BASE, 0x2000);
+	if (!ifc->qdma1)
+		return -ENOMEM;
+
+	/* Verify the host QDMA driver has provisioned VIP ring 15.  This
+	 * driver only directs packets there; it never reallocates the ring.
+	 */
+	ring_base = ioread32(ifc->qdma1 + AIROHA_QDMA_RX_DSCP_BASE_REG(IFC_VIP_RING));
+	ring_size = ioread32(ifc->qdma1 + AIROHA_QDMA_RX_RING_SIZE_REG(IFC_VIP_RING));
+	if (!ring_base)
+		dev_warn(ifc->dev,
+			 "QDMA1 RX ring 15 is not provisioned; VIP cage points to an unconfigured ring\n");
+	else
+		dev_info(ifc->dev,
+			 "QDMA1 RX ring 15 base %#x ring_cfg %#x (VIP cage ring)\n",
+			 ring_base, ring_size);
+
+	mutex_lock(&ifc->lock);
+	/* clear tables first, then build VIP cage and enable the engine */
+	ret = ifc_program_vip_rules(ifc);
+	if (!ret)
+		ifc_program_vip_table(ifc);
+	if (!ret)
+		ifc_enable_engine(ifc);
+	mutex_unlock(&ifc->lock);
+	if (ret)
+		return ret;
+
+	platform_set_drvdata(pdev, ifc);
+	WRITE_ONCE(g_ifc, ifc);
+	ret = genl_register_family(&airoha_qos_genl_family);
+	if (ret) {
+		WRITE_ONCE(g_ifc, NULL);
+		return ret;
+	}
+	dev_info(ifc->dev, "IFC VIP cage installed (8 VIP TCAM slots + 10 FE_VIP slots, ring 15 nodrop)\n");
+	return 0;
+}
+
+static void ifc_remove(struct platform_device *pdev)
+{
+	struct airoha_ifc *ifc = platform_get_drvdata(pdev);
+	unsigned int slot;
+
+	if (!ifc)
+		return;
+	genl_unregister_family(&airoha_qos_genl_family);
+	WRITE_ONCE(g_ifc, NULL);
+	mutex_lock(&ifc->lock);
+	for (slot = 0; slot < IFC_FE_VIP_SLOTS; slot++)
+		iowrite32(0, ifc->fe + AIROHA_FE_VIP_EN_REG(slot));
+	for (slot = 0; slot < IFC_VIP_SLOTS; slot++)
+		ifc_rule_clear(ifc, slot);
+	mutex_unlock(&ifc->lock);
+}
+
+int airoha_ifc_set_omci_gem(u16 gem)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	u32 rule[AIROHA_IFC_RULE_WORDS];
+	u32 act[AIROHA_IFC_ACTION_WORDS];
+	int ret;
+
+	if (!ifc)
+		return -ENODEV;
+	if (gem >= 4096U)
+		return -EINVAL;
+
+	mutex_lock(&ifc->lock);
+	ifc->omci_gem = gem;
+	ifc_rule_build_type0(rule, ((u32)gem) << IFC_T0_W1_GEM_LLID_SHIFT, 0);
+	ifc_vip_build_action(act, 0, IFC_VIP_RING);
+	ret = ifc_rule_write(ifc, 0, rule, act);
+	mutex_unlock(&ifc->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(airoha_ifc_set_omci_gem);
+
+static const struct of_device_id ifc_of_match[] = {
+	{ .compatible = "airoha,en7581-ifc" },
+	{ .compatible = "airoha,an7581-ifc" },
+	{ .compatible = "airoha,en7583-ifc" },
+	{ .compatible = "airoha,en7583-ifc-qos" },
+	{ .compatible = "airoha,en7552-ifc" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, ifc_of_match);
+
+static struct platform_driver ifc_driver = {
+	.probe = ifc_probe,
+	.remove = ifc_remove,
+	.driver = {
+		.name = "airoha-ifc-qos",
+		.of_match_table = ifc_of_match,
+	},
+};
+module_platform_driver(ifc_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Airoha IFC VIP cage and QoS classifier driver");

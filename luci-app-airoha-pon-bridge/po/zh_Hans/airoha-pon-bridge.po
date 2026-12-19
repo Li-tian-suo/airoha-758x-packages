@@ -1,0 +1,629 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-airoha-pon-bridge\n"
+"PO-Revision-Date: 2026-12-17 00:00+0800\n"
+"Last-Translator: crysister\n"
+"Language-Team: Chinese (Simplified)\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "PON L2 Bridge"
+msgstr "PON 硬件桥接"
+
+msgid "Link Down"
+msgstr "未连接"
+
+msgid "Link Up"
+msgstr "已连接"
+
+msgid "Multi-WAN plugin is currently enabled. Disable Multi-WAN or configure L2 bridging inside Multi-WAN to avoid conflicting br-lan / pon0 management."
+msgstr "多 WAN 插件（Multi-WAN）当前已启用。请先停用多 WAN 插件，或直接在多 WAN 插件内配置桥接，以避免争夺 br-lan / pon0 管理权。"
+
+msgid "At least one LAN port must stay in br-lan so you are not locked out of LuCI/SSH (leave one port unassigned or enable the override option)."
+msgstr "必须至少保留一个 LAN 口在 br-lan 中以防失联无法访问 LuCI/SSH（请留出一个管理网口，或勾选允许移除全部管理口）。"
+
+msgid "Multiple bridges share the same uplink %s. Combine their LAN ports into a single bridge rule to avoid kernel -EBUSY."
+msgstr "多条桥接规则共用了同一上联 %s。请将它们的下联 LAN 口合并到同一条规则中，以避免内核报 -EBUSY。"
+
+msgid "LAN port %s is assigned untagged to multiple bridges."
+msgstr "LAN 口 %s 被重复分配为多条桥接的去标签（Untagged）端口。"
+
+msgid "Tagged VLAN port %s is assigned to multiple bridges."
+msgstr "带标签（Tagged）端口 %s 被重复分配到了多条桥接规则。"
+
+msgid "Bridge %s uses VLAN %s which is managed by active IPTV v2."
+msgstr "桥接 %s 使用的 VLAN %s 当前正由已启用的 IPTV v2 插件接管。"
+
+msgid "LAN port %s is already used by active IPTV v2."
+msgstr "LAN 口 %s 当前正被已启用的 IPTV v2 插件占用。"
+
+msgid "Device %s is already enslaved in unmanaged bridge %s. Remove it in Network -> Interfaces -> Devices first."
+msgstr "设备 %s 已加入未托管网桥 %s。请先在「网络 -> 接口 -> 设备」中将其移出。"
+
+msgid "Unmanaged 802.1Q device %s conflicts with bridge %s. Remove it first."
+msgstr "未托管的 802.1Q VLAN 设备 %s 与桥接 %s 冲突，请先将其删除。"
+
+msgid "Bridge %s must have at least one downstream LAN port selected."
+msgstr "桥接 %s 至少需要选择一个下联 LAN 口。"
+
+msgid "Invalid bridge ID. Use 1-10 lowercase letters, digits, or underscore starting with a letter."
+msgstr "桥接 ID 无效。请使用 1-10 位以小写字母开头的字母、数字或下划线。"
+
+msgid "Duplicate bridge ID \"%s\"."
+msgstr "桥接 ID \"%s\" 重复。"
+
+msgid "Bridge %s has an invalid VLAN ID (expected 1-4094 or blank)."
+msgstr "桥接 %s 的 VLAN ID 无效（需为 1-4094，或留空表示全透明透传）。"
+
+msgid "Bridge %s has an invalid 802.1p PCP priority (expected 0-7 or blank)."
+msgstr "桥接 %s 的 802.1p 优先级（PCP）无效（需为 0-7 或留空）。"
+
+msgid "Bridge %s references unavailable LAN port %s."
+msgstr "桥接 %s 引用了不存在的 LAN 口 %s。"
+
+msgid "Bridge %s has an invalid tagged port entry \"%s\" (expected lanX:vid)."
+msgstr "桥接 %s 的带标签端口项 \"%s\" 格式无效（应为 lanX:vid）。"
+
+msgid "Bridge %s tagged port %s requires an explicit VLAN ID when uplink is transparent."
+msgstr "当上联为透明透传时，桥接 %s 的带标签端口 %s 必须显式指定 VLAN ID。"
+
+msgid "Active interface \"%s\" still uses %s. Enable auto-disable or disable it manually to avoid DHCP/PPPoE interference."
+msgstr "原生接口 \"%s\" 仍在使用 %s。建议开启自动停用或手动禁用它，以避免与桥接拨号/DHCP 互相干扰。"
+
+msgid "Firewall wan-zone auto-binding is off. Ensure every pb_* bridge interface belongs to a firewall zone with Hardware Flow Offloading enabled, otherwise L2 bridging falls back to CPU."
+msgstr "防火墙 wan 区域自动绑定已关闭。请手动确保所有 pb_* 桥接接口均已加入防火墙区域并开启硬件流卸载，否则 L2 桥接会回退为 CPU 软转发。"
+
+msgid "Firewall Software/Hardware Flow Offloading is currently disabled. Enable it for 0% CPU hardware L2 bridging."
+msgstr "防火墙软件/硬件流卸载当前未开启。请开启以获得 0% CPU 占用的硬件 L2 桥接加速。"
+
+msgid "OLT OMCI configured DSCP-to-Pbit mapping (unmarked=1) on a unicast GEM. Upstream L2 flows may safely fall back to CPU while downstream remains hardware-offloaded."
+msgstr "检测到局端 OLT 通过 OMCI 下发了 DSCP 映射 Pbit 策略（unmarked=1）。上行 L2 桥接流会自动安全回退至 CPU，下行仍走硬件卸载。"
+
+msgid "PON L2 Bridge is enabled, but no bridge rules are enabled yet."
+msgstr "PON 硬件桥接总开关已启用，但当前尚未启用任何桥接规则。"
+
+msgid "Uplink %s mixes a transparent bridge with a VLAN-tagged bridge. Prefer separate VLAN bridges when possible."
+msgstr "上联 %s 同时混用了透明透传桥接与带 VLAN 桥接，建议尽量统一拆分为独立 VLAN 桥接。"
+
+msgid "All physical ports bound to HW flowtable"
+msgstr "所有物理口已绑定硬件流表"
+
+msgid "Missing in flowtable: %s"
+msgstr "流表缺少端口：%s"
+
+msgid "HW flowtable inactive"
+msgstr "硬件流表未激活"
+
+msgid "PPE disabled"
+msgstr "PPE 硬件引擎未启用"
+
+msgid "PON not attached to PPE"
+msgstr "PON 口未接入 PPE"
+
+msgid "Broadband Bridge"
+msgstr "宽带桥接"
+
+msgid "Full Transparent Bridge"
+msgstr "全透明透传桥接"
+
+msgid "IPTV Tagged Mux"
+msgstr "IPTV 单线复用 (Tag)"
+
+msgid "IPTV Dedicated Port"
+msgstr "IPTV 独立口桥接"
+
+msgid "Preset loaded into draft. Verify the VLAN IDs and LAN ports, then click \"Save & Apply\" to activate."
+msgstr "已载入预设草稿。请核对 VLAN ID 与目标网口，确认无误后点击「保存并应用」生效。"
+
+msgid "Failed to save configuration"
+msgstr "保存配置失败"
+
+msgid "Validation Failed"
+msgstr "配置校验未通过"
+
+msgid "Failed to apply bridge configuration"
+msgstr "应用桥接配置失败"
+
+msgid "Apply Failed"
+msgstr "应用失败"
+
+msgid "PON L2 Bridge configuration applied. Network and firewall are reloading; hardware flowtable status will refresh automatically."
+msgstr "PON 硬件桥接配置已应用，正在后台重载网络与防火墙，硬件流表状态将在数秒后自动刷新。"
+
+msgid "PON L2 Bridge disabled and managed network/firewall changes have been cleaned up."
+msgstr "已停用 PON 硬件桥接，并清理托管的网络与防火墙配置。"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Confirm Rollback"
+msgstr "确认一键恢复原状"
+
+msgid "This will disable PON L2 Bridge, remove all pb_* managed bridges/interfaces, and restore br-lan ports, firewall settings, and disabled WAN interfaces from the saved snapshot."
+msgstr "此操作将关闭 PON 硬件桥接，移除全部 pb_* 托管网桥与接口，并根据首次启用前的快照还原 br-lan 网口、防火墙配置及被自动停用的原生 WAN 接口。"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Original network and firewall configuration restored. Reloading services..."
+msgstr "已恢复原始网络与防火墙配置，正在重载服务..."
+
+msgid "Restore Original Config"
+msgstr "确认恢复原状"
+
+msgid "Preview Generated Configuration"
+msgstr "预览将生成的 UCI 配置"
+
+msgid "Compiling UCI network and firewall plan..."
+msgstr "正在编译网络与防火墙变更计划..."
+
+msgid "Validation Errors"
+msgstr "校验错误"
+
+msgid "Warnings"
+msgstr "提示与警告"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Save & Apply Now"
+msgstr "立即保存并应用"
+
+msgid "e.g. Broadband Bridge"
+msgstr "例如：宽带桥接"
+
+msgid "1-4094 (blank = transparent)"
+msgstr "1-4094（留空 = 全透明透传）"
+
+msgid "0-7 (optional)"
+msgstr "0-7（可选）"
+
+msgid "VLAN ID"
+msgstr "VLAN ID"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "No tagged LAN ports added."
+msgstr "暂未添加带标签（Tagged）下联口。"
+
+msgid "Detected VLANs:"
+msgstr "已发现 VLAN："
+
+msgid "Edit Bridge Rule"
+msgstr "编辑桥接规则"
+
+msgid "Add Bridge Rule"
+msgstr "添加桥接规则"
+
+msgid "Bridge ID"
+msgstr "桥接 ID"
+
+msgid "1-10 lowercase letters, digits or underscore (creates br-pb_<id>)."
+msgstr "1-10 位小写字母、数字或下划线（将生成网桥 br-pb_<id>）。"
+
+msgid "Display Name"
+msgstr "显示名称"
+
+msgid "Friendly label shown in the bridge table."
+msgstr "仅用于界面展示的备注名称。"
+
+msgid "Uplink Device"
+msgstr "上联设备"
+
+msgid "Usually pon0 for Airoha AN7581/AN7583 optical uplink."
+msgstr "Airoha AN7581/AN7583 光口上联通常保持 pon0。"
+
+msgid "Uplink VLAN ID"
+msgstr "上联 VLAN ID"
+
+msgid "Leave blank for full transparent pass-through (all VLANs)."
+msgstr "留空则直接透传 pon0 全 VLAN（由下联主路由自行剥离 VLAN）。"
+
+msgid "802.1p Priority (PCP)"
+msgstr "802.1p 优先级（PCP）"
+
+msgid "Optional egress QoS mapping (0-7), e.g. 0 or 4."
+msgstr "可选出向 QoS 映射（0-7），如 0 或 4。"
+
+msgid "Untagged Downstream LAN Ports (Stripped / Access)"
+msgstr "下联去标签 LAN 口（Untagged / 直出给主路由拨号）"
+
+msgid "Selected ports are detached from br-lan and connected directly to this bridge (e.g. main router WAN port)."
+msgstr "选中的网口将自动移出 br-lan，直接作为本桥接的下联口（例如直连主路由 WAN 口）。"
+
+msgid "Tagged Downstream LAN Ports (Single-Line Multiplexing)"
+msgstr "下联带标签 LAN 口（Tagged / 单线复用）"
+
+msgid "Enter a valid VLAN ID (1-4094) for the tagged LAN port."
+msgstr "请为带标签下联口输入有效的 VLAN ID（1-4094）。"
+
+msgid "Add Tagged Port"
+msgstr "添加带标签端口"
+
+msgid "Creates <lanX>.<vid> so one cable can carry Internet untagged + IPTV tagged (or keep a port in br-lan while trunking a VLAN)."
+msgstr "自动创建 <lanX>.<vid>，支持一根网线同时承载宽带（去标签）+ IPTV（带标签），或在不移出 br-lan 的前提下透传单个 VLAN。"
+
+msgid "Enable this bridge rule"
+msgstr "启用此桥接规则"
+
+msgid "Uncheck to keep the rule saved without activating it."
+msgstr "取消勾选则仅保留配置，暂不下发到系统。"
+
+msgid "IGMP Snooping & IPTV HW Multicast"
+msgstr "开启 IGMP 侦听与 IPTV 硬件组播"
+
+msgid "Recommended for IPTV bridges; sets igmp_snooping=1 and enables IGMP snooping."
+msgstr "IPTV 桥接强烈建议开启；将自动设置 igmp_snooping=1 并开启驱动 IGMP snooping。"
+
+msgid "Downstream Port Isolation"
+msgstr "下联端口隔离"
+
+msgid "Isolates multiple downstream LAN ports on the same bridge from each other."
+msgstr "同一桥接包含多个下联口时，隔离下联口之间的二层互访。"
+
+msgid "Update Rule"
+msgstr "更新规则"
+
+msgid "Add Rule"
+msgstr "添加规则"
+
+msgid "Multi-WAN Conflict Detected"
+msgstr "检测到多 WAN 插件冲突"
+
+msgid "luci-app-airoha-multiwan is currently enabled and manages br-lan / pon0. Use Multi-WAN for bridging or disable it before activating this plugin. "
+msgstr "luci-app-airoha-multiwan 当前已启用并接管了 br-lan / pon0。请直接使用多 WAN 插件配置桥接，或先将其停用。"
+
+msgid "Open Multi-WAN"
+msgstr "前往多 WAN 设置"
+
+msgid "Unsaved Changes"
+msgstr "有未应用的更改"
+
+msgid "Review your bridge rules below, then click \"Preview Plan\" or \"Save & Apply\" to activate."
+msgstr "请核对下方桥接规则，随后点击「预览变更」或「保存并应用」使其生效。"
+
+msgid "Validation Error"
+msgstr "配置校验错误"
+
+msgid "Notice"
+msgstr "提示与警告"
+
+msgid "Hardware Bridge Offload Incomplete"
+msgstr "硬件桥接卸载尚未就绪"
+
+msgid "Click to create a bridge rule for this VLAN"
+msgstr "点击快速为该 VLAN 创建桥接规则"
+
+msgid "No VLAN reported by OLT OMCI or local config (normal for EPON / TR-069); enter your ISP VLAN manually."
+msgstr "未从 OLT OMCI 或本机现有配置检测到业务 VLAN（EPON 或 TR-069 下发地区属正常现象，请手动输入当地运营商 VLAN）。"
+
+msgid "PON Optical Uplink"
+msgstr "PON 光口上联"
+
+msgid "Link UP"
+msgstr "光口已上线"
+
+msgid "Link DOWN"
+msgstr "光口未上线"
+
+msgid "Absent"
+msgstr "未检测到"
+
+msgid "In Flowtable"
+msgstr "已入硬件流表"
+
+msgid "Not in FT"
+msgstr "未入流表"
+
+msgid "%d unicast / %d multicast"
+msgstr "%d 单播 / %d 组播"
+
+msgid "Detected PON VLANs (OLT OMCI / Local Config):"
+msgstr "已发现的 PON VLAN（来源：OLT OMCI / 本机现有配置）："
+
+msgid "Local %s"
+msgstr "本机 %s"
+
+msgid "Local UCI"
+msgstr "本机配置"
+
+msgid "PPE Hardware Offload"
+msgstr "PPE 硬件卸载引擎"
+
+msgid "HW Ready"
+msgstr "硬件就绪"
+
+msgid "Not Ready"
+msgstr "未就绪"
+
+msgid "HW Active"
+msgstr "已激活"
+
+msgid "HW Inactive"
+msgstr "未激活"
+
+msgid "Bindings %d"
+msgstr "流表绑定 %d"
+
+msgid "Total %d"
+msgstr "总计 %d 条"
+
+msgid "IPTV HW Multicast"
+msgstr "IPTV 硬件组播"
+
+msgid "L2 IGMP snooping hardware replication"
+msgstr "L2 IGMP 侦听硬件组播复制"
+
+msgid "Enabled"
+msgstr "已开启"
+
+msgid "Disabled"
+msgstr "已关闭"
+
+msgid "Physical LAN Ports"
+msgstr "物理 LAN 口实时拓扑"
+
+msgid "%d LAN ports"
+msgstr "%d 个网口"
+
+msgid "No LAN link detected"
+msgstr "暂无已连接的 LAN 网口"
+
+msgid "Unassigned"
+msgstr "未分配"
+
+msgid "Bound in HW flowtable"
+msgstr "已绑定至硬件流表"
+
+msgid "Not in HW flowtable"
+msgstr "尚未绑定至硬件流表"
+
+msgid "Quick Bridge Presets & Port Topology"
+msgstr "一键桥接预设与物理网口拓扑"
+
+msgid "Pick a one-click topology template or click a detected VLAN below, then inspect live physical port & flowtable bindings."
+msgstr "可直接套用常见桥接场景模板，或点击下方已发现的 VLAN 快速建桥，并实时核对各物理口的硬件流表绑定状态。"
+
+msgid "Broadband Pure Bridge"
+msgstr "宽带纯桥接"
+
+msgid "Bridge your ISP broadband VLAN untagged to a LAN port (e.g. %s) for main router PPPoE/DHCP dialing while keeping remaining ports in br-lan."
+msgstr "将当地运营商宽带 VLAN 去标签桥接至目标网口（如 %s）供主路由拨号，其余网口自动保留在 br-lan 管理。"
+
+msgid "Pass raw pon0 (all VLANs intact) straight to %s so your main router handles all local ISP VLAN tags without configuring VLAN IDs here."
+msgstr "将裸 pon0（全 VLAN 原样透传）直出至 %s，无需在此填写 VLAN，由下联主路由自行处理当地运营商 VLAN。"
+
+msgid "Internet + IPTV Single-Line"
+msgstr "宽带 + IPTV 单线复用"
+
+msgid "Trunk"
+msgstr "单线复用"
+
+msgid "Carry broadband VLAN untagged + IPTV VLAN tagged over one port (%s) with IGMP snooping & IGMP snooping."
+msgstr "一根网线（%s）同时承载宽带（去标签）与 IPTV（带标签），自动开启 IGMP 侦听与硬件组播。"
+
+msgid "Internet + Dedicated IPTV"
+msgstr "宽带 + 独立 IPTV 口"
+
+msgid "Bridge broadband VLAN to %s and IPTV VLAN to %s separately with hardware multicast enabled while keeping management ports safe."
+msgstr "将宽带 VLAN 桥接至 %s、IPTV VLAN 桥接至 %s，自动开启硬件组播并保留管理口防失联。"
+
+msgid "Configure Bridge Preset"
+msgstr "配置桥接场景预设"
+
+msgid "Configure Broadband Pure Bridge Preset"
+msgstr "配置宽带纯桥接预设"
+
+msgid "Configure Internet + IPTV Single-Line Preset"
+msgstr "配置宽带 + IPTV 单线复用预设"
+
+msgid "Configure Internet + Dedicated IPTV Preset"
+msgstr "配置宽带 + 独立 IPTV 口预设"
+
+msgid "Broadband VLAN ID (ISP)"
+msgstr "当地运营商宽带 VLAN ID"
+
+msgid "Enter your ISP broadband VLAN (1-4094)"
+msgstr "请输入当地运营商宽带 VLAN（1-4094）"
+
+msgid "ISP VLAN varies by region and carrier. Check your original ONT or click a detected VLAN above."
+msgstr "全国各地及各运营商 VLAN 均不同，请以原光猫参数为准，或点击上方已检测到的 VLAN 快捷填入。"
+
+msgid "Primary Bridge LAN Port"
+msgstr "主桥接下联 LAN 口"
+
+msgid "Detached from br-lan to connect to your main router WAN port."
+msgstr "将从 br-lan 移出，用于直连主路由 WAN 口。"
+
+msgid "IPTV VLAN ID (ISP)"
+msgstr "当地运营商 IPTV VLAN ID"
+
+msgid "Enter your ISP IPTV VLAN (1-4094)"
+msgstr "请输入当地运营商 IPTV VLAN（1-4094）"
+
+msgid "Must differ from the broadband VLAN ID."
+msgstr "不能与宽带 VLAN ID 相同。"
+
+msgid "Dedicated IPTV LAN Port"
+msgstr "独立 IPTV 下联 LAN 口"
+
+msgid "Must differ from the broadband port and leave at least one port in br-lan."
+msgstr "不能与宽带桥接口相同，且须至少保留一个网口在 br-lan 中。"
+
+msgid "Please enter a valid broadband VLAN ID (1-4094)."
+msgstr "请输入有效的宽带 VLAN ID（1-4094）。"
+
+msgid "Please enter a valid IPTV VLAN ID (1-4094)."
+msgstr "请输入有效的 IPTV VLAN ID（1-4094）。"
+
+msgid "Broadband VLAN ID and IPTV VLAN ID must be different."
+msgstr "宽带 VLAN ID 与 IPTV VLAN ID 不能相同。"
+
+msgid "Broadband port and dedicated IPTV port must be different."
+msgstr "宽带桥接口与独立 IPTV 口不能相同。"
+
+msgid "Load into Draft"
+msgstr "载入草稿"
+
+msgid "Each rule compiles a vlan_filtering=0 hardware bridge, proto=none interface, and firewall4 wan-zone flowtable binding."
+msgstr "每条规则自动编译 vlan_filtering=0 硬件网桥、proto=none 接口与 firewall4 wan 区域硬件流表绑定。"
+
+msgid "Controls automatic firewall4 flowtable enrollment, native WAN conflict handling, and LAN lockout protection."
+msgstr "控制 firewall4 硬件流表自动绑定、冲突原生 WAN 自动停用以及管理口防失联保护。"
+
+msgid "Real-time L2 bridge entries currently offloaded in Airoha PPE ASIC (auto-refreshes every 5s)."
+msgstr "实时展示当前已卸载至 Airoha PPE 硬件流表的二层桥接流（每 5 秒自动刷新）。"
+
+msgid "Pending Apply"
+msgstr "待应用"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "HW Bridge Learning"
+msgstr "硬件桥接就绪"
+
+msgid "SW Fallback"
+msgstr "CPU 软转发回退"
+
+msgid "Transparent"
+msgstr "全透明透传"
+
+msgid "Untag"
+msgstr "去标签"
+
+msgid "Tag"
+msgstr "带标签"
+
+msgid "IGMP / HW-MC"
+msgstr "IGMP / 硬件组播"
+
+msgid "Isolate"
+msgstr "端口隔离"
+
+msgid "Disable"
+msgstr "停用"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Edit"
+msgstr "编辑"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Bridge Rules"
+msgstr "桥接规则列表"
+
+msgid "Bridge"
+msgstr "桥接名称"
+
+msgid "Uplink"
+msgstr "上联"
+
+msgid "Downstream LAN Ports"
+msgstr "下联 LAN 口"
+
+msgid "Features"
+msgstr "特性"
+
+msgid "Offload Status"
+msgstr "硬件加速状态"
+
+msgid "Actions"
+msgstr "操作"
+
+msgid "No bridge rules configured yet. Pick a Quick Preset above or click \"+ Add Bridge Rule\" to get started."
+msgstr "暂未配置任何桥接规则。可直接点击上方「一键场景预设」，或点击右上角「+ 添加桥接规则」开始。"
+
+msgid "Hardware Offload & Safety Options"
+msgstr "硬件卸载与防失联安全选项"
+
+msgid "Auto-bind bridges to firewall wan zone"
+msgstr "自动将桥接接口绑定到防火墙 wan 区域"
+
+msgid "Required on Airoha AN7581/AN7583 so firewall4 puts pon0 and bridged LAN ports into the hardware flowtable (airoha_ppe_offload)."
+msgstr "Airoha AN7581/AN7583 必需项：使 firewall4 将 pon0 与桥接 LAN 口写入硬件流表（满足驱动 airoha_ppe_offload 门控）。"
+
+msgid "Auto-enable Firewall HW Flow Offloading"
+msgstr "自动开启防火墙硬件流卸载"
+
+msgid "Automatically ensures flow_offloading=1 and flow_offloading_hw=1 in /etc/config/firewall."
+msgstr "应用时自动确保 /etc/config/firewall 开启 flow_offloading=1 与 flow_offloading_hw=1。"
+
+msgid "Auto-disable conflicting native WAN interfaces"
+msgstr "自动停用冲突的原生 WAN 接口"
+
+msgid "Safely disables default wan/wan6 sharing the bridged PON uplink (backed up for one-click Rollback)."
+msgstr "自动停用占用同一 PON 上联的默认 wan/wan6 接口，避免干扰下联主路由拨号（支持一键恢复原状）。"
+
+msgid "Allow removing all management ports from br-lan"
+msgstr "允许移除 br-lan 中的全部物理管理网口"
+
+msgid "Dangerous: only enable if you manage this ONU via Wi-Fi, serial console, or a tagged management VLAN."
+msgstr "高风险：仅当你通过 Wi-Fi、TTL 串口或带标签管理 VLAN 管理光猫时再勾选。"
+
+msgid "Live PPE Hardware Bridge Flows"
+msgstr "PPE 实时硬件桥接流表"
+
+msgid "%d bridge flows"
+msgstr "%d 条桥接流"
+
+msgid "Direction"
+msgstr "流向"
+
+msgid "Source MAC"
+msgstr "源 MAC"
+
+msgid "Destination MAC"
+msgstr "目的 MAC"
+
+msgid "Mode"
+msgstr "模式"
+
+msgid "Hash"
+msgstr "哈希索引"
+
+msgid "L2 Unicast"
+msgstr "L2 单播硬件流"
+
+msgid "No active hardware L2 bridge flows yet. Once traffic (such as PPPoE or IPTV) flows through a bridged port, PPE will automatically learn and display hardware bridge entries here."
+msgstr "当前暂无活跃的硬件 L2 桥接流。只要下联主路由发起拨号或产生业务流量，PPE 会自动学习并在此实时显示硬件桥接流。"
+
+msgid "Enable PON L2 Bridge and apply a rule to monitor real-time hardware L2 bridge flows here."
+msgstr "启用 PON 硬件桥接并应用规则后，可在此实时查看 PPE 硬件桥接流表。"
+
+msgid "PON L2 Hardware Bridge"
+msgstr "PON 硬件桥接助手"
+
+msgid "Zero-pitfall hardware-accelerated PON to LAN L2 bridge configurator for Airoha AN7581/AN7583 ONUs."
+msgstr "专为 Airoha AN7581/AN7583 光猫设计的轻量 PON-LAN 硬件桥接配置助手（自动配置硬件流表、防失联保护、支持单线复用与一键恢复）。"
+
+msgid "Bridge Enabled"
+msgstr "桥接已启用"
+
+msgid "Bridge Disabled"
+msgstr "桥接已关闭"
+
+msgid "Preview Plan"
+msgstr "预览变更"
+
+msgid "Applying..."
+msgstr "正在应用..."
+
+msgid "Save & Apply"
+msgstr "保存并应用"
+
+msgid "Discard"
+msgstr "放弃草稿"
+
+msgid "Rollback"
+msgstr "一键恢复原状"
+
+msgid "Refresh"
+msgstr "刷新"

@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-airoha-npu\n"
+"POT-Creation-Date: 2026-12-17 21:00+0800\n"
+"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"Last-Translator: Airoha Open SoC Enablement Stack\n"
+"Language-Team: Simplified Chinese\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Airoha NPU"
+msgstr "Airoha NPU 核心"
+
+msgid "Application"
+msgstr "应用"
+
+msgid "Application state"
+msgstr "应用状态"
+
+msgid "Apply role"
+msgstr "应用角色"
+
+msgid "Applying…"
+msgstr "正在应用…"
+
+msgid "Capability information is unavailable"
+msgstr "能力信息不可用"
+
+msgid "Chip family"
+msgstr "芯片系列"
+
+msgid "Faults"
+msgstr "故障计数"
+
+msgid "Hart"
+msgstr "核心"
+
+msgid "Hart powered off"
+msgstr "核心已下电"
+
+msgid "Hart powered on"
+msgstr "核心已上电"
+
+msgid "Hart reset completed"
+msgstr "核心重置完成"
+
+msgid "Hart reset failed"
+msgstr "核心重置失败"
+
+msgid "Heartbeat"
+msgstr "心跳计数"
+
+msgid "Heartbeat activity (newest sample on the right)"
+msgstr "心跳活动（最新采样在右侧）"
+
+msgid "Heartbeat delta"
+msgstr "心跳增量"
+
+msgid "IPTV M2U / FQ-CoDel"
+msgstr "IPTV M2U / FQ-CoDel 调度"
+
+msgid "Idle harts powered off"
+msgstr "空闲核心已下电"
+
+msgid "Idle harts with role Off and their clock still powered on can be powered off here to save clock and SRAM power. Each hart can be reset, self-tested or re-assigned independently."
+msgstr "角色为 Off 但时钟仍开启的空闲核心可在此下电，以节省时钟与 SRAM 功耗。每个核心均可独立重置、自检或重新分配角色。"
+
+msgid "Mailbox timeouts"
+msgstr "邮箱超时"
+
+msgid "NPU harts"
+msgstr "NPU 核心数"
+
+msgid "NPU status is unavailable"
+msgstr "NPU 状态不可用"
+
+msgid "No hart records were reported."
+msgstr "未报告任何核心记录。"
+
+msgid "No idle hart has its clock powered on."
+msgstr "没有时钟仍开启的空闲核心。"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "OpenNPU status"
+msgstr "OpenNPU 状态"
+
+msgid "Power change failed"
+msgstr "电源切换失败"
+
+msgid "Power off"
+msgstr "下电"
+
+msgid "Power off %d idle hart(s) now?"
+msgstr "现在关闭 %d 个空闲核心的电源吗？"
+
+msgid "Power off Hart %d now?"
+msgstr "现在关闭核心 %d 的电源吗？"
+
+msgid "Power off idle harts"
+msgstr "关闭空闲核心电源"
+
+msgid "Power on"
+msgstr "上电"
+
+msgid "Power on Hart %d now?"
+msgstr "现在为核心 %d 上电吗？"
+
+msgid "Powering off idle harts…"
+msgstr "正在关闭空闲核心电源…"
+
+msgid "RPC request failed"
+msgstr "RPC 请求失败"
+
+msgid "RV32 harts"
+msgstr "RV32 核心"
+
+msgid "Ready magic"
+msgstr "就绪魔数"
+
+msgid "Reset Hart %d and verify that its heartbeat advances?"
+msgstr "重置核心 %d 并验证其心跳是否递增？"
+
+msgid "Reset Hart %d now?"
+msgstr "现在重置核心 %d 吗？"
+
+msgid "Reset hart"
+msgstr "重置核心"
+
+msgid "Resetting hart…"
+msgstr "正在重置核心…"
+
+msgid "Revision"
+msgstr "版本"
+
+msgid "Role applied"
+msgstr "角色已应用"
+
+msgid "Role change failed"
+msgstr "角色切换失败"
+
+msgid "SQM"
+msgstr "智能队列管理（SQM）"
+
+msgid "Self-test"
+msgstr "自检"
+
+msgid "Self-test failed"
+msgstr "自检失败"
+
+msgid "Self-test failed: heartbeat did not advance within 15 seconds"
+msgstr "自检失败：15 秒内心跳未递增"
+
+msgid "Self-test passed: heartbeat advanced after reset"
+msgstr "自检通过：重置后心跳已递增"
+
+msgid "Self-test: resetting hart…"
+msgstr "自检：正在重置核心…"
+
+msgid "Self-test: waiting for heartbeat activity…"
+msgstr "自检：正在等待心跳活动…"
+
+msgid "Some harts could not be powered off"
+msgstr "部分核心未能下电"
+
+msgid "Supervisor and control"
+msgstr "监督与控制"
+
+msgid "TR-471 / custom"
+msgstr "TR-471 测速 / 自定义"
+
+msgid "The Airoha control backend did not answer."
+msgstr "Airoha 控制后端未响应。"
+
+msgid "The SoC control CLI (airoha-soc-ctl) is not installed. NPU telemetry and controls are unavailable."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），NPU 遥测与控制不可用。"
+
+msgid "Tunnel and IPv6"
+msgstr "隧道与 IPv6"
+
+msgid "Wi-Fi RX / WED offload"
+msgstr "Wi-Fi 接收 / WED 卸载"
+
+msgid "Wi-Fi TX + CoDel"
+msgstr "Wi-Fi 发送 + CoDel"
+
+msgid "clock off"
+msgstr "时钟关闭"
+
+msgid "clock on"
+msgstr "时钟开启"
+
+msgid "no data"
+msgstr "无数据"
+
+msgid "no response"
+msgstr "无响应"
+
+msgid "offline"
+msgstr "离线"
+
+msgid "online"
+msgstr "在线"
+
+msgid "ready"
+msgstr "就绪"
+
+msgid "unavailable"
+msgstr "不可用"
+
+msgid "unexpected value"
+msgstr "数值不符"
+
+msgid "xPON DBA and OAM"
+msgstr "xPON DBA 与 OAM"

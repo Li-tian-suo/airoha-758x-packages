@@ -1,0 +1,56 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=89
+STOP=11
+USE_PROCD=1
+
+start_service() {
+	local mode tx_disable serial loid password reg_id vendor omci_gem
+	local ctl="/usr/sbin/airoha-soc-ctl"
+
+	[ -x "$ctl" ] || return 0
+	config_load airoha-xpon
+	config_get mode main mode "0"
+	config_get tx_disable main tx_disable "0"
+	config_get serial main serial ""
+	config_get loid main loid ""
+	config_get password main password ""
+	config_get reg_id main reg_id ""
+	config_get vendor main vendor ""
+
+	# Apply auth before mode activation/TX enable via a 0600 file so
+	# credentials are not exposed in /proc/*/cmdline.
+	if [ -n "$loid$password$serial$reg_id$vendor" ]; then
+		local auth_file="/var/run/airoha-xpon.auth"
+		rm -f "$auth_file"
+		(
+			umask 077
+			: > "$auth_file"
+			[ -n "$loid" ] && printf 'loid=%s\n' "$loid" >> "$auth_file"
+			[ -n "$password" ] && printf 'password=%s\n' "$password" >> "$auth_file"
+			[ -n "$serial" ] && printf 'sn=%s\n' "$serial" >> "$auth_file"
+			[ -n "$reg_id" ] && printf 'reg_id=%s\n' "$reg_id" >> "$auth_file"
+			[ -n "$vendor" ] && printf 'vendor=%s\n' "$vendor" >> "$auth_file"
+		)
+		chmod 0600 "$auth_file" 2>/dev/null || true
+		"$ctl" xpon set-auth --auth-file "$auth_file" >/dev/null 2>&1 || true
+		rm -f "$auth_file"
+	fi
+
+	case "$mode" in
+	[0-6])
+		"$ctl" xpon set-mode "$mode" >/dev/null 2>&1 || true
+		;;
+	esac
+
+	if [ "$tx_disable" = "1" ]; then
+		"$ctl" xpon set-tx-disable 1 >/dev/null 2>&1 || true
+	elif [ "$mode" != "0" ]; then
+		"$ctl" xpon set-tx-disable 0 >/dev/null 2>&1 || true
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger "airoha-xpon"
+}

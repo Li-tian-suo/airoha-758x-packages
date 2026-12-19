@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Airoha xPON LuCI rpcd/ucode backend.
+// Wraps the airoha-soc-ctl --json contract (docs/COMMON_CONTRACT.md) and
+// normalises its responses so the native JS view never invents values.
+
+'use strict';
+
+import { popen, access, open, unlink } from 'fs';
+import { cursor } from 'uci';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+const PON_MODES = ['off', 'gpon', 'xgpon', 'xgspon', 'epon-1g', '10gepon-asym', '10gepon-sym'];
+
+const MODE_NAME_TO_ID = {
+	'off': 0, 'disabled': 0,
+	'gpon': 1,
+	'xgpon': 2, 'xg-pon': 2,
+	'xgspon': 3, 'xgs-pon': 3,
+	'epon': 4, 'epon-1g': 4, '1g-epon': 4,
+	'10gepon-asym': 5, '10g-epon-asym': 5, '10gepon-asymmetric': 5,
+	'10gepon-sym': 6, '10g-epon-sym': 6, '10gepon-symmetric': 6
+};
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_cli(args) {
+	const cli = cli_path();
+
+	if (!cli)
+		return { ok: false, missing: true, error: 'airoha-soc-ctl is not installed' };
+
+	const argv = [shq(cli), '--json'];
+
+	for (let a in args)
+		push(argv, shq(a));
+
+	let fd = null, out = '', rc = null;
+
+	try {
+		fd = popen(join(' ', argv) + ' 2>&1', 'r');
+		if (!fd)
+			return { ok: false, error: 'failed to start airoha-soc-ctl' };
+		out = fd.read('all') ?? '';
+		rc = fd.close();
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to run airoha-soc-ctl' };
+	}
+
+	let data = null;
+
+	try {
+		data = json(out);
+	}
+	catch (e) {
+		data = null;
+	}
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false || rc != 0)
+			return {
+				ok: false,
+				error: '' + (data.error ?? sprintf('airoha-soc-ctl exited with status %d', rc))
+			};
+		return { ok: true, data: data };
+	}
+
+	if (rc != 0) {
+		const msg = trim(out);
+		return { ok: false, error: length(msg) ? msg : sprintf('airoha-soc-ctl exited with status %d', rc) };
+	}
+
+	return { ok: false, error: 'airoha-soc-ctl returned invalid JSON' };
+}
+
+function cli_result(data, extra) {
+	const out = {};
+
+	if (extra != null)
+		for (let k, v in extra)
+			out[k] = v;
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false)
+			return { ok: false, error: '' + (data.error ?? 'CLI reported failure') };
+		for (let k, v in data)
+			if (k != 'ok')
+				out[k] = v;
+	}
+
+	out.ok = true;
+	return out;
+}
+
+function as_string(v) {
+	if (v == null) return null;
+	if (type(v) == 'string') return length(v) ? v : null;
+	if (type(v) == 'int' || type(v) == 'double') return '' + v;
+	if (type(v) == 'bool') return v ? 'true' : 'false';
+	return null;
+}
+
+function as_number(v) {
+	if (v == null) return null;
+	if (type(v) == 'int' || type(v) == 'double') return v;
+	if (type(v) == 'string' && length(v) && match(v, /^-?[0-9]+(\.[0-9]+)?$/))
+		return +v;
+	return null;
+}
+
+function as_int(v) {
+	const n = as_number(v);
+	return n == null ? null : int(n);
+}
+
+function as_bool(v) {
+	if (v == null) return null;
+	if (type(v) == 'bool') return v;
+	if (type(v) == 'int' || type(v) == 'double') return v != 0;
+	if (type(v) == 'string') {
+		const s = lc(trim(v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on' || s == 'up' ||
+		    s == 'online' || s == 'enabled' || s == 'ok' || s == 'active')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off' || s == 'down' ||
+		    s == 'offline' || s == 'disabled' || s == 'error' || s == 'inactive')
+			return false;
+	}
+	return null;
+}
+
+function pick(obj, names) {
+	if (type(obj) != 'object' || obj == null) return null;
+	for (let k in names) {
+		const v = obj[k];
+		if (v != null) return v;
+	}
+	return null;
+}
+
+function serial_to_hex(v) {
+	if (v == null) return null;
+	if (type(v) == 'string') return trim(v) || null;
+	if (type(v) == 'array') {
+		let s = '';
+		for (let b in v) {
+			const n = as_int(b);
+			if (n == null || n < 0 || n > 255) return null;
+			s += sprintf('%02x', n);
+		}
+		return s || null;
+	}
+	return null;
+}
+
+function norm_mode(v) {
+	if (v == null) return null;
+	const n = as_int(v);
+	if (n != null) return (n >= 0 && n <= 6) ? n : null;
+	const s = replace(lc(trim('' + v)), /[\s_]+/g, '-');
+	return (s in MODE_NAME_TO_ID) ? MODE_NAME_TO_ID[s] : null;
+}
+
+function norm_line(v) {
+	if (v == null) return { state: null, raw: null };
+	const n = as_int(v);
+	if (n != null) return { state: (n >= 0 && n <= 2) ? n : null, raw: '' + n };
+	const s = lc(trim('' + v));
+	if (s == 'online' || s == 'o5' || s == 'operation' || s == 'operational' ||
+	    s == 'up' || s == 'active')
+		return { state: 2, raw: s };
+	if (match(s, /regist|auth|ranging|activat|discover|standby/))
+		return { state: 1, raw: s };
+	if (match(s, /down|offline|los|deactiv|disable/))
+		return { state: 0, raw: s };
+	return { state: null, raw: s };
+}
+
+function norm_caps(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		chip: as_string(pick(data, ['chip_family', 'chip', 'chip_name', 'family'])),
+		revision: as_number(pick(data, ['revision', 'chip_revision', 'rev'])),
+		harts: as_number(pick(data, ['hart_count', 'harts', 'npu_harts'])),
+		ppe2: as_bool(pick(data, ['has_ppe2', 'ppe2_present', 'ppe2'])),
+		fttr_olt: as_bool(pick(data, ['has_fttr_olt', 'fttr_olt', 'fttr'])),
+		driver_abi: as_number(pick(data, ['driver_abi', 'abi', 'abi_version']))
+	};
+}
+
+function norm_state(data) {
+	if (type(data) != 'object' || data == null) return null;
+	const mode = norm_mode(pick(data, ['mode', 'pon_mode', 'active_mode']));
+	const line = norm_line(pick(data, ['line_state', 'link_state', 'state']));
+	const ploam = pick(data, ['ploam_state', 'ploam']);
+	let supported_modes = null;
+	const raw_sup = data.supported_modes;
+
+	if (type(raw_sup) == 'array') {
+		supported_modes = [];
+		for (let i, m in raw_sup) {
+			const n = as_int(m);
+			if (n != null && n >= 0 && n <= 6)
+				push(supported_modes, n);
+		}
+	}
+
+	return {
+		mode: mode,
+		mode_name: mode != null ? PON_MODES[mode] : null,
+		line_state: line.state,
+		line_state_raw: line.raw,
+		ploam_state: as_string(ploam),
+		netdev: as_string(pick(data, ['netdev', 'device', 'ifname'])),
+		supported_modes: supported_modes
+	};
+}
+
+function norm_auth(data) {
+	if (type(data) != 'object' || data == null) return null;
+
+	const pw = pick(data, ['password', 'password_set', 'password_configured']);
+	let pw_set = null;
+
+	if (pw != null) {
+		if (type(pw) == 'bool') pw_set = pw;
+		else if (type(pw) == 'string') pw_set = length(pw) > 0;
+		else pw_set = as_bool(pw);
+	}
+
+	return {
+		loid: as_string(pick(data, ['loid', 'lo_id'])),
+		password_set: pw_set,
+		sn: serial_to_hex(pick(data, ['serial_number', 'serial_hex', 'serial', 'sn'])),
+		reg_id: as_int(pick(data, ['reg_id', 'regid', 'registration_id'])),
+		vendor: as_string(pick(data, ['vendor', 'vendor_id', 'vendor_name'])),
+		auth_valid: as_bool(pick(data, ['auth_valid', 'valid', 'authenticated']))
+	};
+}
+
+function temp_to_c(data) {
+	let v = pick(data, ['temperature_c', 'temperature_celsius', 'temp_c']);
+	if (v != null) return as_number(v);
+
+	v = pick(data, ['temperature_mc', 'temp_mc', 'temperature_millidegree']);
+	if (v != null) {
+		const n = as_number(v);
+		return n == null ? null : n / 1000;
+	}
+
+	v = pick(data, ['temperature', 'temp']);
+	const n = as_number(v);
+	if (n == null) return null;
+	return (n > 200 || n < -100) ? n / 1000 : n;
+}
+
+function voltage_to_v(data) {
+	let v = pick(data, ['voltage_v', 'voltage_volt']);
+	if (v != null) return as_number(v);
+
+	v = pick(data, ['voltage_mv', 'voltage']);
+	const n = as_number(v);
+	return n == null ? null : n / 1000;
+}
+
+function bias_to_ma(data) {
+	let v = pick(data, ['bias_ma']);
+	if (v != null) return as_number(v);
+
+	v = pick(data, ['bias_ua', 'bias']);
+	const n = as_number(v);
+	return n == null ? null : n / 1000;
+}
+
+function power_pair(data, prefix) {
+	let dbm = as_number(pick(data, [prefix + '_power_dbm', prefix + '_dbm']));
+	let uw = as_number(pick(data, [prefix + '_power_uw', prefix + '_uw']));
+
+	if (dbm == null && uw == null) {
+		const raw = as_number(pick(data, [prefix + '_power', prefix]));
+		if (raw != null) {
+			if (raw >= 100) uw = raw;
+			else dbm = raw;
+		}
+	}
+
+	return { dbm: dbm, uw: uw };
+}
+
+function norm_bosa(data) {
+	if (type(data) != 'object' || data == null) return null;
+
+	const tx = power_pair(data, 'tx');
+	const rx = power_pair(data, 'rx');
+
+	return {
+		vendor: as_string(pick(data, ['vendor', 'bosa_vendor', 'module_vendor'])),
+		temperature_c: temp_to_c(data),
+		voltage_v: voltage_to_v(data),
+		bias_ma: bias_to_ma(data),
+		tx_dbm: tx.dbm,
+		tx_uw: tx.uw,
+		rx_dbm: rx.dbm,
+		rx_uw: rx.uw,
+		tx_disable: as_bool(pick(data, ['tx_disable', 'tx_disabled', 'tx_off']))
+	};
+}
+
+function array_of(data, names) {
+	if (type(data) == 'array') return data;
+	if (type(data) == 'object' && data != null) {
+		for (let k in names) {
+			const v = data[k];
+			if (type(v) == 'array') return v;
+		}
+	}
+	return null;
+}
+
+function norm_tconts(data) {
+	const arr = array_of(data, ['tconts', 'tcont', 'records', 'items', 'entries']);
+	if (arr == null) return null;
+
+	const out = [];
+
+	for (let i, r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+		push(out, {
+			tcont: as_int(pick(r, ['tcont', 'tcont_id', 'id', 'channel'])),
+			gem: as_int(pick(r, ['gem_or_llid', 'gem', 'gem_id', 'gemport', 'llid'])),
+			vid: as_int(pick(r, ['outer_vid', 'vid', 'vlan', 'ani_vid'])),
+			valid: as_bool(pick(r, ['valid', 'tcont_valid', 'enabled', 'active'])),
+			tx_packets: as_number(pick(r, ['tx_packets', 'tx_pkts'])),
+			tx_bytes: as_number(pick(r, ['tx_bytes'])),
+			rx_packets: as_number(pick(r, ['rx_packets', 'rx_pkts'])),
+			rx_bytes: as_number(pick(r, ['rx_bytes']))
+		});
+	}
+
+	return out;
+}
+
+function norm_ppe(data) {
+	if (type(data) != 'object' || data == null) return null;
+
+	return {
+		ppe1_present: as_bool(pick(data, ['ppe1_present', 'ppe1', 'has_ppe1'])),
+		entries: as_number(pick(data, ['ppe_entries', 'entries', 'used', 'ppe1_entries'])),
+		ppe2_entries: as_number(pick(data, ['ppe2_entries'])),
+		sram_entries: as_number(pick(data, ['sram_entries', 'sram'])),
+		dram_entries: as_number(pick(data, ['dram_entries', 'dram'])),
+		sram_usage: as_number(pick(data, ['sram_usage', 'sram_used'])),
+		dram_usage: as_number(pick(data, ['dram_usage', 'dram_used'])),
+		unbind_age: as_number(pick(data, ['unbind_age', 'ppe_unbind_age'])),
+		ppe2_present: as_bool(pick(data, ['ppe2_present', 'ppe2', 'has_ppe2'])),
+		total_entries: as_number(pick(data, ['total_entries', 'entries_total', 'total']))
+	};
+}
+
+function wrap_run(args, norm) {
+	const r = run_cli(args);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	let d = null;
+
+	try {
+		d = norm(r.data);
+	}
+	catch (e) {
+		d = null;
+	}
+
+	if (d == null)
+		return { ok: false, error: 'unexpected response from airoha-soc-ctl' };
+
+	return { ok: true, data: d };
+}
+
+function overview() {
+	const res = {
+		cli: cli_path(),
+		has_xpon: access('/sys/class/net/pon0', 'r') ? true : false
+	};
+
+	if (!res.cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	res.caps = wrap_run(['caps'], norm_caps);
+	res.state = wrap_run(['xpon', 'state'], norm_state);
+	res.auth = wrap_run(['xpon', 'auth'], norm_auth);
+	res.tconts = wrap_run(['xpon', 'tconts'], norm_tconts);
+	res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);
+
+	return res;
+}
+
+function optical() {
+	const res = { cli: cli_path() };
+
+	if (!res.cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	res.state = wrap_run(['xpon', 'state'], norm_state);
+	res.bosa = wrap_run(['xpon', 'bosa'], norm_bosa);
+
+	return res;
+}
+
+function persist_xpon(fields) {
+	try {
+		const u = cursor();
+		u.load('airoha-xpon');
+		for (let k, v in fields)
+			u.set('airoha-xpon', 'main', k, '' + v);
+		u.commit('airoha-xpon');
+		return true;
+	}
+	catch (e) {
+		return false;
+	}
+}
+
+function set_mode(req) {
+	const mode = as_int(req.args?.mode);
+
+	if (mode == null || mode < 0 || mode > 6)
+		return { ok: false, error: 'mode must be an integer between 0 and 6' };
+
+	const r = run_cli(['xpon', 'set-mode', '' + mode]);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	persist_xpon({ mode: mode });
+	return cli_result(r.data, { mode: mode });
+}
+
+function set_auth(req) {
+	const a = req.args ?? {};
+	const loid = as_string(a.loid);
+	const password = (type(a.password) == 'string') ? a.password : '';
+	const sn = as_string(a.sn);
+	const reg_id = as_int(a.regId);
+	const vendor = as_string(a.vendor);
+
+	if (loid == null || length(loid) > 64)
+		return { ok: false, error: 'LOID must be 1 to 64 characters' };
+	if (length(password) > 64)
+		return { ok: false, error: 'password must be at most 64 characters' };
+	if (sn == null || !match(sn, /^[0-9a-fA-F]{16}$/))
+		return { ok: false, error: 'serial number must be 16 hexadecimal digits' };
+	if (reg_id == null || reg_id < 0 || reg_id > 4294967295)
+		return { ok: false, error: 'reg-id must be an integer between 0 and 4294967295' };
+	if (vendor == null || length(vendor) > 64)
+		return { ok: false, error: 'vendor must be 1 to 64 characters' };
+
+	const auth_file = '/var/run/airoha-pon-setauth.' + time() + '.auth';
+	let content = 'loid=' + loid + '\n';
+	if (length(password))
+		content += 'password=' + password + '\n';
+	content += 'sn=' + sn + '\n';
+	content += 'reg_id=' + reg_id + '\n';
+	content += 'vendor=' + vendor + '\n';
+
+	const af = open(auth_file, 'w', 0600);
+	if (!af)
+		return { ok: false, error: 'failed to write temporary auth file' };
+	af.write(content);
+	af.close();
+
+	const r = run_cli(['xpon', 'set-auth', '--auth-file', auth_file]);
+	unlink(auth_file);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	const fields = { loid: loid, serial: sn, reg_id: reg_id, vendor: vendor };
+	if (length(password))
+		fields.password = password;
+	persist_xpon(fields);
+	return cli_result(r.data, { loid: loid, sn: sn, reg_id: reg_id, vendor: vendor });
+}
+
+function set_tx_disable(req) {
+	const disabled = as_int(req.args?.disabled);
+
+	if (disabled == null || (disabled != 0 && disabled != 1))
+		return { ok: false, error: 'disabled must be 0 or 1' };
+
+	const r = run_cli(['xpon', 'set-tx-disable', '' + disabled]);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	persist_xpon({ tx_disable: disabled });
+	return cli_result(r.data, { disabled: disabled });
+}
+
+return {
+	'luci.airoha-pon': {
+		overview: {
+			call: overview
+		},
+		optical: {
+			call: optical
+		},
+		setMode: {
+			args: { mode: 0 },
+			call: set_mode
+		},
+		setAuth: {
+			args: { loid: '', password: '', sn: '', regId: 64, vendor: '' },
+			call: set_auth
+		},
+		setTxDisable: {
+			args: { disabled: 0 },
+			call: set_tx_disable
+		}
+	}
+};

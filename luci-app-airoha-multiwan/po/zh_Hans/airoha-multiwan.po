@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-airoha-multiwan\n"
+"POT-Creation-Date: 2026-12-17 21:00+0800\n"
+"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"Last-Translator: Airoha Open SoC Enablement Stack\n"
+"Language-Team: Simplified Chinese\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "802.1Q base device"
+msgstr "802.1Q 基础设备"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Add a dial"
+msgstr "添加拨号"
+
+msgid "Add binding"
+msgstr "添加绑定"
+
+msgid "Add dial"
+msgstr "添加拨号"
+
+msgid "Adding the dial failed"
+msgstr "添加拨号失败"
+
+msgid "Airoha Multi-WAN"
+msgstr "Airoha 多 WAN 驾驶舱"
+
+msgid "Applying…"
+msgstr "正在应用…"
+
+msgid "Attach a VLAN to a bridge"
+msgstr "将 VLAN 接入网桥"
+
+msgid "Attach an optical or 10G VLAN device to a bridge for pure L2 bridging, or dial it directly for routed service; combining both on different VLANs gives hybrid operation."
+msgstr "将光口或 10G 的 VLAN 设备接入网桥可实现纯二层桥接，也可直接在其上拨号实现路由业务；在不同 VLAN 上同时使用两种方式即为混合模式。"
+
+msgid "Attach the selected device to bridge %s?"
+msgstr "将所选设备接入网桥 %s 吗？"
+
+msgid "Attach to bridge"
+msgstr "接入网桥"
+
+msgid "Attaching the port failed"
+msgstr "接入端口失败"
+
+msgid "Binding added"
+msgstr "绑定已添加"
+
+msgid "Binding deleted"
+msgstr "绑定已删除"
+
+msgid "Binding rules are stored in /etc/config/airoha_multiwan under section type binding (mac, wan, enabled). The current SoC control contract has no CLI command to program the hardware source-MAC table, so this panel manages the table configuration only."
+msgstr "绑定规则保存在 /etc/config/airoha_multiwan 中类型为 binding 的节（mac、wan、enabled）。当前 SoC 控制契约未提供配置硬件源 MAC 表的 CLI 命令，因此本面板仅管理该配置表。"
+
+msgid "Binding updated"
+msgstr "绑定已更新"
+
+msgid "Bridge"
+msgstr "网桥"
+
+msgid "Bridge and hybrid control"
+msgstr "桥接与混合模式控制"
+
+msgid "Chip family"
+msgstr "芯片系列"
+
+msgid "DHCPv4"
+msgstr "DHCPv4 客户端"
+
+msgid "DHCPv6"
+msgstr "DHCPv6 客户端"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Delete interface %s and reload the network?"
+msgstr "删除接口 %s 并重载网络吗？"
+
+msgid "Delete the binding for %s?"
+msgstr "删除 %s 的绑定吗？"
+
+msgid "Deleting the binding failed"
+msgstr "删除绑定失败"
+
+msgid "Deleting the interface failed"
+msgstr "删除接口失败"
+
+msgid "Detach %s from bridge %s?"
+msgstr "将 %s 从网桥 %s 中移除吗？"
+
+msgid "Detach port"
+msgstr "移除端口"
+
+msgid "Detaching the port failed"
+msgstr "移除端口失败"
+
+msgid "Device"
+msgstr "设备"
+
+msgid "Dial added on %s"
+msgstr "已在 %s 上添加拨号"
+
+msgid "Dial added, but the network reload reported a warning"
+msgstr "拨号已添加，但网络重载报告了警告"
+
+msgid "Dial interfaces are standard netifd interfaces on the optical or 10G copper parent device. A VLAN above 0 creates an 802.1Q device and dials on it."
+msgstr "拨号接口是承载在光口或 10G 铜口父设备上的标准 netifd 接口。VLAN 大于 0 时会先创建 802.1Q 设备并在其上拨号。"
+
+msgid "Down"
+msgstr "断开"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Enter a MAC address in the form aa:bb:cc:dd:ee:ff."
+msgstr "请按 aa:bb:cc:dd:ee:ff 的格式输入 MAC 地址。"
+
+msgid "Global digital resets"
+msgstr "全局数字复位次数"
+
+msgid "IPv4 address"
+msgstr "IPv4 地址"
+
+msgid "Interface"
+msgstr "接口"
+
+msgid "Interface deleted"
+msgstr "接口已删除"
+
+msgid "Interface deleted, but the network reload reported a warning"
+msgstr "接口已删除，但网络重载报告了警告"
+
+msgid "Interface name"
+msgstr "接口名称"
+
+msgid "Interface name must be 1 to 15 letters, digits or underscores."
+msgstr "接口名称必须为 1 到 15 个字母、数字或下划线。"
+
+msgid "Link"
+msgstr "链路"
+
+msgid "Mode"
+msgstr "模式"
+
+msgid "Multi-dial interfaces"
+msgstr "多拨接口"
+
+msgid "Network configuration is unavailable"
+msgstr "网络配置不可用"
+
+msgid "Network device"
+msgstr "网络设备"
+
+msgid "No PCS ports were reported."
+msgstr "未报告任何 PCS 端口。"
+
+msgid "No bridge configured"
+msgstr "未配置网桥"
+
+msgid "No bridge is configured in /etc/config/network."
+msgstr "/etc/config/network 中未配置网桥。"
+
+msgid "No dial interface is configured yet."
+msgstr "尚未配置任何拨号接口。"
+
+msgid "No interface configured"
+msgstr "未配置接口"
+
+msgid "No parent device available"
+msgstr "没有可用的父设备"
+
+msgid "No source-MAC binding rule is configured."
+msgstr "尚未配置任何源 MAC 绑定规则。"
+
+msgid "Online (O5)"
+msgstr "在线（O5）"
+
+msgid "Optical and 10G copper links"
+msgstr "光口与 10G 铜口链路"
+
+msgid "Optical line"
+msgstr "光口线路"
+
+msgid "Optical line state is unavailable"
+msgstr "光口线路状态不可用"
+
+msgid "Optical line telemetry is unavailable because the SoC control CLI is not installed."
+msgstr "未安装 SoC 控制 CLI，光口线路遥测不可用。"
+
+msgid "PCS port status is unavailable"
+msgstr "PCS 端口状态不可用"
+
+msgid "PPPoE"
+msgstr "PPPoE 拨号"
+
+msgid "PPPoE password"
+msgstr "PPPoE 密码"
+
+msgid "PPPoE requires a username of 1 to 64 characters."
+msgstr "PPPoE 需要 1 到 64 个字符的用户名。"
+
+msgid "PPPoE username"
+msgstr "PPPoE 用户名"
+
+msgid "Parent device"
+msgstr "父设备"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Port %s attached to bridge %s"
+msgstr "端口 %s 已接入网桥 %s"
+
+msgid "Port attached, but the network reload reported a warning"
+msgstr "端口已接入，但网络重载报告了警告"
+
+msgid "Port detached"
+msgstr "端口已移除"
+
+msgid "Port detached, but the network reload reported a warning"
+msgstr "端口已移除，但网络重载报告了警告"
+
+msgid "Ports"
+msgstr "端口"
+
+msgid "Protocol"
+msgstr "协议"
+
+msgid "RPC request failed"
+msgstr "RPC 请求失败"
+
+msgid "Rate adaptation"
+msgstr "速率适配"
+
+msgid "Registering"
+msgstr "注册中"
+
+msgid "Saving the binding failed"
+msgstr "保存绑定失败"
+
+msgid "Select a WAN interface first."
+msgstr "请先选择 WAN 接口。"
+
+msgid "Select a bridge first."
+msgstr "请先选择网桥。"
+
+msgid "Select a parent device first."
+msgstr "请先选择父设备。"
+
+msgid "Source MAC"
+msgstr "源 MAC"
+
+msgid "Source-MAC binding"
+msgstr "源 MAC 绑定"
+
+msgid "Speed (Mbps)"
+msgstr "速率（Mbps）"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "The Airoha control backend did not answer."
+msgstr "Airoha 控制后端未响应。"
+
+msgid "The SoC control CLI (airoha-soc-ctl) is not installed. Optical and PCS telemetry is unavailable; netifd configuration and the source-MAC binding table remain available."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），光口与 PCS 遥测不可用；netifd 配置与源 MAC 绑定表仍可使用。"
+
+msgid "The source-MAC binding table is unavailable"
+msgstr "源 MAC 绑定表不可用"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "Uptime"
+msgstr "在线时长"
+
+msgid "VLAN (0 for untagged)"
+msgstr "VLAN（0 表示不打标签）"
+
+msgid "VLAN must be an integer between 0 and 4094."
+msgstr "VLAN 必须为 0 到 4094 之间的整数。"
+
+msgid "WAN interface"
+msgstr "WAN 接口"
+
+msgid "bridge device"
+msgstr "网桥设备"
+
+msgid "bridge interface"
+msgstr "网桥接口"
+
+msgid "disabled"
+msgstr "已禁用"
+
+msgid "down"
+msgstr "未连接"
+
+msgid "enabled"
+msgstr "已启用"
+
+msgid "interface device"
+msgstr "接口设备"
+
+msgid "link down"
+msgstr "链路断开"
+
+msgid "link up"
+msgstr "链路正常"
+
+msgid "network device"
+msgstr "网络设备"
+
+msgid "no data"
+msgstr "无数据"
+
+msgid "no response"
+msgstr "无响应"
+
+msgid "none"
+msgstr "无"
+
+msgid "unavailable"
+msgstr "不可用"
+
+msgid "up"
+msgstr "已连接"
+
+msgid "xPON netdev"
+msgstr "xPON 网络设备"
+
+msgid "×"
+msgstr "移除"

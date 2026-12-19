@@ -1,0 +1,209 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Sync persisted DPI rules into kmod-airoha-dpi (/proc/net/airoha_dpi, top-byte
+// ct->mark 0xff000000), maintain inet airoha_qos_v2 DSCP remarking rules, and arm
+// the fw4 early-packet DPI offload gate cleanly on OpenWrt AN7581.
+
+'use strict';
+
+import { access, open, popen, readfile, unlink, writefile } from 'fs';
+import { cursor } from 'uci';
+
+const DPI_PROC = '/proc/net/airoha_dpi';
+const DPI_JSON = '/etc/airoha-qos-v2/dpi.json';
+const NFT_FILE = '/tmp/airoha-qos-v2.nft';
+const NFT_TABLE = 'airoha_qos_v2';
+
+function nft_bin() {
+	if (access('/usr/sbin/nft', 'x')) return '/usr/sbin/nft';
+	if (access('/sbin/nft', 'x')) return '/sbin/nft';
+	return null;
+}
+
+function read_cmd(cmd) {
+	let fd = popen(cmd + ' 2>/dev/null', 'r');
+	if (!fd) return '';
+	let out = fd.read('all') ?? '';
+	fd.close();
+	return out;
+}
+
+function load_cfg() {
+	let cfg = { enabled: true, dpi_gate: true, nft_dscp: true, nft_ratelimit: false };
+	let u = cursor();
+	if (u && u.load('airoha_qos_v2')) {
+		let g = u.get_all('airoha_qos_v2', 'global') || {};
+		cfg.enabled = (g.enabled ?? '1') == '1';
+		cfg.dpi_gate = (g.dpi_gate ?? '1') == '1';
+		cfg.nft_dscp = (g.nft_dscp ?? '1') == '1';
+		cfg.nft_ratelimit = (g.nft_ratelimit ?? '0') == '1';
+	}
+	return cfg;
+}
+
+function load_rules() {
+	if (!access(DPI_JSON, 'r'))
+		return [];
+	try {
+		let raw = readfile(DPI_JSON);
+		let arr = raw ? json(raw) : [];
+		if (type(arr) != 'array')
+			return [];
+		let out = [];
+		let used_ids = {};
+		let next_id = 1;
+		for (let r in arr) {
+			if (type(r) != 'object' || !r.app)
+				continue;
+			let aid = (r.app_id != null && int(r.app_id) >= 1 && int(r.app_id) <= 255)
+				? int(r.app_id) : null;
+			if (aid != null && !used_ids[aid]) {
+				used_ids[aid] = true;
+			} else {
+				aid = null;
+			}
+			push(out, {
+				app: '' + r.app,
+				app_id: aid,
+				rate_kbps: r.rate_kbps != null ? int(r.rate_kbps) : 0,
+				dscp: r.dscp != null ? int(r.dscp) : 0
+			});
+		}
+		for (let r in out) {
+			if (r.app_id != null) continue;
+			while (next_id <= 255 && used_ids[next_id])
+				next_id++;
+			if (next_id <= 255) {
+				r.app_id = next_id;
+				used_ids[next_id] = true;
+			}
+		}
+		return out;
+	}
+	catch (e) {
+		return [];
+	}
+}
+
+function write_proc(line) {
+	let fd = open(DPI_PROC, 'w');
+	if (!fd) return false;
+	fd.write(line);
+	fd.close();
+	return true;
+}
+
+function sync_proc(rules) {
+	if (!access(DPI_PROC, 'w'))
+		return false;
+	write_proc('clear\n');
+	for (let r in rules) {
+		if (r.app_id != null && r.app_id >= 1 && r.app_id <= 255)
+			write_proc(sprintf('add %d %s\n', r.app_id, r.app));
+	}
+	return true;
+}
+
+function apply_fw4_gate(want_gate) {
+	let nft = nft_bin();
+	if (!nft) return;
+	let fwd = read_cmd(nft + ' -a list chain inet fw4 forward');
+	if (fwd == '') return;
+
+	let acct_on = trim(readfile('/proc/sys/net/netfilter/nf_conntrack_acct') || '') == '1';
+	let handle = null, has_min_pkts = false;
+	for (let line in split(fwd, '\n')) {
+		if (index(line, 'flow add @ft') < 0) continue;
+		let hm = match(line, /#\s*handle\s+([0-9]+)\s*$/);
+		if (hm) {
+			handle = hm[1];
+			has_min_pkts = (index(line, 'ct packets >= 4') >= 0);
+			break;
+		}
+	}
+	if (!handle) return;
+
+	if (want_gate && acct_on && !has_min_pkts) {
+		system([nft, 'replace', 'rule', 'inet', 'fw4', 'forward', 'handle', handle,
+			'meta', 'l4proto', '{', 'tcp,', 'udp', '}',
+			'ct', 'packets', '>=', '4',
+			'flow', 'add', '@ft', 'counter']);
+	}
+	else if (!want_gate && has_min_pkts) {
+		system([nft, 'replace', 'rule', 'inet', 'fw4', 'forward', 'handle', handle,
+			'meta', 'l4proto', '{', 'tcp,', 'udp', '}',
+			'flow', 'add', '@ft', 'counter']);
+	}
+}
+
+function apply_nft(cfg, rules) {
+	let nft = nft_bin();
+	if (!nft) return;
+
+	if (!cfg.enabled || length(rules) == 0 || (!cfg.nft_dscp && !cfg.nft_ratelimit)) {
+		system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
+		return;
+	}
+
+	let lines = [
+		sprintf('add table inet %s', NFT_TABLE),
+		sprintf('flush table inet %s', NFT_TABLE),
+		sprintf('table inet %s {', NFT_TABLE),
+		'\tchain postrouting {',
+		'\t\ttype filter hook postrouting priority -5; policy accept;'
+	];
+
+	for (let r in rules) {
+		if (r.app_id == null || r.app_id < 1 || r.app_id > 255)
+			continue;
+		let mask_val = sprintf('0x%02x000000', r.app_id);
+		if (cfg.nft_dscp && r.dscp >= 0 && r.dscp <= 63) {
+			push(lines, sprintf('\t\tct mark and 0xff000000 == %s ip dscp set %d counter comment "dpi:%s"', mask_val, r.dscp, r.app));
+			push(lines, sprintf('\t\tct mark and 0xff000000 == %s ip6 dscp set %d counter comment "dpi:%s"', mask_val, r.dscp, r.app));
+		}
+		if (cfg.nft_ratelimit && r.rate_kbps > 0) {
+			let kbps_bytes = int(r.rate_kbps / 8);
+			if (kbps_bytes < 1) kbps_bytes = 1;
+			push(lines, sprintf('\t\tct mark and 0xff000000 == %s limit rate over %d kbytes/second burst 32 kbytes drop comment "dpi-rate:%s"', mask_val, kbps_bytes, r.app));
+		}
+	}
+
+	push(lines, '\t}');
+	push(lines, '}');
+	writefile(NFT_FILE, join('\n', lines) + '\n');
+	system([nft, '-f', NFT_FILE]);
+	unlink(NFT_FILE);
+}
+
+let mode = ARGV[0] || 'apply';
+let cfg = load_cfg();
+let rules = load_rules();
+
+if (mode == 'stop') {
+	if (access(DPI_PROC, 'w'))
+		write_proc('clear\n');
+	let nft = nft_bin();
+	if (nft)
+		system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
+	apply_fw4_gate(false);
+}
+else if (mode == 'gate-only') {
+	let want_gate = cfg.enabled && cfg.dpi_gate && access(DPI_PROC, 'r') && length(rules) > 0;
+	apply_nft(cfg, rules);
+	apply_fw4_gate(want_gate);
+}
+else {
+	if (cfg.enabled) {
+		sync_proc(rules);
+		apply_nft(cfg, rules);
+		apply_fw4_gate(cfg.dpi_gate && access(DPI_PROC, 'r') && length(rules) > 0);
+	} else {
+		if (access(DPI_PROC, 'w'))
+			write_proc('clear\n');
+		let nft = nft_bin();
+		if (nft)
+			system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
+		apply_fw4_gate(false);
+	}
+}

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Example identity override.  Copy to omci-identity.conf only with an explicit
+# administrative decision; this file is never applied automatically.
+# vendor_id=HWTC
+# vendor_name=Huawei
+# serial_hex=0011223344556677
+# loid=user@isp
+# password=your-password
+# reg_id=0
+# equipment_id=AIROHA-OPEN-ONU
+# version=1.0.0
+# mac=02:00:00:00:00:01
+# bosa_vendor=UX3363

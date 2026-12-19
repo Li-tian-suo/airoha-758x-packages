@@ -35,15 +35,58 @@
 #define AIROHA_PPE_L2B_ETYPE_EN         0x28cU
 #define AIROHA_PPE_MTU_DROP             0x300U
 #define AIROHA_PPE_VLAN_TPID            0x318U
-#define AIROHA_PPE_CAH_CTRL             0x320U
-#define AIROHA_PPE_CAH_TAG_SRH          0x324U
-#define AIROHA_PPE_CAH_LINE_RW          0x328U
-#define AIROHA_PPE_CAH_WDATA            0x32cU
+/*
+ * AN758x uses 0x31c/0x320 as the SRAM indirect access window
+ * (legacy CAH_CTRL aliases do not apply).
+ */
 #define AIROHA_PPE_CRSN_MASK            0x3f0U
 
-#define AIROHA_PPE_CACHE_CMD_CLEAR_ALL  0x4100U
+/*
+ * Vendor truth for AN7581/AN7583/AN7552:
+ * foe_fdb_7581_64Byte.h:142-151 and foe_fdb_7583.h:144-160 put the
+ * SRAM_TB_EN/DRAM_TB_EN/SRAM_HASH1_EN bits in PPE_TB_HASH_CFG (0x250).
+ * The 31/30/29 layout belongs to the older EN7580 80-byte table and must
+ * not be used on the AN758x family.
+ */
+#define AIROHA_PPE_TB_HASH_SRAM_EN          (1U << 0)
+#define AIROHA_PPE_TB_HASH_DRAM_EN          (1U << 16)
+#define AIROHA_PPE_TB_HASH_SRAM_HASH1_EN    (1U << 8)
+#define AIROHA_PPE_TB_HASH_SRAM_HASH1_MODE_SHIFT 12U
+#define AIROHA_PPE_TB_HASH_SRAM_HASH0_MODE_SHIFT 4U
+#define AIROHA_PPE_TB_HASH_DRAM_MODE_SHIFT  20U
+
+/* PPE_TB_CFG fields (frame_engine.h:543-555), common to the AN758x models. */
+#define AIROHA_PPE_TB_SRAM_NUM_SHIFT    24U
+#define AIROHA_PPE_TB_DRAM_NUM_SHIFT    0U
+/* Bit 3 selects FOE entry size in PPE_TB_CFG: 0 = 80B, 1 = non-80B */
+#define AIROHA_PPE_TB_ENTRY_SIZE_BIT    (1U << 3)
+#define AIROHA_PPE_TB_ENTRY_SIZE_80B    0U
+#define AIROHA_PPE_TB_SEARCH_MISS_SHIFT 4U
+#define AIROHA_PPE_TB_KA_SHIFT          12U
+
+/* PPE_GLO_CFG / PPE_FLOW_CFG (mainline airoha_regs.h:250-264). */
+#define AIROHA_PPE_GLO_EN               (1U << 0)
+#define AIROHA_PPE_FLOW_IP6_5T_ROUTE    (1U << 9)
+#define AIROHA_PPE_FLOW_IP4_NAT         (1U << 12)
+#define AIROHA_PPE_FLOW_IP4_NAPT        (1U << 13)
+
+/* PPE_L2B_CFG (frame_engine.h:266-283). */
+#define AIROHA_PPE_L2B_DMAC_EN          (1U << 0)
+#define AIROHA_PPE_L2B_SMAC_EN          (1U << 1)
+#define AIROHA_PPE_L2B_VID_EN           (1U << 2)
+#define AIROHA_PPE_L2B_DSCP_EN          (1U << 6)
+#define AIROHA_PPE_L2B_ETYPE_BLIST      (1U << 16)
+#define AIROHA_PPE_L2B_MC_EN            (1U << 17)
+#define AIROHA_PPE_L2B_BC_EN            (1U << 19)
+
+/*
+ * AN7581/AN7583/AN7552 do not implement legacy PPE CAH_CTRL cache clear;
+ * use the SRAM indirect window (0x31c/0x320) and coherent DMA sync.
+ * TB_CFG.DRAM_NUM encodes log2(entries / 1K), so standalone drivers must
+ * allocate a power-of-two DRAM table (e.g. 32768U -> 32K, enc=5).
+ */
 #define AIROHA_PPE_SRAM_ENTRIES_8K      8192U
-#define AIROHA_PPE_DRAM_ENTRIES_56K     57344U
+#define AIROHA_PPE_DRAM_ENTRIES_32K     32768U
 #define AIROHA_PPE_TOTAL_ENTRIES_MAX    65024U
 
 enum airoha_foe_state {

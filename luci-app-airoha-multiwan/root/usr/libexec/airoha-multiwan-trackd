@@ -1,0 +1,194 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// Lightweight Multi-WAN link health monitor and optional 1D-TCN congestion
+// predictor writing live telemetry to /var/run/airoha-multiwan/status.json.
+
+'use strict';
+
+import { access, mkdir, open, popen, readfile, rename, writefile } from 'fs';
+import { cursor } from 'uci';
+
+const STATE_DIR = '/var/run/airoha-multiwan';
+const STATUS_FILE = STATE_DIR + '/status.json';
+const TCN_BIN = '/usr/sbin/airoha-mwan-tcn';
+const APPLY_BIN = '/usr/libexec/airoha-multiwan-apply';
+
+function ensure_dir(p) {
+	if (!access(p, 'r'))
+		mkdir(p, 0755);
+}
+
+function read_cmd(cmd) {
+	let fd = popen(cmd + ' 2>/dev/null', 'r');
+	if (!fd) return '';
+	let out = fd.read('all') ?? '';
+	fd.close();
+	return out;
+}
+
+function collect_wans() {
+	let wans = [];
+	let raw = read_cmd('ubus call network.interface dump');
+	if (raw == '') return wans;
+	try {
+		let d = json(raw);
+		for (let it in (d.interface || [])) {
+			if (!it.interface || !it.up) continue;
+			if (it.interface == 'loopback' || it.interface == 'lan' || match(it.interface, /^pb_/)) continue;
+			let dev = it.l3_device || it.device || '';
+			if (dev == '') continue;
+			let ip4 = '';
+			for (let ad in (it['ipv4-address'] || [])) {
+				if (ad.address) { ip4 = ad.address; break; }
+			}
+			push(wans, { id: it.interface, dev: dev, ip4: ip4, proto: it.proto || '' });
+		}
+	}
+	catch (e) {}
+	return wans;
+}
+
+function probe_wans_tcn(wans, probe_ip, probe_port) {
+	let res_map = {};
+	if (length(wans) == 0 || !access(TCN_BIN, 'x'))
+		return null;
+
+	let cmd = sprintf("'%s' probe-tcp --ip '%s' --port %d --timeout 900",
+		TCN_BIN, replace(probe_ip, "'", ""), probe_port);
+	for (let w in wans)
+		cmd += sprintf(" --wan '%s:%s:%s:0'", replace(w.id, "'", ""), replace(w.dev, "'", ""), replace(w.ip4, "'", ""));
+
+	let raw = read_cmd(cmd);
+	if (raw == '') return null;
+	try {
+		let d = json(raw);
+		if (!d || !d.ok || type(d.results) != 'array')
+			return null;
+		for (let r in d.results)
+			res_map[r.id] = { ok: r.ok === true, rtt_ms: r.rtt_ms, err: r.err || null };
+		return res_map;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function probe_wans_ping(wans, probe_ip) {
+	let res_map = {};
+	for (let w in wans) {
+		let raw = read_cmd(sprintf("ping -c 1 -W 2 -I '%s' '%s'", replace(w.dev, "'", ""), replace(probe_ip, "'", "")));
+		let m = match(raw, /time=([0-9.]+)[ \t]*ms/);
+		res_map[w.id] = { ok: m != null, rtt_ms: m ? +m[1] : null };
+	}
+	return res_map;
+}
+
+function read_dev_bytes(dev) {
+	let rx = +(trim(readfile('/sys/class/net/' + dev + '/statistics/rx_bytes') || '0'));
+	let tx = +(trim(readfile('/sys/class/net/' + dev + '/statistics/tx_bytes') || '0'));
+	return { rx: rx, tx: tx };
+}
+
+let prev_bytes = {};
+let history = {};
+let prev_state = {};
+
+while (true) {
+	let u = cursor();
+	let enabled = false, interval = 5, tcn_en = false, probe_ip = '223.5.5.5', probe_port = 443;
+	if (u && u.load('airoha_multiwan')) {
+		let g = u.get_all('airoha_multiwan', 'global') || {};
+		enabled = (g.enabled ?? '0') == '1';
+		interval = int(g.track_interval ?? '5');
+		if (interval < 2) interval = 2;
+		if (interval > 60) interval = 60;
+		tcn_en = (g.tcn_enabled ?? '0') == '1';
+		if (g.probe_ip && match(g.probe_ip, /^[0-9.]+$/)) probe_ip = g.probe_ip;
+		if (g.probe_port && match(g.probe_port, /^[0-9]+$/)) probe_port = int(g.probe_port);
+	}
+
+	if (!enabled)
+		break;
+
+	let wans = collect_wans();
+	let probes = probe_wans_tcn(wans, probe_ip, probe_port) ?? probe_wans_ping(wans, probe_ip);
+	let services = {};
+	let changed = false;
+
+	for (let w in wans) {
+		let p = probes[w.id] || { ok: false, rtt_ms: null };
+		let b = read_dev_bytes(w.dev);
+		let pb = prev_bytes[w.id];
+		let rx_mbps = pb ? ((b.rx >= pb.rx ? b.rx - pb.rx : 0) * 8 / interval / 1e6) : 0.0;
+		let tx_mbps = pb ? ((b.tx >= pb.tx ? b.tx - pb.tx : 0) * 8 / interval / 1e6) : 0.0;
+		prev_bytes[w.id] = b;
+
+		if (!history[w.id]) history[w.id] = [];
+		let hist = history[w.id];
+		let rtt = p.rtt_ms != null ? p.rtt_ms : 150.0;
+		let prev_rtt = length(hist) > 0 ? hist[length(hist) - 1].raw_rtt : rtt;
+		let drtt = (rtt - prev_rtt) / 100.0;
+		if (drtt < -1.0) drtt = -1.0;
+		if (drtt > 1.0) drtt = 1.0;
+		push(hist, {
+			raw_rtt: rtt,
+			rx: rx_mbps / 1000.0 > 1.0 ? 1.0 : rx_mbps / 1000.0,
+			tx: tx_mbps / 1000.0 > 1.0 ? 1.0 : tx_mbps / 1000.0,
+			drtt: (drtt + 1.0) / 2.0,
+			jit: abs(rtt - prev_rtt) / 100.0 > 1.0 ? 1.0 : abs(rtt - prev_rtt) / 100.0,
+			loss: p.ok ? 0.0 : 1.0
+		});
+		if (length(hist) > 16)
+			shift(hist);
+
+		if (prev_state[w.id] != null && prev_state[w.id] !== p.ok)
+			changed = true;
+		prev_state[w.id] = p.ok;
+
+		services[w.id] = {
+			dev: w.dev,
+			proto: w.proto,
+			ip4: w.ip4,
+			ok: p.ok,
+			status: p.ok ? 'online' : 'offline',
+			rtt_ms: p.rtt_ms,
+			rx_mbps: rx_mbps,
+			tx_mbps: tx_mbps
+		};
+	}
+
+	let tcn_res = null;
+	if (tcn_en && access(TCN_BIN, 'x') && length(wans) > 0) {
+		let doc = '';
+		for (let w in wans) {
+			let hist = history[w.id] || [];
+			doc += sprintf('WAN %s 10 0 0.0 1.0 %d\n', w.id, length(hist));
+			for (let s in hist)
+				doc += sprintf('%.4f %.4f %.4f %.4f %.4f\n', s.rx, s.tx, s.drtt, s.jit, s.loss);
+		}
+		let tmp_in = STATE_DIR + '/tcn.in';
+		ensure_dir(STATE_DIR);
+		writefile(tmp_in, doc);
+		let raw_tcn = read_cmd(sprintf("%s infer --train < '%s'", TCN_BIN, tmp_in));
+		if (raw_tcn != '') {
+			try { tcn_res = json(raw_tcn); } catch (e) {}
+		}
+	}
+
+	if (changed && access(APPLY_BIN, 'x'))
+		system([APPLY_BIN, 'apply']);
+
+	ensure_dir(STATE_DIR);
+	let tmp = STATUS_FILE + '.tmp';
+	writefile(tmp, sprintf('%J\n', {
+		ts: time(),
+		enabled: enabled,
+		tcn_enabled: tcn_en,
+		probe_ip: probe_ip,
+		services: services,
+		tcn: tcn_res
+	}));
+	rename(tmp, STATUS_FILE);
+
+	sleep(interval);
+}

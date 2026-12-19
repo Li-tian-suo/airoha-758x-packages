@@ -46,7 +46,7 @@
 #define AIROHA_PON_PHY_BASE             0x1faf0000UL /* Valid CSR allowlist: +0x100..+0x5ff & 10G ext */
 
 #define AIROHA_SCU_BASE                 0x1fb00000UL
-#define AIROHA_SCU_SYS_RST_REG          0x0040UL     /* NEVER write 0x80000001 from NPU FW! */
+#define AIROHA_SCU_SYS_RST_REG          0x0040UL     /* NEVER write the whitelist system-reset value from NPU FW */
 #define AIROHA_SCU_STEPPING_REG         0x005cUL     /* 0x1 = Pre-E2 stepping */
 #define AIROHA_SCU_CHIP_ID_REG          0x0064UL     /* fam = val >> 16 */
 #define AIROHA_SCU_WAN_CONF_REG         0x0070UL     /* WAN MAC mux selector */

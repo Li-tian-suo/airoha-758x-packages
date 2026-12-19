@@ -17,3 +17,12 @@ __pycache__/
 *.pyc
 *.swp
 .DS_Store
+*.ko
+*.mod
+*.mod.c
+*.cmd
+modules.order
+Module.symvers
+airoha-pon-control/airoha-oamd/airoha-oamd
+airoha-pon-control/airoha-soc-ctl/airoha-soc-ctl
+airoha-npu-firmware/tests/test_algo

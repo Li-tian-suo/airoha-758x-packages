@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// In-process rpcd ucode backend computing per-MAC live RX/TX bytes & rates from
+// ARP/ND neighbors + /proc/net/nf_conntrack accounting on Airoha AN7581.
+
+'use strict';
+
+import { popen, readfile } from 'fs';
+
+const CONNTRACK_PATH = '/proc/net/nf_conntrack';
+const ARP_PATH = '/proc/net/arp';
+const TTL_MS = 2500;
+
+let cache = null;
+let cache_at = -100000;
+let prev_at = 0;
+let prev_flows = {};
+let host_totals = {};
+let prev_totals = {};
+
+function now_ms() {
+	const t = clock(true);
+	return t[0] * 1000 + int(t[1] / 1000000);
+}
+
+function build_ip_mac_map() {
+	const map = {};
+	const macs = {};
+
+	const arp = readfile(ARP_PATH);
+	if (arp != null) {
+		for (let line in split(arp, '\n')) {
+			const m = match(line, /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)[ \t]+0x[0-9a-fA-F]+[ \t]+0x[0-9a-fA-F]+[ \t]+([0-9a-fA-F:]{17})/);
+			if (m && lc(m[2]) != '00:00:00:00:00:00') {
+				const mac = lc(m[2]);
+				map[m[1]] = mac;
+				macs[mac] = true;
+			}
+		}
+	}
+
+	const fd = popen('ip -6 neigh show 2>/dev/null', 'r');
+	if (fd) {
+		const raw = fd.read('all') || '';
+		fd.close();
+		for (let line in split(raw, '\n')) {
+			const m = match(line, /^([0-9a-fA-F:]+)[ \t]+dev[ \t]+[^ \t]+[ \t]+lladdr[ \t]+([0-9a-fA-F:]{17})/);
+			if (m && lc(m[2]) != '00:00:00:00:00:00') {
+				const mac = lc(m[2]);
+				map[lc(m[1])] = mac;
+				macs[mac] = true;
+			}
+		}
+	}
+
+	return { ip2mac: map, macs: macs };
+}
+
+function parse_conntrack_line(line) {
+	const m = match(line, /^(ipv4|ipv6)[ \t]+[0-9]+[ \t]+([^ \t]+)[ \t]+[0-9]+[ \t]+/);
+	if (!m)
+		return null;
+
+	const src1 = match(line, /src=([^ \t]+) dst=([^ \t]+) (sport=([0-9]+) dport=([0-9]+) )?.*bytes=([0-9]+) /);
+	if (!src1)
+		return null;
+
+	const rest_idx = index(line, 'bytes=' + src1[6]);
+	if (rest_idx < 0)
+		return null;
+	const tail = substr(line, rest_idx + length('bytes=' + src1[6]));
+	const src2 = match(tail, /src=([^ \t]+) dst=([^ \t]+) (sport=([0-9]+) dport=([0-9]+) )?.*bytes=([0-9]+)/);
+	if (!src2)
+		return null;
+
+	const s1 = lc(src1[1]), d1 = lc(src1[2]), b1 = +src1[6];
+	const s2 = lc(src2[1]), d2 = lc(src2[2]), b2 = +src2[6];
+	const key = m[2] + '|' + s1 + '|' + (src1[4] || '') + '|' + d1 + '|' + (src1[5] || '') + '|' + s2 + '|' + d2;
+	return { key: key, s1: s1, d1: d1, b1: b1, s2: s2, d2: d2, b2: b2 };
+}
+
+function collect() {
+	const ct_raw = readfile(CONNTRACK_PATH);
+	const nmap = build_ip_mac_map();
+	const now = now_ms();
+	const dt = prev_at > 0 ? (now - prev_at) / 1000.0 : 0;
+
+	if (ct_raw == null) {
+		return {
+			ts: int(now / 1000),
+			dt: 0,
+			mode: 'unavailable',
+			hosts: {}
+		};
+	}
+
+	const cur_flows = {};
+	for (let mac, _ in nmap.macs) {
+		if (!host_totals[mac])
+			host_totals[mac] = { rx: 0, tx: 0 };
+	}
+
+	for (let line in split(ct_raw, '\n')) {
+		if (!length(line) || index(line, 'bytes=') < 0)
+			continue;
+		const f = parse_conntrack_line(line);
+		if (!f)
+			continue;
+
+		const pf = prev_flows[f.key];
+		const d_b1 = pf ? (f.b1 >= pf.b1 ? f.b1 - pf.b1 : f.b1) : f.b1;
+		const d_b2 = pf ? (f.b2 >= pf.b2 ? f.b2 - pf.b2 : f.b2) : f.b2;
+		cur_flows[f.key] = { b1: f.b1, b2: f.b2 };
+
+		const mac_s1 = nmap.ip2mac[f.s1];
+		const mac_d1 = nmap.ip2mac[f.d1];
+		const mac_s2 = nmap.ip2mac[f.s2];
+		const mac_d2 = nmap.ip2mac[f.d2];
+
+		/* Avoid double counting purely local L2 hairpins if both ends are known */
+		if (mac_s1 && !mac_d1) {
+			if (!host_totals[mac_s1]) host_totals[mac_s1] = { rx: 0, tx: 0 };
+			host_totals[mac_s1].rx += d_b1; /* upload from host */
+		}
+		if (mac_d2 && !mac_s2) {
+			if (!host_totals[mac_d2]) host_totals[mac_d2] = { rx: 0, tx: 0 };
+			host_totals[mac_d2].tx += d_b2; /* download to host */
+		}
+		if (mac_d1 && !mac_s1) {
+			if (!host_totals[mac_d1]) host_totals[mac_d1] = { rx: 0, tx: 0 };
+			host_totals[mac_d1].tx += d_b1;
+		}
+		if (mac_s2 && !mac_d2) {
+			if (!host_totals[mac_s2]) host_totals[mac_s2] = { rx: 0, tx: 0 };
+			host_totals[mac_s2].rx += d_b2;
+		}
+	}
+
+	prev_flows = cur_flows;
+
+	const hosts = {};
+	for (let mac, tot in host_totals) {
+		const pt = prev_totals[mac];
+		let rx_rate = 0, tx_rate = 0;
+		if (pt && dt > 0) {
+			rx_rate = tot.rx >= pt.rx ? int((tot.rx - pt.rx) / dt) : 0;
+			tx_rate = tot.tx >= pt.tx ? int((tot.tx - pt.tx) / dt) : 0;
+		}
+		hosts[mac] = {
+			rx: tot.rx,
+			tx: tot.tx,
+			rx_rate: rx_rate,
+			tx_rate: tx_rate
+		};
+		prev_totals[mac] = { rx: tot.rx, tx: tot.tx };
+	}
+
+	prev_at = now;
+	return {
+		ts: int(now / 1000),
+		dt: dt,
+		mode: 'conntrack',
+		hosts: hosts
+	};
+}
+
+return {
+	'luci.airoha-client-stats': {
+		stats: {
+			call: function() {
+				const now = now_ms();
+				if (cache == null || now - cache_at >= TTL_MS) {
+					cache = collect();
+					cache_at = now;
+				}
+				return cache;
+			}
+		}
+	}
+};

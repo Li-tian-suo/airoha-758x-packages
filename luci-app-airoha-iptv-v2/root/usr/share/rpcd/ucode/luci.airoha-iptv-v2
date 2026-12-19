@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Airoha IPTV v2 LuCI rpcd/ucode backend.
+// Hardware multicast (IGMP snooping bridges), NPU M2U fusion centre and
+// shared forwarding-engine telemetry via the airoha-soc-ctl --json contract.
+
+'use strict';
+
+import { popen, access, readfile } from 'fs';
+import { cursor } from 'uci';
+
+const CLI_PATHS = [
+	'/usr/bin/airoha-soc-ctl',
+	'/usr/sbin/airoha-soc-ctl',
+	'/sbin/airoha-soc-ctl'
+];
+
+const ROLE_NAME_TO_ID = {
+	'off': 0, 'disabled': 0,
+	'supervisor': 1, 'control': 1,
+	'wfo-rx': 2, 'wifi-rx': 2, 'wi-fi-rx': 2, 'wed-rx': 2, 'wed-offload': 2,
+	'wfo-tx': 3, 'wifi-tx': 3, 'wi-fi-tx': 3, 'codel': 3,
+	'dba': 4, 'xpon-dba': 4, 'xpon-dba-oam': 4,
+	'tunnel': 5, 'tunnel-ipv6': 5,
+	'm2u': 6, 'iptv-m2u': 6, 'm2u-fq-codel': 6,
+	'sqm': 7, 'fq-codel': 7,
+	'tr471': 8, 'tr-471': 8
+};
+
+function cli_path() {
+	for (let p in CLI_PATHS)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
+function shq(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_cli(args) {
+	const cli = cli_path();
+
+	if (!cli)
+		return { ok: false, missing: true, error: 'airoha-soc-ctl is not installed' };
+
+	const argv = [shq(cli), '--json'];
+
+	for (let a in args)
+		push(argv, shq(a));
+
+	let fd = null, out = '', rc = null;
+
+	try {
+		fd = popen(join(' ', argv) + ' 2>&1', 'r');
+		if (!fd)
+			return { ok: false, error: 'failed to start airoha-soc-ctl' };
+		out = fd.read('all') ?? '';
+		rc = fd.close();
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to run airoha-soc-ctl' };
+	}
+
+	let data = null;
+
+	try {
+		data = json(out);
+	}
+	catch (e) {
+		data = null;
+	}
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false || rc != 0)
+			return {
+				ok: false,
+				error: '' + (data.error ?? sprintf('airoha-soc-ctl exited with status %d', rc))
+			};
+		return { ok: true, data: data };
+	}
+
+	if (rc != 0) {
+		const msg = trim(out);
+		return { ok: false, error: length(msg) ? msg : sprintf('airoha-soc-ctl exited with status %d', rc) };
+	}
+
+	return { ok: false, error: 'airoha-soc-ctl returned invalid JSON' };
+}
+
+function cli_result(data, extra) {
+	const out = {};
+
+	if (extra != null)
+		for (let k, v in extra)
+			out[k] = v;
+
+	if (type(data) == 'object' && data != null) {
+		if (data.ok === false)
+			return { ok: false, error: '' + (data.error ?? 'CLI reported failure') };
+		for (let k, v in data)
+			if (k != 'ok')
+				out[k] = v;
+	}
+
+	out.ok = true;
+	return out;
+}
+
+function as_string(v) {
+	if (v == null) return null;
+	if (type(v) == 'string') return length(v) ? v : null;
+	if (type(v) == 'int' || type(v) == 'double') return '' + v;
+	if (type(v) == 'bool') return v ? 'true' : 'false';
+	return null;
+}
+
+function as_number(v) {
+	if (v == null) return null;
+	if (type(v) == 'int' || type(v) == 'double') return v;
+	if (type(v) == 'string' && length(v) && match(v, /^-?[0-9]+(\.[0-9]+)?$/))
+		return +v;
+	return null;
+}
+
+function as_int(v) {
+	const n = as_number(v);
+	return n == null ? null : int(n);
+}
+
+function as_bool(v) {
+	if (v == null) return null;
+	if (type(v) == 'bool') return v;
+	if (type(v) == 'int' || type(v) == 'double') return v != 0;
+	if (type(v) == 'string') {
+		const s = lc(trim(v));
+		if (s == '1' || s == 'true' || s == 'yes' || s == 'on' || s == 'up' ||
+		    s == 'online' || s == 'enabled' || s == 'ok' || s == 'active' || s == 'ready')
+			return true;
+		if (s == '0' || s == 'false' || s == 'no' || s == 'off' || s == 'down' ||
+		    s == 'offline' || s == 'disabled' || s == 'error' || s == 'inactive')
+			return false;
+	}
+	return null;
+}
+
+function pick(obj, names) {
+	if (type(obj) != 'object' || obj == null) return null;
+	for (let k in names) {
+		const v = obj[k];
+		if (v != null) return v;
+	}
+	return null;
+}
+
+function array_of(data, names) {
+	if (type(data) == 'array') return data;
+	if (type(data) == 'object' && data != null) {
+		for (let k in names) {
+			const v = data[k];
+			if (type(v) == 'array') return v;
+		}
+	}
+	return null;
+}
+
+function normalize_ports(v) {
+	const out = [];
+
+	if (v == null)
+		return out;
+
+	if (type(v) == 'array') {
+		for (let p in v) {
+			const s = as_string(p);
+			if (s != null) push(out, s);
+		}
+		return out;
+	}
+
+	if (type(v) == 'string') {
+		for (let p in split(trim(v), /\s+/)) {
+			if (length(p)) push(out, p);
+		}
+	}
+
+	return out;
+}
+
+function norm_caps(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		chip: as_string(pick(data, ['chip_family', 'chip', 'chip_name', 'family'])),
+		revision: as_number(pick(data, ['chip_revision', 'revision', 'rev'])),
+		harts: as_number(pick(data, ['hart_count', 'harts', 'npu_harts'])),
+		ppe2: as_bool(pick(data, ['has_ppe2', 'ppe2_present', 'ppe2'])),
+		fttr_olt: as_bool(pick(data, ['has_fttr_olt', 'fttr_olt', 'fttr'])),
+		driver_abi: as_number(pick(data, ['driver_abi', 'abi', 'abi_version']))
+	};
+}
+
+function norm_role(v) {
+	if (v == null) return null;
+	const n = as_int(v);
+	if (n != null) return (n >= 0 && n <= 8) ? n : null;
+	const s = replace(lc(trim('' + v)), /[\s_]+/g, '-');
+	return (s in ROLE_NAME_TO_ID) ? ROLE_NAME_TO_ID[s] : null;
+}
+
+function sort_by_hart(list) {
+	for (let i = 1; i < length(list); i++) {
+		const item = list[i];
+		let j = i - 1;
+		while (j >= 0 && list[j].hart != null && item.hart != null && list[j].hart > item.hart) {
+			list[j + 1] = list[j];
+			j--;
+		}
+		list[j + 1] = item;
+	}
+	return list;
+}
+
+function norm_harts(data) {
+	const arr = array_of(data, ['harts', 'npu', 'records', 'items', 'entries']);
+	if (arr == null) return null;
+
+	const out = [];
+
+	for (let i, r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+
+		let hart = as_int(pick(r, ['hart', 'hart_id', 'core', 'core_id', 'id']));
+		if (hart == null) hart = i;
+
+		push(out, {
+			hart: hart,
+			role: norm_role(pick(r, ['role', 'role_id', 'role_name'])),
+			online: as_bool(pick(r, ['online', 'up', 'ready'])),
+			clock_on: as_bool(pick(r, ['clock_on', 'clock', 'powered', 'power_on'])),
+			heartbeat: as_number(pick(r, ['heartbeat', 'heartbeats', 'tick'])),
+			faults: as_number(pick(r, ['faults', 'fault_count', 'errors'])),
+			app: as_string(pick(r, ['app', 'app_name', 'plugin'])),
+			app_state: as_string(pick(r, ['app_state', 'state'])),
+			mailbox_timeouts: as_number(pick(r, ['mailbox_timeouts', 'mbox_timeouts', 'mbx_timeouts']))
+		});
+	}
+
+	return sort_by_hart(out);
+}
+
+function norm_counters(data) {
+	const arr = array_of(data, ['counters', 'ifc', 'records', 'items', 'entries']);
+	if (arr == null) return null;
+
+	const out = [];
+
+	for (let i, r in arr) {
+		if (type(r) != 'object' || r == null) continue;
+
+		let slot = as_int(pick(r, ['slot', 'id', 'index']));
+		if (slot == null) slot = i;
+		if (slot < 0 || slot > 63) continue;
+
+		push(out, {
+			slot: slot,
+			packets: as_number(pick(r, ['packets', 'pkts'])),
+			bytes: as_number(pick(r, ['bytes'])),
+			hits: as_number(pick(r, ['hits', 'hit'])),
+			active: as_bool(pick(r, ['active', 'enabled']))
+		});
+	}
+
+	return out;
+}
+
+function norm_fe(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		p2_iq_pcnt: as_number(pick(data, ['p2_iq_pcnt', 'p2_iq'])),
+		total_iq_pcnt: as_number(pick(data, ['total_iq_pcnt', 'total_iq'])),
+		gdma2_rx_ok: as_number(pick(data, ['gdma2_rx_ok', 'gdma2_rx_okcnt'])),
+		gdma2_rx_drop: as_number(pick(data, ['gdma2_rx_drop', 'gdma2_rx_ovdropcnt'])),
+		qdma0_free_dscp: as_number(pick(data, ['qdma0_free_dscp'])),
+		qdma1_free_dscp: as_number(pick(data, ['qdma1_free_dscp']))
+	};
+}
+
+function wrap_run(args, norm) {
+	const r = run_cli(args);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	let d = null;
+
+	try {
+		d = norm(r.data);
+	}
+	catch (e) {
+		d = null;
+	}
+
+	if (d == null)
+		return { ok: false, error: 'unexpected response from airoha-soc-ctl' };
+
+	return { ok: true, data: d };
+}
+
+function read_bridges() {
+	let ctx;
+
+	try {
+		ctx = cursor();
+	}
+	catch (e) {
+		return { ok: false, error: 'UCI is unavailable' };
+	}
+
+	try {
+		ctx.load('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'network configuration is unavailable' };
+	}
+
+	const out = [];
+
+	try {
+		ctx.foreach('network', null, function(s) {
+			if (s.type != 'bridge')
+				return;
+			const stype = s['.type'];
+			if (stype != 'device' && stype != 'interface')
+				return;
+
+			const section = as_string(s['.name']);
+			const name = (stype == 'device') ? (as_string(s.name) ?? section) : section;
+			if (name == null)
+				return;
+
+			push(out, {
+				name: name,
+				section: section,
+				kind: stype,
+				ports: normalize_ports(s.ports),
+				igmp_snooping: as_string(s.igmp_snooping)
+			});
+		});
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to read the network configuration' };
+	}
+
+	return { ok: true, data: out };
+}
+
+function read_msd_state() {
+	let cfg = { enabled: false, mode: 'off', iface: 'iptv', ip4table: 108, port: 4088, mcast_if: '', ring_kb: 1024, precache_kb: 256, fcc_addr: '' };
+	try {
+		const ctx = cursor();
+		if (ctx && ctx.load('airoha_iptv_v2')) {
+			const g = ctx.get_all('airoha_iptv_v2', 'global') || {};
+			const up = ctx.get_all('airoha_iptv_v2', 'uplink') || {};
+			const m = ctx.get_all('airoha_iptv_v2', 'msd') || {};
+			cfg.enabled = (g.enabled ?? '0') == '1' && (m.enabled ?? '0') == '1';
+			cfg.mode = '' + (g.mode ?? 'off');
+			cfg.iface = '' + (up.iface ?? 'iptv');
+			cfg.ip4table = as_int(up.ip4table) ?? 108;
+			cfg.port = as_int(m.port) ?? 4088;
+			cfg.mcast_if = '' + (m.mcast_if ?? '');
+			cfg.ring_kb = as_int(m.ring_kb) ?? 1024;
+			cfg.precache_kb = as_int(m.precache_kb) ?? 256;
+			cfg.fcc_addr = '' + (m.fcc_addr ?? '');
+		}
+	}
+	catch (e) {}
+
+	let status = null;
+	try {
+		const raw = readfile('/var/run/airoha-iptv-msd/status.json');
+		if (raw && length(trim(raw)))
+			status = json(raw);
+	}
+	catch (e) {
+		status = null;
+	}
+
+	let lease = null;
+	try {
+		const lraw = readfile('/var/run/airoha-iptv-v2/lease.env');
+		if (lraw != null) {
+			lease = {};
+			for (let line in split(lraw, '\n')) {
+				let eq = index(line, '=');
+				if (eq > 0)
+					lease[substr(line, 0, eq)] = substr(line, eq + 1);
+			}
+		}
+	}
+	catch (e) {}
+
+	return { config: cfg, runtime: status, lease: lease, binary: access('/usr/sbin/airoha-iptv-msd', 'x') ? true : false };
+}
+
+function set_msd_config(req) {
+	const enabled = (as_int(req.args?.enabled) ?? 0) != 0;
+	const mode = as_string(req.args?.mode) ?? (enabled ? 'msd' : 'off');
+	const port = as_int(req.args?.port) ?? 4088;
+	const iface = as_string(req.args?.iface) ?? 'iptv';
+	const ring_kb = as_int(req.args?.ring_kb) ?? 1024;
+	const precache_kb = as_int(req.args?.precache_kb) ?? 256;
+	const fcc_addr = as_string(req.args?.fcc_addr) ?? '';
+
+	if (port < 1024 || port > 65535)
+		return { ok: false, error: 'port must be between 1024 and 65535' };
+	if (!match(iface, /^[A-Za-z0-9_.-]{1,15}$/))
+		return { ok: false, error: 'invalid IPTV interface name' };
+	if (ring_kb < 256 || ring_kb > 32768)
+		return { ok: false, error: 'ring_kb must be between 256 and 32768' };
+	if (fcc_addr != '' && !match(fcc_addr, /^[0-9.]+:[0-9]+$/))
+		return { ok: false, error: 'fcc_addr must be ip:port or empty' };
+
+	let ctx;
+	try {
+		ctx = cursor();
+		ctx.load('airoha_iptv_v2');
+		ctx.set('airoha_iptv_v2', 'global', 'global');
+		ctx.set('airoha_iptv_v2', 'global', 'enabled', enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'global', 'mode', mode);
+		ctx.set('airoha_iptv_v2', 'uplink', 'uplink');
+		ctx.set('airoha_iptv_v2', 'uplink', 'iface', iface);
+		ctx.set('airoha_iptv_v2', 'msd', 'msd');
+		ctx.set('airoha_iptv_v2', 'msd', 'enabled', enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'msd', 'port', '' + port);
+		ctx.set('airoha_iptv_v2', 'msd', 'ring_kb', '' + ring_kb);
+		ctx.set('airoha_iptv_v2', 'msd', 'precache_kb', '' + precache_kb);
+		ctx.set('airoha_iptv_v2', 'msd', 'fcc_addr', fcc_addr);
+		ctx.commit('airoha_iptv_v2');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to save airoha_iptv_v2 configuration' };
+	}
+
+	if (access('/etc/init.d/airoha-iptv-v2', 'x'))
+		system(['/etc/init.d/airoha-iptv-v2', enabled ? 'reload' : 'stop']);
+
+	return { ok: true, enabled: enabled, port: port };
+}
+
+function overview() {
+	const res = { cli: cli_path(), msd: read_msd_state(), has_npu: false };
+
+	res.bridges = read_bridges();
+
+	if (!res.cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	res.caps = wrap_run(['caps'], norm_caps);
+	res.has_npu = (res.caps.ok && res.caps.data != null && (res.caps.data.harts ?? 0) > 0);
+
+	const hr = run_cli(['npu', 'status']);
+
+	if (!hr.ok) {
+		res.ready_magic = null;
+		res.harts = { ok: false, error: hr.error };
+	}
+	else {
+		res.ready_magic = as_number(hr.data.ready_magic);
+		let list = null;
+		try {
+			list = norm_harts(hr.data);
+		}
+		catch (e) {
+			list = null;
+		}
+		res.harts = list == null
+			? { ok: true, data: null }
+			: { ok: true, data: list };
+	}
+
+	res.ifc = wrap_run(['ifc', 'counters'], norm_counters);
+	res.fe = wrap_run(['fe', 'status'], norm_fe);
+
+	return res;
+}
+
+function set_igmp(req) {
+	const bridge = as_string(req.args?.bridge);
+	const enabled = as_int(req.args?.enabled);
+
+	if (bridge == null || length(bridge) > 64)
+		return { ok: false, error: 'bridge name is required' };
+	if (enabled == null || (enabled != 0 && enabled != 1))
+		return { ok: false, error: 'enabled must be 0 or 1' };
+
+	let ctx;
+
+	try {
+		ctx = cursor();
+		ctx.load('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'network configuration is unavailable' };
+	}
+
+	let target = null;
+
+	try {
+		ctx.foreach('network', null, function(s) {
+			if (target != null || s.type != 'bridge')
+				return false;
+			const stype = s['.type'];
+			if (stype != 'device' && stype != 'interface')
+				return;
+			const section = as_string(s['.name']);
+			const name = (stype == 'device') ? (as_string(s.name) ?? section) : section;
+			if (section == bridge || name == bridge)
+				target = section;
+		});
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to read the network configuration' };
+	}
+
+	if (target == null)
+		return { ok: false, error: 'bridge not found in /etc/config/network' };
+
+	try {
+		ctx.set('network', target, 'igmp_snooping', enabled ? '1' : '0');
+		ctx.commit('network');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to update the network configuration' };
+	}
+
+	const out = { ok: true, bridge: bridge, section: target, enabled: enabled ? true : false };
+	let warning = null;
+
+	try {
+		const fd = popen('ubus call network reload >/dev/null 2>&1', 'r');
+		if (fd) {
+			const rc = fd.close();
+			if (rc != 0)
+				warning = sprintf('network reload exited with status %d', rc);
+		}
+	}
+	catch (e) {
+		warning = 'network reload failed';
+	}
+
+	if (warning != null)
+		out.warning = warning;
+
+	return out;
+}
+
+function persist_role(hart, role) {
+	try {
+		const u = cursor();
+		u.load('airoha_npu');
+		const sec = 'hart' + hart;
+		u.set('airoha_npu', sec, 'hart_role');
+		u.set('airoha_npu', sec, 'hart', '' + hart);
+		u.set('airoha_npu', sec, 'role', '' + role);
+		u.commit('airoha_npu');
+	}
+	catch (e) {}
+}
+
+function set_role(req) {
+	const hart = as_int(req.args?.hart);
+	const role = as_int(req.args?.role);
+
+	if (hart == null || hart < 0 || hart > 7)
+		return { ok: false, error: 'hart must be an integer between 0 and 7' };
+	// IPTV v2 only controls IPTV M2U (6) or Off (0); arbitrary roles/Wi-Fi belong to luci-app-airoha-npu (U6).
+	if (role != 0 && role != 6)
+		return { ok: false, error: 'IPTV v2 only permits role 0 (Off) or 6 (IPTV M2U)' };
+
+	const r = run_cli(['npu', 'set-role', '' + hart, '' + role]);
+
+	if (!r.ok)
+		return { ok: false, error: r.error };
+
+	persist_role(hart, role);
+	return cli_result(r.data, { hart: hart, role: role });
+}
+
+return {
+	'luci.airoha-iptv-v2': {
+		overview: {
+			call: overview
+		},
+		setIgmpSnooping: {
+			args: { bridge: '', enabled: 0 },
+			call: set_igmp
+		},
+		setRole: {
+			args: { hart: 0, role: 0 },
+			call: set_role
+		},
+		setMsdConfig: {
+			args: { enabled: 0, mode: 'msd', port: 4088, iface: 'iptv', ring_kb: 1024, precache_kb: 256, fcc_addr: '' },
+			call: set_msd_config
+		}
+	}
+};

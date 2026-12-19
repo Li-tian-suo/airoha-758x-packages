@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Persisted configuration for Airoha IPTV v2 (msd/FCC/RTSP hub & Opt 121 table).
+
+config global 'global'
+	option enabled '0'
+	option mode 'off'
+
+config uplink 'uplink'
+	option mode 'off'
+	option iface 'iptv'
+	option ip4table '108'
+	option sync_opt121_main '1'
+
+config msd 'msd'
+	option enabled '0'
+	option bind_ip '0.0.0.0'
+	option port '4088'
+	option mcast_if ''
+	option ring_kb '1024'
+	option precache_kb '256'
+	option rejoin_sec '60'
+	option fcc_addr ''
+
+config m2u 'm2u'
+	option enabled '0'
+	option ifname ''
+	option rejoin_sec '60'
