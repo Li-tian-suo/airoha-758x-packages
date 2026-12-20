@@ -1,0 +1,35 @@
+{
+	"luci-app-airoha-iptv": {
+		"description": "Grant access to Airoha IPTV multicast, unicast proxy, and M2U offload",
+		"read": {
+			"ubus": {
+				"luci.airoha-iptv": [
+					"overview"
+				]
+			},
+			"uci": [
+				"network",
+				"airoha_iptv",
+				"omcproxy"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-iptv": [
+					"setIgmpSnooping",
+					"setRole",
+					"setMsdConfig",
+					"setFusionConfig",
+					"setProxyConfig",
+					"setM2uConfig",
+					"savePlaylist"
+				]
+			},
+			"uci": [
+				"network",
+				"airoha_iptv",
+				"omcproxy"
+			]
+		}
+	}
+}

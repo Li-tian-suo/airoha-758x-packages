@@ -9,7 +9,7 @@ LUCI_DESCRIPTION:=Lightweight, standalone LuCI plugin for configuring \
   hardware flowtable zone bindings (required by airoha_ppe_offload), \
   IPTV hardware multicast (IGMP snooping), LAN lockout protection, snapshot \
   rollback, and live PPE bridge flow diagnostics.
-LUCI_DEPENDS:=@TARGET_airoha +luci-base +rpcd-mod-ucode \
+LUCI_DEPENDS:=@TARGET_airoha +luci-base +luci-lib-airoha-ui +rpcd-mod-ucode \
   +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus
 LUCI_PKGARCH:=all
 PKG_VERSION:=1.0.0

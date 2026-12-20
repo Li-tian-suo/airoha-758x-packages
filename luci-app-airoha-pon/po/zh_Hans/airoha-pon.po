@@ -2,8 +2,8 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-airoha-pon\n"
-"POT-Creation-Date: 2026-12-17 21:00+0800\n"
-"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"POT-Creation-Date: 2026-12-20 13:30+0800\n"
+"PO-Revision-Date: 2026-12-20 13:30+0800\n"
 "Last-Translator: Airoha Open SoC Enablement Stack\n"
 "Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
@@ -12,239 +12,1322 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "10G-EPON asymmetric"
+msgid "%d / %d slots shown"
+msgstr "显示 %d / %d 个槽位"
+
+msgid "%d OPP steps · %d governors"
+msgstr "%d 个频率档位 · %d 个策略"
+
+msgid "10G-EPON Asym"
 msgstr "10G-EPON 非对称"
 
-msgid "10G-EPON symmetric"
+msgid "10G-EPON Asymmetric (10G / 1.25G)"
+msgstr "10G-EPON 非对称（10G / 1.25G）"
+
+msgid "10G-EPON Sym"
 msgstr "10G-EPON 对称"
 
-msgid "Airoha PON"
-msgstr "Airoha PON 光猫"
+msgid "10G-EPON Symmetric (10G / 10G)"
+msgstr "10G-EPON 对称（10G / 10G）"
+
+msgid "16 hexadecimal digits for ITU-T GPON/XG-PON/XGS-PON activation. Leave blank to keep default."
+msgstr "用于 ITU-T GPON/XG-PON/XGS-PON 注册的 16 位十六进制序列号，留空则保持默认值。"
+
+msgid "1fb70000.crypto"
+msgstr "1fb70000.crypto"
+
+msgid "A2h optical telemetry"
+msgstr "A2h 光模块遥测"
+
+msgid "Absent"
+msgstr "缺失"
+
+msgid "Activated · O5 Operational"
+msgstr "已激活 · O5 运行中"
+
+msgid "Active"
+msgstr "活动"
+
+msgid "Active Governor"
+msgstr "当前策略"
+
+msgid "Active PON Identity"
+msgstr "当前 PON 身份"
+
+msgid "Active Protocol"
+msgstr "当前协议"
+
+msgid "Active profile"
+msgstr "当前模板"
+
+msgid "Active range: %s – %s MHz · Shared policy domain: %s"
+msgstr "生效范围：%s – %s MHz · 共享策略域：%s"
+
+msgid "Advanced"
+msgstr "高级"
+
+msgid "All"
+msgstr "全部"
+
+msgid "Allowed"
+msgstr "可用"
+
+msgid "Applied"
+msgstr "已应用"
+
+msgid "Applies to EPON 1G and 10G-EPON modes. Stored in /etc/config/airoha-oamd."
+msgstr "适用于 EPON 1G 和 10G-EPON 模式，保存在 /etc/config/airoha-oamd。"
 
 msgid "Apply mode"
 msgstr "应用模式"
 
-msgid "Applying…"
-msgstr "正在应用…"
+msgid "Applying"
+msgstr "正在应用"
 
-msgid "Authentication details are unavailable"
-msgstr "认证信息不可用"
+msgid "Authentication metadata unavailable"
+msgstr "认证元数据不可用"
+
+msgid "Authentication password (up to 64 bytes). Stored locally in /etc/config/airoha-xpon."
+msgstr "认证密码（最多 64 字节），保存在本地 /etc/config/airoha-xpon。"
 
 msgid "Authentication saved"
 msgstr "认证信息已保存"
 
+msgid "Awaiting Activation"
+msgstr "等待激活"
+
+msgid "Awaiting driver state"
+msgstr "等待驱动状态"
+
+msgid "Awaiting initial link state reading."
+msgstr "等待首次链路状态读取。"
+
+msgid "Awaiting initial read"
+msgstr "等待首次读取"
+
+msgid "Awaiting read"
+msgstr "等待读取"
+
+msgid "BOSA Frontend"
+msgstr "BOSA 光前端"
+
+msgid "BOSA Optical Telemetry"
+msgstr "BOSA 光模块遥测"
+
+msgid "BOSA Vendor"
+msgstr "BOSA 厂商"
+
+msgid "BOSA optical telemetry unavailable."
+msgstr "BOSA 光模块遥测不可用。"
+
+msgid "BOSA vendor"
+msgstr "BOSA 厂商"
+
+msgid "Back to Status"
+msgstr "返回状态页"
+
+msgid "Bias"
+msgstr "偏置"
+
 msgid "Bias current"
 msgstr "偏置电流"
 
-msgid "Clear event log"
-msgstr "清空事件记录"
+msgid "Bias unavailable"
+msgstr "偏置电流不可用"
 
-msgid "Configured LOID"
-msgstr "已配置的 LOID"
+msgid "Board ID"
+msgstr "板型 ID"
+
+msgid "Board MAC Addresses"
+msgstr "主板 MAC 地址"
+
+msgid "Board hwmon Sensors"
+msgstr "主板 hwmon 传感器"
+
+msgid "Boot persistence"
+msgstr "开机持久化"
+
+msgid "Boot policy active"
+msgstr "开机策略生效中"
+
+msgid "CLI missing"
+msgstr "缺少 CLI"
+
+msgid "CLI ready"
+msgstr "CLI 就绪"
+
+msgid "CPU Frequency"
+msgstr "CPU 频率"
+
+msgid "CTC 111111 or Huawei bc:61:4e."
+msgstr "CTC 111111 或华为 bc:61:4e。"
+
+msgid "CTC default"
+msgstr "CTC 默认"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Capped"
+msgstr "已限制"
+
+msgid "Carrier Recovery Counters"
+msgstr "链路恢复计数"
+
+msgid "Channel"
+msgstr "通道"
+
+msgid "Chip"
+msgstr "芯片"
+
+msgid "Chipset"
+msgstr "芯片平台"
+
+msgid "Clean"
+msgstr "正常"
+
+msgid "Clear"
+msgstr "清空"
+
+msgid "Configure"
+msgstr "配置"
+
+msgid "Configure Line & Auth"
+msgstr "配置线路与认证"
+
+msgid "Configure WAN Interface"
+msgstr "配置 WAN 接口"
+
+msgid "Configure xPON protocol, laser safety interlock, ISP credentials, and EPON OAM interoperability."
+msgstr "配置 xPON 协议、激光安全联锁、运营商认证及 EPON OAM 互通参数。"
+
+msgid "Configured"
+msgstr "已配置"
+
+msgid "Configured WAN Device"
+msgstr "已配置的 WAN 设备"
+
+msgid "Connected"
+msgstr "已连接"
+
+msgid "Control backend unreachable"
+msgstr "控制后端不可达"
+
+msgid "Control characters are not allowed."
+msgstr "不允许包含控制字符。"
+
+msgid "Current"
+msgstr "当前"
+
+msgid "Current Frequency"
+msgstr "当前频率"
+
+msgid "DRAM"
+msgstr "DRAM"
 
 msgid "DRAM entries"
 msgstr "DRAM 表项"
 
+msgid "Decrypt operations"
+msgstr "解密操作"
+
+msgid "Default"
+msgstr "默认"
+
+msgid "Default is enabled (1, transmitter shut off) for laser safety. Uncheck only after verifying proper fiber termination."
+msgstr "默认勾选（1，关闭光发射机）以确保激光安全，请在确认光纤接妥后再取消勾选。"
+
+msgid "Device Info"
+msgstr "设备信息"
+
+msgid "Diagnostic Tools"
+msgstr "诊断工具"
+
+msgid "Diagnostics"
+msgstr "诊断"
+
 msgid "Disable TX"
 msgstr "关闭发射"
+
+msgid "Disable TX laser"
+msgstr "关闭光发射机"
 
 msgid "Disable the optical transmitter now?"
 msgstr "现在关闭光发射机吗？"
 
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Disabled (kernel default)"
+msgstr "已禁用（内核默认）"
+
+msgid "Disconnected"
+msgstr "未连接"
+
+msgid "Discovery"
+msgstr "发现中"
+
 msgid "Down"
 msgstr "断开"
+
+msgid "Download Snapshot"
+msgstr "下载快照"
+
+msgid "Driver & Protocol State"
+msgstr "驱动与协议状态"
+
+msgid "Driver capability list unavailable"
+msgstr "驱动未提供能力列表"
+
+msgid "Driver has not returned a valid line state yet."
+msgstr "驱动尚未返回有效链路状态。"
+
+msgid "Dropped RX / TX"
+msgstr "丢弃 接收 / 发送"
+
+msgid "Dynamic"
+msgstr "动态"
+
+msgid "E-Stop"
+msgstr "急停"
+
+msgid "EIP-93"
+msgstr "EIP-93"
+
+msgid "EIP-93 Hardware Crypto"
+msgstr "EIP-93 硬件加解密"
+
+msgid "EIP-93 crypto, thermal zones, hwmon, FE/PCS/BOSA telemetry, and recovery counters"
+msgstr "EIP-93 加解密、温度分区、hwmon、FE/PCS/BOSA 遥测与恢复计数器"
+
+msgid "EIP-93 sysfs node not present on this platform."
+msgstr "当前平台未检测到 EIP-93 sysfs 节点。"
 
 msgid "EPON 1G"
 msgstr "EPON 千兆"
 
-msgid "Enable TX"
-msgstr "开启发射"
+msgid "EPON 1G (1.25G / 1.25G)"
+msgstr "EPON 千兆（1.25G / 1.25G）"
 
-msgid "Enable the optical transmitter now?"
-msgstr "现在开启光发射机吗？"
+msgid "EPON OAM Interop"
+msgstr "EPON OAM 互通"
+
+msgid "EPON OAM Interop (airoha-oamd)"
+msgstr "EPON OAM 互通（airoha-oamd）"
+
+msgid "EPON OAMD OUI"
+msgstr "EPON OAMD OUI"
+
+msgid "EPON does not use ITU-T SN. Line credentials can be configured under Line & Authentication."
+msgstr "EPON 不使用 ITU-T 序列号，线路认证可在“线路与认证”页面配置。"
+
+msgid "EPON recovery"
+msgstr "EPON 恢复"
+
+msgid "EPON reopens"
+msgstr "EPON 重开"
+
+msgid "EPON strikes"
+msgstr "EPON 失败计数"
+
+msgid "Edit OMCI Identity Overrides"
+msgstr "编辑 OMCI 身份覆盖"
+
+msgid "Edit Override"
+msgstr "编辑覆盖"
+
+msgid "Emitting"
+msgstr "发射中"
+
+msgid "Enable TX laser"
+msgstr "开启光发射机"
+
+msgid "Enable airoha-oamd (EPON CTC OAM daemon)"
+msgstr "启用 airoha-oamd（EPON CTC OAM 守护进程）"
+
+msgid "Enable the optical transmitter laser now? Verify fiber termination before proceeding."
+msgstr "现在开启光发射激光吗？操作前请确认光纤连接正常。"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Enabled (persist on boot)"
+msgstr "已启用（开机保留）"
+
+msgid "Encrypt operations"
+msgstr "加密操作"
+
+msgid "Enter only the parameters required by your ISP. Leave optional fields blank to preserve board defaults."
+msgstr "仅填写运营商要求的参数，选填项留空以保持板级默认值。"
+
+msgid "Equipment ID"
+msgstr "设备型号 ID"
+
+msgid "Equipment ID max 20 characters"
+msgstr "设备型号 ID 最多 20 个字符"
+
+msgid "Events"
+msgstr "有事件"
+
+msgid "Excludes passwords, LOID, and factory secrets."
+msgstr "不包含密码、LOID 及出厂密钥。"
+
+msgid "Export JSON"
+msgstr "导出 JSON"
+
+msgid "Factory / Live Auth"
+msgstr "出厂 / 运行认证值"
+
+msgid "Factory /etc/board.json and live xPON auth vs /etc/airoha/omci-identity.conf"
+msgstr "出厂 /etc/board.json、运行 xPON 认证与 /etc/airoha/omci-identity.conf 对比"
+
+msgid "Factory Identity"
+msgstr "出厂身份"
+
+msgid "Factory board metadata, live xPON auth values, and non-secret OMCI overrides"
+msgstr "出厂主板元数据、实时 xPON 认证值及非敏感 OMCI 覆盖项"
+
+msgid "Factory vs Live vs Override"
+msgstr "出厂 / 运行 / 覆盖对比"
+
+msgid "Fail"
+msgstr "失败"
+
+msgid "Failed"
+msgstr "失败"
+
+msgid "Failed to load identity information."
+msgstr "加载身份信息失败。"
+
+msgid "Failed to read hardware identity data."
+msgstr "读取硬件身份信息失败。"
+
+msgid "Failed to read live ONU status. Retrying automatically every 5 seconds."
+msgstr "读取实时 ONU 状态失败，将每 5 秒自动重试。"
+
+msgid "Field"
+msgstr "字段"
+
+msgid "File: %s. Leave fields empty to use defaults. Password entries are preserved untouched and never shown."
+msgstr "文件：%s。留空表示使用默认值，已有密码条目原样保留且不回显。"
+
+msgid "Firewall"
+msgstr "防火墙"
+
+msgid "Firmware"
+msgstr "固件版本"
+
+msgid "Firmware info unavailable"
+msgstr "固件信息不可用"
+
+msgid "Fixed speed (userspace)"
+msgstr "固定频率（userspace）"
+
+msgid "Flow Offload Off"
+msgstr "流卸载关闭"
+
+msgid "Flow Offload On"
+msgstr "流卸载开启"
+
+msgid "Frame Engine (FE)"
+msgstr "帧引擎（FE）"
+
+msgid "From A2h DDMI"
+msgstr "来自 A2h DDMI"
+
+msgid "From active driver mode"
+msgstr "来自当前驱动模式"
+
+msgid "Frontend resets"
+msgstr "光前端复位"
 
 msgid "GEM / LLID"
-msgstr "GEM / LLID 标识"
+msgstr "GEM / LLID"
 
 msgid "GPON"
-msgstr "GPON 千兆"
+msgstr "GPON"
 
-msgid "Initial state"
-msgstr "初始状态"
+msgid "GPON (2.5G / 1.25G)"
+msgstr "GPON（2.5G / 1.25G）"
+
+msgid "Governor"
+msgstr "调频策略"
+
+msgid "Governor and Ceiling Policy"
+msgstr "调频策略与上限控制"
+
+msgid "HW Offload Off"
+msgstr "硬件卸载关闭"
+
+msgid "HW Offload On"
+msgstr "硬件卸载开启"
+
+msgid "Hardware Crypto"
+msgstr "硬件加解密"
+
+msgid "Hardware Diagnostics"
+msgstr "硬件诊断"
+
+msgid "Hardware Identity"
+msgstr "硬件身份"
+
+msgid "Hardware Offload"
+msgstr "硬件卸载"
+
+msgid "Hardware calibration active"
+msgstr "硬件校准已生效"
+
+msgid "Hardware ceiling"
+msgstr "硬件上限"
+
+msgid "Hardware maximum"
+msgstr "硬件最大值"
+
+msgid "Hardware minimum"
+msgstr "硬件最小值"
+
+msgid "ISP Authentication"
+msgstr "运营商认证"
+
+msgid "ITU-T G.984/G.987 O1-O7 and EPON registration pipeline"
+msgstr "ITU-T G.984/G.987 O1-O7 与 EPON 注册状态链"
+
+msgid "Inactive"
+msgstr "未激活"
+
+msgid "Incoming optical power is below detection threshold. Check the fiber and uplink."
+msgstr "接收光功率低于检测门限，请检查光纤与上行链路。"
+
+msgid "Initial"
+msgstr "初始"
+
+msgid "Integer between 0 and 4294967295 for XG-PON/XGS-PON activation."
+msgstr "用于 XG-PON/XGS-PON 注册的整数（0 至 4294967295）。"
+
+msgid "Interface"
+msgstr "接口"
+
+msgid "Interfaces"
+msgstr "接口"
+
+msgid "KAT Fail"
+msgstr "KAT 失败"
+
+msgid "KAT Failed"
+msgstr "KAT 失败"
+
+msgid "KAT Pass"
+msgstr "KAT 通过"
+
+msgid "KAT Passed"
+msgstr "KAT 通过"
+
+msgid "Keep Optical Transmitter Disabled (Laser Safety Interlock)"
+msgstr "保持光发射机关闭（激光安全联锁）"
+
+msgid "Kernel default"
+msgstr "内核默认"
+
+msgid "Key rotate"
+msgstr "密钥轮换"
+
+msgid "LAN MAC"
+msgstr "LAN MAC"
 
 msgid "LOID"
-msgstr "LOID（逻辑标识）"
+msgstr "LOID"
 
-msgid "LOID must be 1 to 64 characters."
-msgstr "LOID 长度必须为 1 到 64 个字符。"
+msgid "LOID Padding"
+msgstr "LOID 填充"
 
-msgid "Leave the password field empty to keep the currently configured password. The configured password is never read back into the browser."
-msgstr "密码留空表示保持当前已配置的密码。已配置的密码不会回读到浏览器。"
+msgid "LOID Password"
+msgstr "LOID 密码"
 
-msgid "Line events"
-msgstr "线路事件"
+msgid "LOID must be 1 to 64 characters"
+msgstr "LOID 长度须为 1 至 64 个字符"
 
-msgid "Line mode applied"
-msgstr "线路模式已应用"
+msgid "LOID padding"
+msgstr "LOID 填充方式"
 
-msgid "Line protocol mode"
-msgstr "线路协议模式"
+msgid "LOS / Low RX"
+msgstr "LOS / 低光功率"
 
-msgid "Line state"
+msgid "Laser Interlock"
+msgstr "激光联锁"
+
+msgid "Laser TX Shut Off"
+msgstr "激光发射已关闭"
+
+msgid "Laser TX off"
+msgstr "激光发射已关"
+
+msgid "Laser TX on"
+msgstr "激光发射已开"
+
+msgid "Laser idle"
+msgstr "激光待机"
+
+msgid "Laser interlock state"
+msgstr "激光联锁状态"
+
+msgid "Laser remains disabled by default until explicitly enabled."
+msgstr "激光默认保持关闭，需手动确认后开启。"
+
+msgid "Leave empty for OLT-provisioned default"
+msgstr "留空使用 OLT 下发默认值"
+
+msgid "Leave empty to preserve existing password."
+msgstr "留空以保留当前密码。"
+
+msgid "Left"
+msgstr "左填充"
+
+msgid "Line & Authentication"
+msgstr "线路与认证"
+
+msgid "Line Authentication"
+msgstr "线路认证"
+
+msgid "Line Configuration"
+msgstr "线路配置"
+
+msgid "Line Mode"
+msgstr "线路模式"
+
+msgid "Line Protocol"
+msgstr "线路协议"
+
+msgid "Line State"
 msgstr "线路状态"
 
-msgid "Line state became unavailable"
-msgstr "线路状态变为不可用"
+msgid "Line protocol is set to Off. Configure under Line & Authentication."
+msgstr "线路协议当前为关闭，请在“线路与认证”中配置。"
 
-msgid "Mode"
-msgstr "模式"
+msgid "Line registration does not guarantee Internet reachability; verify WAN status below."
+msgstr "线路注册成功不代表公网可达，请在下方确认 WAN 接口状态。"
 
-msgid "Mode change failed"
-msgstr "模式切换失败"
+msgid "Line state unavailable"
+msgstr "线路状态不可用"
 
-msgid "Network device"
-msgstr "网络设备"
+msgid "Line unavailable"
+msgstr "线路不可用"
 
-msgid "No T-CONTs reported by the SoC control CLI."
-msgstr "SoC 控制 CLI 未报告任何 T-CONT。"
+msgid "Link"
+msgstr "链路"
 
-msgid "No line state transitions observed during this session."
-msgstr "本次会话期间未观察到线路状态切换。"
+msgid "Link Down"
+msgstr "链路断开"
+
+msgid "Live CPU Frequency"
+msgstr "实时 CPU 频率"
+
+msgid "Live Optical Link"
+msgstr "实时光链路"
+
+msgid "Live SoC Temperature"
+msgstr "实时 SoC 温度"
+
+msgid "Logical ONU identifier (up to 64 bytes)."
+msgstr "逻辑 ONU 标识符（最多 64 字节）。"
+
+msgid "MAC"
+msgstr "MAC"
+
+msgid "MAC address"
+msgstr "MAC 地址"
+
+msgid "MTU"
+msgstr "MTU"
+
+msgid "Managed by kernel default"
+msgstr "由内核默认管理"
+
+msgid "Match"
+msgstr "一致"
+
+msgid "Max frequency ceiling"
+msgstr "最高频率上限"
+
+msgid "Maximum %d bytes."
+msgstr "最多 %d 字节。"
+
+msgid "Maximum 20 printable characters."
+msgstr "最多 20 个可打印字符。"
+
+msgid "Min frequency"
+msgstr "最低频率"
+
+msgid "Min – Max"
+msgstr "最小 – 最大"
+
+msgid "Min – Max Range"
+msgstr "最小 – 最大范围"
+
+msgid "Mode applied"
+msgstr "模式已应用"
+
+msgid "Mode capability list unavailable from driver; hardware checks apply on commit."
+msgstr "驱动未返回模式能力列表，提交时由硬件校验。"
+
+msgid "Mode unsupported by optical frontend"
+msgstr "光前端不支持该模式"
+
+msgid "Model"
+msgstr "型号"
+
+msgid "Module Temperature"
+msgstr "模块温度"
+
+msgid "Module thermal"
+msgstr "模块热状态"
+
+msgid "MultiWAN"
+msgstr "多线拨号"
+
+msgid "NUL padding side for EPON auth payloads."
+msgstr "EPON 认证报文的 NUL 填充方向。"
+
+msgid "Negotiating link parameters with the upstream OLT."
+msgstr "正在与上行 OLT 协商链路参数。"
+
+msgid "No A2h reading"
+msgstr "无 A2h 读数"
+
+msgid "No LOS"
+msgstr "无光丢失"
+
+msgid "No PPE summary"
+msgstr "无 PPE 概览"
+
+msgid "No T-CONT entries reported."
+msgstr "未报告 T-CONT 表项。"
+
+msgid "No active T-CONT or GEM entries."
+msgstr "当前无活动的 T-CONT 或 GEM 表项。"
+
+msgid "No active optical session established."
+msgstr "尚未建立有效光链路会话。"
+
+msgid "No active service interfaces found."
+msgstr "未检测到活动业务接口。"
+
+msgid "No board MAC addresses reported."
+msgstr "未报告主板 MAC 地址。"
+
+msgid "No data"
+msgstr "无数据"
+
+msgid "No hwmon sensor inputs reported."
+msgstr "未报告 hwmon 传感器输入。"
+
+msgid "No link"
+msgstr "无链路"
+
+msgid "No physical Ethernet or PON interfaces detected."
+msgstr "未检测到物理以太网或 PON 接口。"
+
+msgid "No recovery_status"
+msgstr "无 recovery_status"
+
+msgid "No scaling_available_frequencies reported."
+msgstr "未报告可用频率列表。"
+
+msgid "No state transitions observed in this session."
+msgstr "本次会话未观察到状态切换。"
+
+msgid "No thermal zones reported."
+msgstr "未报告温度分区。"
+
+msgid "No xPON interface (pon0) is active on this board profile."
+msgstr "当前板型未启用 xPON 接口（pon0）。"
+
+msgid "Node not present"
+msgstr "节点不存在"
+
+msgid "Non-Secret Diagnostics Snapshot"
+msgstr "非敏感诊断快照"
+
+msgid "Not locked"
+msgstr "未锁定"
+
+msgid "Not provided"
+msgstr "未提供"
+
+msgid "Not set"
+msgstr "未设置"
+
+msgid "OAM settings saved"
+msgstr "OAM 设置已保存"
+
+msgid "OLT-Provisioned T-CONT & GEM Channels"
+msgstr "OLT 下发的 T-CONT 与 GEM 通道"
+
+msgid "OMCI GEM Port Override"
+msgstr "OMCI GEM 端口覆盖"
+
+msgid "OMCI Override"
+msgstr "OMCI 覆盖值"
+
+msgid "OMCI Profile"
+msgstr "OMCI 模板"
+
+msgid "OMCI Profile Summary"
+msgstr "OMCI 模板摘要"
+
+msgid "OMCI active"
+msgstr "OMCI 运行中"
+
+msgid "OMCI daemon"
+msgstr "OMCI 守护进程"
+
+msgid "OMCI disabled"
+msgstr "OMCI 已禁用"
+
+msgid "OMCI identity overrides saved (mode 0600). Existing password entries preserved."
+msgstr "OMCI 身份覆盖已保存（权限 0600），原有密码条目已保留。"
+
+msgid "OMCI profile unavailable."
+msgstr "OMCI 模板不可用。"
+
+msgid "ONU"
+msgstr "ONU"
+
+msgid "ONU Optical Overview"
+msgstr "ONU 光口概览"
+
+msgid "ONU Serial (Hex)"
+msgstr "ONU 序列号（HEX）"
+
+msgid "ONU Serial Number (16 Hex)"
+msgstr "ONU 序列号（16 位 HEX）"
+
+msgid "OPP Frequency Scale"
+msgstr "OPP 频率档位"
+
+msgid "Observed Line Events"
+msgstr "线路状态事件"
 
 msgid "Off"
 msgstr "关闭"
 
-msgid "Online (O5)"
-msgstr "在线（O5）"
+msgid "Off (Laser idle)"
+msgstr "关闭（激光待机）"
 
-msgid "Optical DDMI readout is unavailable"
-msgstr "光模块 DDMI 读数不可用"
+msgid "Offline"
+msgstr "离线"
 
-msgid "Optical module (A2h DDMI)"
-msgstr "光模块（A2h DDMI）"
+msgid "On fanless 10G builds, schedutil or a capped max frequency keeps sustained SoC temperatures below 75 °C."
+msgstr "无风扇 10G 设备建议启用 schedutil 或限制最高频率，以将持续温度控制在 75 °C 以下。"
 
-msgid "Optical power, temperature, voltage, bias current and transmitter state are polled every 5 seconds."
-msgstr "光功率、温度、电压、偏置电流与发射状态每 5 秒轮询一次。"
+msgid "Only modes supported by the optical frontend are listed. Unsupported on this board: %s."
+msgstr "仅列出光前端支持的模式。当前板卡不支持：%s。"
 
-msgid "Optical telemetry is unavailable"
-msgstr "光模块遥测不可用"
+msgid "Only saved UCI values are shown here. Configure dial-up, IPv6, VLANs, and bridging in Interfaces."
+msgstr "此处仅显示已保存的 UCI 值，请在“接口”页面配置拨号、IPv6、VLAN 和桥接。"
 
-msgid "Optical telemetry updated"
-msgstr "光模块遥测已更新"
+msgid "Open Interfaces"
+msgstr "打开接口页面"
+
+msgid "OpenNPU"
+msgstr "OpenNPU"
+
+msgid "OpenNPU %d Harts"
+msgstr "OpenNPU %d 核心"
+
+msgid "OpenNPU %d/%d Online"
+msgstr "OpenNPU %d/%d 在线"
+
+msgid "Operation"
+msgstr "运行"
+
+msgid "Operational"
+msgstr "已上线"
+
+msgid "Ops"
+msgstr "操作数"
+
+msgid "Optical Calibration / Telemetry"
+msgstr "光模块校准与遥测"
+
+msgid "Optical Frontend"
+msgstr "光前端"
+
+msgid "Optical Link"
+msgstr "光链路"
+
+msgid "Optical RX Power"
+msgstr "接收光功率"
+
+msgid "Optical TX"
+msgstr "光发射"
+
+msgid "Optical TX Allowed"
+msgstr "光发射允许"
+
+msgid "Optical TX Power"
+msgstr "发射光功率"
+
+msgid "Optical TX Shut Off"
+msgstr "光发射已关"
+
+msgid "Optical Temperature"
+msgstr "光模块温度"
+
+msgid "Optical frontend supports"
+msgstr "光前端支持模式"
+
+msgid "Optical link, service networks, and hardware offload at a glance. Interface up does not imply Internet reachability."
+msgstr "一览光链路、业务网络与硬件卸载状态。接口在线不代表互联网可达。"
+
+msgid "Optical signal OK"
+msgstr "光信号正常"
+
+msgid "Optional"
+msgstr "可选"
+
+msgid "Optional GEM port override for non-standard OLT profiles."
+msgstr "非标准 OLT 模板下可选的 GEM 端口覆盖。"
+
+msgid "Optional vendor identifier (up to 64 bytes)."
+msgstr "可选厂商标识（最多 64 字节）。"
+
+msgid "Organization OUI"
+msgstr "组织 OUI"
 
 msgid "Outer VID"
 msgstr "外层 VID"
 
-msgid "PLOAM state"
-msgstr "PLOAM 状态"
+msgid "Override"
+msgstr "仅覆盖"
 
-msgid "PON authentication"
-msgstr "PON 认证"
+msgid "Override Editor"
+msgstr "覆盖编辑器"
 
-msgid "PPE entries"
-msgstr "PPE 表项"
+msgid "Override differs"
+msgstr "覆盖值不同"
 
-msgid "PPE offload overview"
-msgstr "PPE 卸载概览"
+msgid "Override file"
+msgstr "覆盖文件"
+
+msgid "Overview"
+msgstr "概览"
+
+msgid "PCS Status"
+msgstr "PCS 状态"
+
+msgid "PON Link Summary"
+msgstr "PON 链路摘要"
+
+msgid "POPUP"
+msgstr "恢复（POPUP）"
+
+msgid "PPE Active Flows"
+msgstr "PPE 活动流"
+
+msgid "PPE DRAM"
+msgstr "PPE DRAM"
+
+msgid "PPE Flow Summary"
+msgstr "PPE 流表摘要"
+
+msgid "PPE Hardware Flow Tables"
+msgstr "PPE 硬件流表"
+
+msgid "PPE SRAM"
+msgstr "PPE SRAM"
+
+msgid "PPE Standalone"
+msgstr "PPE 独立模式"
+
+msgid "PPE overview unavailable"
+msgstr "PPE 概览不可用"
+
+msgid "PPE overview unavailable."
+msgstr "PPE 概览不可用。"
+
+msgid "PPE telemetry unavailable."
+msgstr "PPE 遥测不可用。"
 
 msgid "PPE1"
-msgstr "PPE1 引擎"
+msgstr "PPE1"
 
 msgid "PPE2"
-msgstr "PPE2 引擎"
+msgstr "PPE2"
+
+msgid "Pass"
+msgstr "通过"
 
 msgid "Password"
 msgstr "密码"
 
-msgid "Protocol"
-msgstr "协议"
+msgid "Password Entry"
+msgstr "密码项"
+
+msgid "Password entry"
+msgstr "密码项"
+
+msgid "Passwords are never returned by RPC or displayed in the browser."
+msgstr "密码不会通过 RPC 返回，也不会在浏览器中显示。"
+
+msgid "Passwords are never returned by RPC or displayed in the browser. Click Edit Override to update non-secret overrides."
+msgstr "密码不会通过 RPC 返回，也不会在浏览器中显示。点击“编辑覆盖”可修改非敏感覆盖项。"
+
+msgid "Pause Refresh"
+msgstr "暂停刷新"
+
+msgid "Paused"
+msgstr "已暂停"
+
+msgid "Peak SoC Temp"
+msgstr "SoC 最高温度"
+
+msgid "Pending apply"
+msgstr "待应用"
+
+msgid "Persist policy on boot (/etc/config/airoha_cpufreq)"
+msgstr "开机持久化策略（/etc/config/airoha_cpufreq）"
+
+msgid "Persistent"
+msgstr "已持久化"
+
+msgid "Physical Ports & Cumulative Traffic"
+msgstr "物理端口与累计流量"
+
+msgid "Ping / Traceroute / DNS"
+msgstr "Ping / 路由追踪 / DNS"
+
+msgid "Please enter 16 hexadecimal digits or leave empty."
+msgstr "请输入 16 位十六进制字符或留空。"
+
+msgid "Policy"
+msgstr "策略"
+
+msgid "Policy Status"
+msgstr "策略状态"
+
+msgid "Policy saved and applied"
+msgstr "策略已保存并应用"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Present"
+msgstr "存在"
+
+msgid "Present (hidden)"
+msgstr "已存在（已隐藏）"
+
+msgid "Present (preserved, never shown)"
+msgstr "已存在（原样保留，不回显）"
+
+msgid "Preserves raw telemetry, EIP-93 counters, thermal sensors, and recovery counters for troubleshooting line issues."
+msgstr "保留原始遥测、EIP-93 计数、温度传感器及恢复计数以排查线路故障。"
+
+msgid "Preserves the native factory identity flow. This page does not write MTD/UBI partitions or export credentials."
+msgstr "保留原生出厂身份流程，本页面不会写入 MTD/UBI 分区或导出凭证。"
+
+msgid "Profile"
+msgstr "模板"
+
+msgid "Protocol / Device"
+msgstr "协议 / 设备"
 
 msgid "RPC request failed"
 msgstr "RPC 请求失败"
 
-msgid "RX bytes"
-msgstr "接收字节数"
+msgid "RX / TX Power"
+msgstr "接收 / 发射功率"
 
-msgid "RX packets"
-msgstr "接收报文数"
+msgid "RX Bytes"
+msgstr "接收字节"
+
+msgid "RX LOS"
+msgstr "接收光丢失"
+
+msgid "RX Optical Power"
+msgstr "接收光功率"
+
+msgid "RX Packets"
+msgstr "接收报文"
 
 msgid "RX power"
 msgstr "接收光功率"
 
+msgid "RX range -35 to -5 dBm"
+msgstr "接收量程 -35 至 -5 dBm"
+
+msgid "Range -35 to -5 dBm"
+msgstr "量程 -35 至 -5 dBm"
+
+msgid "Ranging"
+msgstr "测距"
+
+msgid "Reading"
+msgstr "读数"
+
+msgid "Reads the active hardware identity without writing to factory partitions or exporting credentials."
+msgstr "读取当前硬件身份信息，不写入出厂分区且不导出凭证。"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Refresh Now"
+msgstr "立即刷新"
+
+msgid "Refresh Status"
+msgstr "刷新状态"
+
+msgid "Registered"
+msgstr "已注册"
+
+msgid "Registered · Operational"
+msgstr "已注册 · 运行中"
+
 msgid "Registering"
 msgstr "注册中"
+
+msgid "Registration & Authentication"
+msgstr "注册与认证"
 
 msgid "Registration ID"
 msgstr "注册 ID"
 
-msgid "Registration ID must be an integer between 0 and 4294967295."
-msgstr "注册 ID 必须为 0 到 4294967295 之间的整数。"
+msgid "Registration ID must be 0 to 4294967295"
+msgstr "注册 ID 须为 0 至 4294967295"
+
+msgid "Registration ID must be a non-negative integer."
+msgstr "注册 ID 须为非负整数。"
+
+msgid "Registration ID must be between 0 and 4294967295."
+msgstr "注册 ID 须在 0 至 4294967295 之间。"
+
+msgid "Registration State"
+msgstr "注册状态"
+
+msgid "Resume Refresh"
+msgstr "恢复刷新"
+
+msgid "Right (CTC default)"
+msgstr "右填充（CTC 默认）"
+
+msgid "Rx / Tx Power"
+msgstr "接收 / 发射功率"
+
+msgid "SN"
+msgstr "序列号"
+
+msgid "SRAM"
+msgstr "SRAM"
 
 msgid "SRAM entries"
 msgstr "SRAM 表项"
 
+msgid "Safe"
+msgstr "安全"
+
+msgid "Safety interlock is keeping the optical transmitter disabled."
+msgstr "安全联锁当前保持光发射机关闭。"
+
+msgid "Save OAM Settings"
+msgstr "保存 OAM 设置"
+
+msgid "Save OAM settings"
+msgstr "保存 OAM 设置"
+
+msgid "Save Overrides"
+msgstr "保存覆盖"
+
+msgid "Save and apply"
+msgstr "保存并应用"
+
 msgid "Save authentication"
-msgstr "保存认证信息"
+msgstr "保存认证"
 
-msgid "Saving authentication failed"
-msgstr "保存认证信息失败"
+msgid "Save non-secret OMCI identity overrides? Existing password entries are preserved untouched."
+msgstr "保存非敏感 OMCI 身份覆盖项吗？现有密码项将原样保留。"
 
-msgid "Saving authentication…"
-msgstr "正在保存认证信息…"
+msgid "Save overrides"
+msgstr "保存覆盖"
 
-msgid "Serial number"
+msgid "Saved (mode 0600)"
+msgstr "已保存（权限 0600）"
+
+msgid "Saved governor"
+msgstr "已保存策略"
+
+msgid "Saving"
+msgstr "正在保存"
+
+msgid "Saving overrides to mode 0600 file."
+msgstr "正在将覆盖项写入权限 0600 文件。"
+
+msgid "Scaling governor, OPP frequency ceiling, and SoC thermal monitoring"
+msgstr "调频策略、OPP 频率上限与 SoC 温度监控"
+
+msgid "Scaling governor, hardware OPP ceiling, and real-time SoC thermal monitoring."
+msgstr "调频策略、硬件 OPP 频率上限与实时 SoC 温度监控。"
+
+msgid "Select according to your ISP line. The status banner above shows the live active protocol until applied."
+msgstr "请根据运营商线路选择，上方横幅显示实际生效协议，应用后更新。"
+
+msgid "Selected"
+msgstr "已选中"
+
+msgid "Self-test (KAT)"
+msgstr "自检（KAT）"
+
+msgid "Serial"
 msgstr "序列号"
 
-msgid "Serial number (16 hex digits)"
-msgstr "序列号（16 位十六进制）"
+msgid "Serial (hex)"
+msgstr "序列号（HEX）"
 
-msgid "Serial number must be exactly 16 hexadecimal digits."
-msgstr "序列号必须为 16 位十六进制数字。"
+msgid "Serial Number"
+msgstr "序列号"
+
+msgid "Serial hex (16 digits)"
+msgstr "序列号 HEX（16 位）"
+
+msgid "Serial must be 16 hex digits"
+msgstr "序列号须为 16 位十六进制字符"
+
+msgid "Serial number (16 hex)"
+msgstr "序列号（16 位 HEX）"
+
+msgid "Serial override"
+msgstr "序列号覆盖"
+
+msgid "Service Networks"
+msgstr "业务网络"
+
+msgid "Shared CPU policy domain"
+msgstr "共享 CPU 调频策略域"
+
+msgid "Shut Off"
+msgstr "已关闭"
+
+msgid "Signal & Laser"
+msgstr "光信号与激光"
+
+msgid "Signal Unknown"
+msgstr "信号未知"
+
+msgid "Source Comparison"
+msgstr "来源对比"
+
+msgid "Speed / Duplex"
+msgstr "速率 / 双工"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "State"
+msgstr "状态"
+
+msgid "State unavailable"
+msgstr "状态不可用"
+
+msgid "Static"
+msgstr "固定"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Status Unavailable"
+msgstr "状态不可用"
+
+msgid "Stock default"
+msgstr "系统默认"
+
+msgid "Strikes, overruns, timeouts"
+msgstr "失败、溢出与超时合计"
+
+msgid "Supported Modes"
+msgstr "支持模式"
+
+msgid "Sysfs path"
+msgstr "Sysfs 路径"
+
+msgid "System Log"
+msgstr "系统日志"
 
 msgid "T-CONT"
-msgstr "T-CONT 通道"
+msgstr "T-CONT"
 
-msgid "T-CONT table is unavailable"
+msgid "T-CONT and GEM Ports"
+msgstr "T-CONT 与 GEM 端口"
+
+msgid "T-CONT and GEM table unavailable."
+msgstr "T-CONT 与 GEM 表不可用。"
+
+msgid "T-CONT table unavailable"
 msgstr "T-CONT 表不可用"
 
-msgid "T-CONTs"
-msgstr "T-CONT 列表"
+msgid "TX Bias"
+msgstr "发射偏置"
 
-msgid "TX bytes"
-msgstr "发送字节数"
+msgid "TX Bytes"
+msgstr "发送字节"
+
+msgid "TX Optical Power"
+msgstr "发射光功率"
+
+msgid "TX Packets"
+msgstr "发送报文"
+
+msgid "TX State Unknown"
+msgstr "发射状态未知"
 
 msgid "TX disable"
 msgstr "发射禁用"
 
-msgid "TX disabled"
-msgstr "发射已禁用"
+msgid "TX disabled (safe)"
+msgstr "发射已关（安全）"
 
-msgid "TX enabled"
-msgstr "发射已开启"
-
-msgid "TX packets"
-msgstr "发送报文数"
+msgid "TX emitting"
+msgstr "发射中"
 
 msgid "TX power"
 msgstr "发射光功率"
 
+msgid "TX timeouts"
+msgstr "发送超时"
+
 msgid "Temperature"
 msgstr "温度"
 
-msgid "The Airoha control backend did not answer."
-msgstr "Airoha 控制后端未响应。"
+msgid "The snapshot contains only runtime telemetry read by this page and excludes LOID, passwords, and factory secrets."
+msgstr "快照仅包含本页读取的运行期遥测数据，不含 LOID、密码和出厂密钥。"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed."
-msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl）。"
+msgid "Thermal Peak"
+msgstr "峰值温度"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed. Line, optical, PPE and T-CONT telemetry is unavailable."
-msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），线路、光模块、PPE 与 T-CONT 遥测不可用。"
+msgid "Thermal Zones"
+msgstr "温度分区"
 
-msgid "This log records line state transitions observed by this page while it stays open."
-msgstr "本日志记录页面打开期间观察到的线路状态切换。"
+msgid "Thermal budget"
+msgstr "温度预算"
 
-msgid "Transmitter control failed"
-msgstr "发射机控制失败"
+msgid "Thermal headroom"
+msgstr "温度余量"
+
+msgid "Time"
+msgstr "时间"
+
+msgid "Timeouts"
+msgstr "超时"
+
+msgid "Total PPE Entries"
+msgstr "PPE 总表项"
+
+msgid "Total PPE entries"
+msgstr "PPE 总表项"
+
+msgid "Total entries"
+msgstr "总表项"
+
+msgid "Transition"
+msgstr "状态切换"
 
 msgid "Transmitter disabled"
 msgstr "发射机已关闭"
@@ -252,35 +1335,101 @@ msgstr "发射机已关闭"
 msgid "Transmitter enabled"
 msgstr "发射机已开启"
 
+msgid "Unavailable"
+msgstr "不可用"
+
 msgid "Unbind age"
 msgstr "解绑老化"
 
-msgid "Updated at"
-msgstr "更新时间"
+msgid "Unchanged if empty"
+msgstr "留空保持不变"
 
-msgid "Valid"
-msgstr "有效"
+msgid "Unconfigured"
+msgstr "未配置"
+
+msgid "Unsupported"
+msgstr "不支持"
+
+msgid "Unsupported by hardware"
+msgstr "硬件不支持"
+
+msgid "Up"
+msgstr "在线"
+
+msgid "Updated %s · 3s refresh"
+msgstr "更新于 %s · 每 3 秒刷新"
+
+msgid "Updated %s · 5s refresh"
+msgstr "更新于 %s · 每 5 秒刷新"
+
+msgid "Uses native device configuration (/etc/config/airoha-xpon). Changes take effect after Save & Apply; the optical link may briefly reconnect."
+msgstr "使用设备原生配置（/etc/config/airoha-xpon）。点击保存并应用后生效，光链路可能会短暂重连。"
 
 msgid "Vendor"
 msgstr "厂商"
 
-msgid "Vendor must be 1 to 64 characters."
-msgstr "厂商长度必须为 1 到 64 个字符。"
+msgid "Vendor / ID"
+msgstr "厂商 / ID"
+
+msgid "Vendor ID"
+msgstr "厂商 ID"
+
+msgid "Vendor ID (4 chars)"
+msgstr "厂商 ID（4 字符）"
+
+msgid "Vendor must be 1 to 64 characters"
+msgstr "厂商长度须为 1 至 64 个字符"
+
+msgid "Vendor name"
+msgstr "厂商名称"
+
+msgid "Vendor profile"
+msgstr "厂商模板"
+
+msgid "Version"
+msgstr "版本"
 
 msgid "Voltage"
 msgstr "电压"
 
+msgid "Voltage unavailable"
+msgstr "电压不可用"
+
+msgid "WAN Interface"
+msgstr "WAN 接口"
+
+msgid "WAN Protocol"
+msgstr "WAN 协议"
+
+msgid "Waiting"
+msgstr "等待中"
+
+msgid "XG MBI overruns"
+msgstr "XG MBI 溢出"
+
+msgid "XG MBI recovery"
+msgstr "XG MBI 恢复"
+
+msgid "XG MBI resets"
+msgstr "XG MBI 复位"
+
 msgid "XG-PON"
-msgstr "XG-PON 非对称"
+msgstr "XG-PON"
+
+msgid "XG-PON (10G / 2.5G)"
+msgstr "XG-PON（10G / 2.5G）"
 
 msgid "XGS-PON"
-msgstr "XGS-PON 对称"
+msgstr "XGS-PON"
 
-msgid "absent"
-msgstr "不存在"
+msgid "XGS-PON (10G / 10G)"
+msgstr "XGS-PON（10G / 10G）"
 
-msgid "invalid"
-msgstr "无效"
+msgid "airoha-soc-ctl is not installed. Line, optical, PPE, and T-CONT telemetry is unavailable."
+msgstr "未安装 airoha-soc-ctl，线路、光模块、PPE 与 T-CONT 遥测不可用。"
+
+msgid "airoha-soc-ctl is not installed. Optical and line telemetry is unavailable."
+msgstr "未安装 airoha-soc-ctl，光模块与线路遥测不可用。"
 
 msgid "no data"
 msgstr "无数据"
@@ -288,251 +1437,986 @@ msgstr "无数据"
 msgid "no response"
 msgstr "无响应"
 
-msgid "not set"
-msgstr "未设置"
+msgid "recovery_status sysfs node unavailable."
+msgstr "recovery_status sysfs 节点不可用。"
 
-msgid "of"
-msgstr "共"
+msgid "recovery_status unavailable."
+msgstr "recovery_status 不可用。"
 
-msgid "present"
-msgstr "存在"
+msgid "schedutil rate limit (µs)"
+msgstr "schedutil 调频间隔（µs）"
 
-msgid "set"
-msgstr "已设置"
+msgid "sensors"
+msgstr "个传感器"
 
-msgid "unavailable"
-msgstr "不可用"
+msgid "xPON Recovery Counters"
+msgstr "xPON 恢复计数"
 
-msgid "used"
-msgstr "已使用"
+msgid "xPON Recovery State"
+msgstr "xPON 恢复状态"
 
-msgid "valid"
-msgstr "有效"
+msgid "xPON line state, A2h DDMI telemetry, authentication, and T-CONT forwarding"
+msgstr "xPON 线路状态、A2h DDMI 遥测、认证配置与 T-CONT 转发"
 
-msgid "xPON line"
-msgstr "xPON 线路"
+msgid "zones reported"
+msgstr "个温度分区"
 
-msgid "CTC default"
-msgstr "CTC 默认"
+msgid "DBA · Hart %d"
+msgstr "DBA · Hart %d"
 
-msgid "Carrier recovery counters"
-msgstr "运营商级恢复计数"
+msgid "DBA Unassigned"
+msgstr "DBA 未分配"
 
-msgid "Discovery / Registering"
-msgstr "发现 / 注册中"
+msgid "32 hexadecimal digits (16 bytes)"
+msgstr "32 位十六进制字符（16 字节）"
 
-msgid "EPON OAM interoperability (airoha-oamd)"
-msgstr "EPON OAM 互通设置（airoha-oamd）"
+msgid "4 ASCII alphanumeric characters (e.g. AXON, HWTC, ZTEG)."
+msgstr "4 位 ASCII 字母或数字字符（例如 AXON、HWTC、ZTEG）。"
 
-msgid "EPON reopens"
-msgstr "EPON 重开次数"
+msgid "8-byte wire-order chipset ID as 16 hexadecimal digits."
+msgstr "8 字节线序芯片组 ID，填写 16 位十六进制字符。"
 
-msgid "EPON strikes"
-msgstr "EPON 连续失败"
+msgid "ASCII (<=10B) or hex:20 hex digits"
+msgstr "ASCII（不超过 10 字节）或 hex:20 位十六进制"
 
-msgid "Equipment ID"
-msgstr "设备型号 ID"
+msgid "Active Mode"
+msgstr "当前模式"
 
-msgid "Equipment ID must be at most 20 characters."
-msgstr "设备型号 ID 长度不能超过 20 个字符。"
+msgid "Active Runtime Value"
+msgstr "当前运行时生效值"
 
-msgid "Frontend resets"
-msgstr "光前端复位次数"
+msgid "Active pon0 MAC"
+msgstr "当前 pon0 MAC"
 
-msgid "Key rotate interval"
-msgstr "密钥轮换周期"
+msgid "Advanced Parameters"
+msgstr "高级参数"
 
-msgid "LOID padding"
-msgstr "LOID 填充方式"
+msgid "All settings are stored in /etc/config/airoha-xpon and applied at runtime without writing factory flash. Save & Apply triggers procd reload of airoha-xpon, airoha-omcid, and airoha-oamd."
+msgstr "所有配置保存在 /etc/config/airoha-xpon，仅在运行时生效，不擦写工厂闪存。点击保存并应用后会自动触发 airoha-xpon、airoha-omcid 和 airoha-oamd 重载。"
 
-msgid "Left"
-msgstr "左填充"
+msgid "All-zero or broadcast MAC address is not allowed."
+msgstr "不允许使用全零或广播 MAC 地址。"
 
-msgid "O1 Initial"
-msgstr "O1 初始"
+msgid "Alloc-ID Timeout (seconds)"
+msgstr "Alloc-ID 超时（秒）"
 
-msgid "O2 Standby"
-msgstr "O2 待机"
+msgid "Applied to pon0 at runtime without writing factory flash; clear to restore factory MAC."
+msgstr "仅在运行时覆盖 pon0 MAC，不写入工厂分区；留空立即恢复出厂 MAC。"
 
-msgid "O3 Serial Number"
-msgstr "O3 序列号"
+msgid "Applies to ITU-T GPON / XG-PON / XGS-PON modes."
+msgstr "适用于 ITU-T GPON / XG-PON / XGS-PON 模式。"
 
-msgid "O4 Ranging"
-msgstr "O4 测距"
+msgid "Auto"
+msgstr "自动"
 
-msgid "O5 Operation"
-msgstr "O5 运行"
+msgid "Auto / Default"
+msgstr "自动 / 默认"
 
-msgid "O6 POPUP"
-msgstr "O6 恢复（POPUP）"
+msgid "Auto Detect"
+msgstr "自动识别"
 
-msgid "O7 Emergency Stop"
-msgstr "O7 紧急停机"
+msgid "BOSA Optical Header"
+msgstr "BOSA 光学校准头"
 
-msgid "OAM settings saved"
-msgstr "OAM 设置已保存"
+msgid "Backup Factory (.bin)"
+msgstr "备份工厂分区 (.bin)"
 
-msgid "OMCI daemon"
-msgstr "OMCI 守护进程"
+msgid "Backup metadata unavailable"
+msgstr "备份元数据不可用"
 
-msgid "OMCI identity & profile"
-msgstr "OMCI 身份与模板"
+msgid "Bias Current"
+msgstr "偏置电流"
 
-msgid "Offline"
-msgstr "离线"
+msgid "CLEI Code"
+msgstr "CLEI 编码"
 
-msgid "Organization OUI"
-msgstr "组织 OUI"
+msgid "CPU Master"
+msgstr "CPU 主口"
 
-msgid "PLOAM / Link state"
-msgstr "PLOAM / 链路状态"
+msgid "CTC OAM Versions"
+msgstr "CTC OAM 版本列表"
 
-msgid "Registered / Operational"
-msgstr "已注册 / 运行"
+msgid "CTC OUI must be exactly 6 hexadecimal digits."
+msgstr "CTC OUI 必须为 6 位十六进制字符。"
 
-msgid "Right (CTC default)"
-msgstr "右填充（CTC 默认）"
+msgid "CTC Organization OUI (6 hex)"
+msgstr "CTC 组织 OUI（6 位十六进制）"
 
-msgid "Save OAM settings"
-msgstr "保存 OAM 设置"
+msgid "Calculating SHA-256 checksum…"
+msgstr "正在计算 SHA-256 校验和…"
 
-msgid "Saving OAM settings failed"
-msgstr "保存 OAM 设置失败"
+msgid "Capability list unavailable"
+msgstr "能力列表不可用"
 
-msgid "Saving OAM settings…"
-msgstr "正在保存 OAM 设置…"
+msgid "Chassis S/N"
+msgstr "机身序列号"
 
-msgid "Serial (override)"
-msgstr "序列号（覆盖）"
+msgid "China Mobile (CMCC)"
+msgstr "中国移动（CMCC）"
 
-msgid "Supported by optical frontend"
-msgstr "光前端支持模式"
+msgid "China Telecom (CTC)"
+msgstr "中国电信（CTC）"
 
-msgid "TX timeouts"
-msgstr "发送超时次数"
+msgid "China Telecom CTC Extended OAM"
+msgstr "中国电信 CTC 扩展 OAM"
 
-msgid "Vendor ID"
-msgstr "厂商 ID"
+msgid "China Unicom (CUC)"
+msgstr "中国联通（CUC）"
 
-msgid "Vendor profile"
-msgstr "厂商模板"
+msgid "Chipset ID must be exactly 16 hexadecimal digits."
+msgstr "芯片组 ID 必须为 16 位十六进制字符。"
 
-msgid "XG MBI overruns"
-msgstr "XG MBI 溢出次数"
+msgid "Chunk read failed at offset %d"
+msgstr "在偏移 %d 读取分块失败"
 
-msgid "XG MBI resets"
-msgstr "XG MBI 复位次数"
+msgid "Configure PPPoE/DHCP dial-up, VLANs, IPv6, and bridging on the Interfaces page."
+msgstr "请在“接口”页面配置 PPPoE/DHCP 拨号、VLAN、IPv6 与桥接。"
 
-msgid "disabled"
-msgstr "已禁用"
+msgid "Configure Runtime Identity"
+msgstr "配置运行时身份"
 
-msgid "enabled"
-msgstr "已启用"
+msgid "Default 111111 (CTC). 6 hexadecimal digits without colons."
+msgstr "默认 111111（CTC），填写不含冒号的 6 位十六进制字符。"
 
-msgid "unsupported"
-msgstr "不支持"
+msgid "Defaults to disabled (1) for laser safety. Enable only after confirming fiber termination and line protocol."
+msgstr "出于激光安全默认关闭（1），请仅在确认光纤接妥且协议正确后开启。"
 
-msgid "Overview"
-msgstr "概览"
+msgid "Device & Factory Hardware"
+msgstr "设备与板级出厂信息"
 
-msgid "Identity"
-msgstr "身份标识"
+msgid "Disable Enhanced Security (ME 332)"
+msgstr "禁用增强安全（ME 332）"
 
-msgid "Diagnostics"
-msgstr "诊断"
+msgid "Disable Laser TX (Safe Parked)"
+msgstr "关闭激光发射（安全停泊）"
 
-msgid "CPU Frequency & Thermal"
-msgstr "CPU 频率与温度"
+msgid "Downloading %s (%s / %s)…"
+msgstr "正在下载 %s（%s / %s）…"
 
-msgid "Factory Board Identity & OMCI Profile"
-msgstr "出厂主板身份与 OMCI 模板"
+msgid "EPON LOID Zero-Padding"
+msgstr "EPON LOID 补零方向"
 
-msgid "Factory / Live vs OMCI Override Comparison"
-msgstr "出厂 / 运行值与 OMCI 覆盖对比"
+msgid "EPON OAM Protocol Profile"
+msgstr "EPON OAM 协议配置"
 
-msgid "Safe Identity Override Editor"
-msgstr "安全身份覆盖编辑器"
+msgid "Empty chunk returned at offset %d"
+msgstr "在偏移 %d 返回了空分块"
 
-msgid "Save identity overrides"
-msgstr "保存身份覆盖"
+msgid "Enable Laser TX (Only after fiber is connected and protocol verified)"
+msgstr "开启激光发射（仅在接好光纤且确认协议后启用）"
 
-msgid "OMCI vendor profile"
-msgstr "OMCI 厂商模板"
+msgid "Enter 12-character FSAN (e.g. AXON10502603) or 16 hex digits, or leave empty for factory default."
+msgstr "请输入 12 位 FSAN（如 AXON10502603）或 16 位十六进制字符，留空使用出厂默认值。"
 
-msgid "Vendor ID (4 chars)"
-msgstr "厂商 ID（4 字符）"
+msgid "Enter MAC address as aa:bb:cc:dd:ee:ff or leave empty for factory default."
+msgstr "请按 aa:bb:cc:dd:ee:ff 格式输入 MAC 地址，留空使用出厂默认值。"
 
-msgid "Vendor name"
-msgstr "厂商名称"
+msgid "Enter space-separated 2-digit hex version codes (e.g. 21 30)."
+msgstr "请输入以空格分隔的 2 位十六进制版本号（如 21 30）。"
 
-msgid "Serial hex (16 hex digits)"
-msgstr "序列号 HEX（16 位十六进制）"
+msgid "Factory"
+msgstr "出厂"
 
-msgid "Equipment ID (max 20 chars)"
-msgstr "设备型号 ID（最多 20 字符）"
+msgid "Factory Default"
+msgstr "出厂默认"
 
-msgid "Registration ID (u32)"
-msgstr "注册 ID（u32）"
+msgid "Factory MAC: %s. Applied to pon0 at runtime without writing factory flash; clear to restore factory MAC."
+msgstr "出厂 MAC：%s。仅在运行时覆盖 pon0 MAC，不写入工厂分区；留空立即恢复出厂 MAC。"
 
-msgid "MAC address"
+msgid "Factory Read-Only"
+msgstr "工厂分区只读"
+
+msgid "Factory SN: %s (%s). Leave empty to use factory SN. Accepts 12-char FSAN or 16 hex digits."
+msgstr "出厂 SN：%s（%s）。留空使用出厂 SN，支持 12 位 FSAN 或 16 位十六进制。"
+
+msgid "Factory Storage"
+msgstr "工厂分区存储"
+
+msgid "Factory Unavailable"
+msgstr "工厂分区不可用"
+
+msgid "Factory Value (Read-Only)"
+msgstr "工厂分区出厂值（只读）"
+
+msgid "Factory Vendor ID: %s. 4 ASCII alphanumeric characters."
+msgstr "出厂厂商标识：%s。填写 4 位 ASCII 字母或数字字符。"
+
+msgid "Factory backup failed"
+msgstr "工厂分区备份失败"
+
+msgid "Factory partition (%s) is strictly read-only to protect BOSA optical calibration. All ONU identity cloning is applied safely at runtime in RAM."
+msgstr "工厂分区（%s）以只读方式保护以防止损坏 BOSA 光学校准参数，所有 ONU 身份克隆均仅在内存运行时安全生效。"
+
+msgid "Factory partition backup completed"
+msgstr "工厂分区备份完成"
+
+msgid "Factory vs Runtime Identity"
+msgstr "出厂身份与当前运行时生效身份"
+
+msgid "Firmware & Kernel"
+msgstr "固件与内核"
+
+msgid "For GPON PLOAM password authentication. Enter up to 10 printable ASCII bytes, or \"hex:\" followed by 20 hex digits."
+msgstr "用于 GPON PLOAM 密码认证，可输入最多 10 字节可打印 ASCII 字符，或 \"hex:\" 加 20 位十六进制字符。"
+
+msgid "For XG-PON / XGS-PON Registration-ID authentication. Accepts plain text, \"text:\" prefix (<=36 bytes), or \"hex:\" prefix (up to 72 hex digits)."
+msgstr "用于 XG-PON / XGS-PON Registration-ID 认证，支持纯文本、\"text:\" 前缀（≤36 字节）或 \"hex:\" 前缀（最多 72 位十六进制）。"
+
+msgid "GE Port Count"
+msgstr "GE 端口数量"
+
+msgid "GPON / XG(S)-PON Serial Number (SN)"
+msgstr "GPON / XG(S)-PON 序列号（SN）"
+
+msgid "GPON PLOAM Password (10 bytes)"
+msgstr "GPON PLOAM 密码（10 字节）"
+
+msgid "HGU (Gateway)"
+msgstr "HGU（网关型）"
+
+msgid "Hardware Identity & Factory Calibration"
+msgstr "硬件身份与出厂校准"
+
+msgid "Hardware Version"
+msgstr "硬件版本"
+
+msgid "Hardware supported modes: %s. Mode 0 (Off) is always allowed."
+msgstr "当前光模块支持模式：%s。模式 0（关闭）始终可用。"
+
+msgid "Hex PLOAM password must be \"hex:\" followed by exactly 20 hex digits (10 bytes)."
+msgstr "十六进制 PLOAM 密码必须为 \"hex:\" 后跟恰好 20 位十六进制字符（10 字节）。"
+
+msgid "Hex Registration-ID must be \"hex:\" followed by an even number of hex digits (up to 72)."
+msgstr "十六进制 Registration-ID 必须为 \"hex:\" 后跟偶数位十六进制字符（最多 72 位）。"
+
+msgid "Hot"
+msgstr "偏高"
+
+msgid "ISP Carrier Profile"
+msgstr "运营商模板"
+
+msgid "ITU-T Advanced Tuning"
+msgstr "ITU-T 高级调优"
+
+msgid "ITU-T Authentication Mode"
+msgstr "ITU-T 认证方式"
+
+msgid "Identity Field"
+msgstr "身份字段"
+
+msgid "Interface MAC Addresses"
+msgstr "板载网口 MAC 地址表"
+
+msgid "Invalid PON protocol mode."
+msgstr "无效的 PON 协议模式。"
+
+msgid "Invalid factory partition size"
+msgstr "无效的工厂分区大小"
+
+msgid "LAN Base MAC"
+msgstr "LAN 基址 MAC"
+
+msgid "LAN Bridge"
+msgstr "LAN 网桥"
+
+msgid "LAN Port"
+msgstr "LAN 端口"
+
+msgid "LLID Count"
+msgstr "LLID 数量"
+
+msgid "LOID (Logical ONU ID)"
+msgstr "LOID（逻辑 ONU 标识）"
+
+msgid "LOID + Password (OMCI Authentication)"
+msgstr "LOID + 密码（OMCI 认证）"
+
+msgid "LOID password (maximum 12 bytes). Stored locally in /etc/config/airoha-xpon."
+msgstr "LOID 密码（最多 12 字节），保存在本地 /etc/config/airoha-xpon。"
+
+msgid "Laser TX"
+msgstr "激光发射"
+
+msgid "Laser TX & Daemon"
+msgstr "激光发射与协议进程"
+
+msgid "Laser Transmitter (TX)"
+msgstr "激光发射机（TX）"
+
+msgid "Leave SN or ONU MAC empty to use factory defaults. Clearing an override never modifies flash."
+msgstr "SN 或 ONU MAC 留空即使用出厂默认值，清空覆盖项不会修改闪存。"
+
+msgid "Leave empty to use factory SN. Accepts 12-char FSAN (e.g. AXON10502603) or 16 hex digits."
+msgstr "留空使用出厂 SN，支持 12 位 FSAN（如 AXON10502603）或 16 位十六进制字符。"
+
+msgid "Left zero-pad"
+msgstr "左补零"
+
+msgid "Line & Authentication Configuration"
+msgstr "线路与认证配置"
+
+msgid "Line / PLOAM / MPCP"
+msgstr "链路 / PLOAM / MPCP"
+
+msgid "Link State"
+msgstr "链路状态"
+
+msgid "Live A2h optical DDMI readout"
+msgstr "实时 A2h 光模块 DDMI 读数"
+
+msgid "Live Optical & Auth Status"
+msgstr "实时光路与认证状态"
+
+msgid "Logical ONU identifier (maximum 24 bytes). Required for EPON CTC or ITU-T LOID authentication."
+msgstr "逻辑 ONU 标识符（最多 24 字节），用于 EPON CTC 或 ITU-T LOID 认证。"
+
+msgid "Low signal"
+msgstr "信号偏弱"
+
+msgid "Lower Layer Down"
+msgstr "底层链路断开"
+
+msgid "MAC Address"
 msgstr "MAC 地址"
 
-msgid "BOSA vendor"
-msgstr "BOSA 厂商"
+msgid "Manufacturer"
+msgstr "制造商"
 
-msgid "EIP-93 Hardware Crypto Engine (1fb70000.crypto)"
-msgstr "EIP-93 硬件加解密引擎（1fb70000.crypto）"
+msgid "Multicast MAC address is not allowed."
+msgstr "不允许使用组播 MAC 地址。"
 
-msgid "Thermal Zones"
-msgstr "温度传感器"
+msgid "No network interfaces detected."
+msgstr "未检测到网络接口。"
 
-msgid "PHY & Board hwmon Sensors"
-msgstr "PHY 与主板 hwmon 传感器"
+msgid "None reported"
+msgstr "未报告"
 
-msgid "xPON Recovery Counters (recovery_status)"
-msgstr "xPON 恢复计数器（recovery_status）"
+msgid "Normal"
+msgstr "正常"
 
-msgid "BOSA Optical Diagnostics"
-msgstr "BOSA 光模块诊断"
+msgid "Not detected"
+msgstr "未检测到"
 
-msgid "PPE Overview"
-msgstr "PPE 概览"
+msgid "Not running"
+msgstr "未运行"
 
-msgid "Frame Engine (FE) Status"
-msgstr "帧引擎（FE）状态"
+msgid "OAM Chipset ID (16 hex)"
+msgstr "OAM 芯片组 ID（16 位十六进制）"
 
-msgid "PCS Status"
-msgstr "PCS 状态"
+msgid "OAM Firmware Version"
+msgstr "OAM 固件版本"
 
-msgid "Raw Non-Secret Diagnostics Snapshot"
-msgstr "原始非敏感诊断快照"
+msgid "OAM ONU Model Identifier"
+msgstr "OAM ONU 型号标识"
 
-msgid "Download JSON snapshot"
-msgstr "下载 JSON 快照"
+msgid "OAM running"
+msgstr "OAM 运行中"
 
-msgid "Live CPU Frequency & OPPs"
-msgstr "实时 CPU 频率与频点"
+msgid "OMCC Version"
+msgstr "OMCC 版本"
 
-msgid "Live SoC Thermal Sensors"
-msgstr "实时 SoC 温度传感器"
+msgid "OMCI / OAM Identity"
+msgstr "OMCI / OAM 身份"
 
-msgid "Frequency Governor & Thermal Ceiling Lock"
-msgstr "调频策略与温度上限锁定"
+msgid "OMCI Class 332 PSK (32 hex)"
+msgstr "OMCI Class 332 PSK（32 位十六进制）"
 
-msgid "Save & apply CPU policy"
-msgstr "保存并应用 CPU 策略"
+msgid "OMCI GEM Port Override and Alloc-ID Timeout apply to ITU-T GPON / XG-PON / XGS-PON modes."
+msgstr "OMCI GEM 端口覆盖和 Alloc-ID 超时仅适用于 ITU-T GPON / XG-PON / XGS-PON 模式。"
 
-msgid "Boot persistence"
-msgstr "开机持久化"
+msgid "OMCI PSK must be exactly 32 hexadecimal digits."
+msgstr "OMCI PSK 必须为恰好 32 位十六进制字符。"
 
-msgid "Governor"
-msgstr "调频策略"
+msgid "OMCI Vendor Profile"
+msgstr "OMCI 厂商模板"
 
-msgid "Min frequency"
-msgstr "最低频率"
+msgid "OMCI running"
+msgstr "OMCI 运行中"
 
-msgid "Max frequency ceiling"
-msgstr "最高频率上限"
+msgid "ONU / WAN MAC (pon0)"
+msgstr "ONU / WAN MAC（pon0）"
 
-msgid "Fixed speed (userspace)"
-msgstr "固定频率（userspace）"
+msgid "ONU / WAN MAC Override (pon0)"
+msgstr "ONU / WAN MAC 运行时覆盖（pon0）"
+
+msgid "ONU Device Type"
+msgstr "ONU 设备类型"
+
+msgid "Only enable if required by legacy OLTs that do not support ITU-T G.988 Class 332 enhanced security."
+msgstr "仅当接入不支持 ITU-T G.988 Class 332 增强安全的老旧 OLT 时启用。"
+
+msgid "Operator ID (4 bytes)"
+msgstr "运营商 ID（4 字节）"
+
+msgid "Optical Link & Protocol"
+msgstr "光路与协议"
+
+msgid "Optical Transceiver Telemetry (BOSA DDMI)"
+msgstr "光模块实时遥测（BOSA DDMI）"
+
+msgid "Optional (max 14 bytes)"
+msgstr "可选（最多 14 字节）"
+
+msgid "Optional (max 20 bytes)"
+msgstr "可选（最多 20 字节）"
+
+msgid "Optional 12-bit GEM Port-ID (1–4095) for non-standard OLT profiles."
+msgstr "用于非标准 OLT 模板的可选 12 位 GEM Port-ID（1–4095）。"
+
+msgid "Optional 4-byte operator ID (e.g. CTC , CUCC, CMCC)."
+msgstr "可选 4 字节运营商 ID（如 CTC 、CUCC、CMCC）。"
+
+msgid "PLOAM Password / Registration-ID Authentication"
+msgstr "PLOAM 密码 / Registration-ID 认证"
+
+msgid "PON Protocol Mode"
+msgstr "PON 协议模式"
+
+msgid "PON Serial Number (16-hex)"
+msgstr "PON 序列号（16 位十六进制）"
+
+msgid "PON Serial Number (FSAN / 12-char)"
+msgstr "PON 序列号（FSAN / 12 位）"
+
+msgid "PON Uplink"
+msgstr "PON 上联"
+
+msgid "Plain PLOAM password must be at most 10 bytes."
+msgstr "明文 PLOAM 密码最多 10 字节。"
+
+msgid "Protocol Disabled"
+msgstr "协议已关闭"
+
+msgid "Protocol-level vendor and device identity attributes announced to the upstream OLT."
+msgstr "向局端 OLT 上报的协议级厂商与设备身份属性。"
+
+msgid "RX Power"
+msgstr "接收光功率"
+
+msgid "Read-Only Protected"
+msgstr "只读保护"
+
+msgid "Reading factory partition (read-only)…"
+msgstr "正在只读读取工厂分区…"
+
+msgid "Registration-ID text must be at most 36 bytes."
+msgstr "Registration-ID 文本最多 36 字节。"
+
+msgid "Right zero-pad (CTC default)"
+msgstr "右补零（CTC 默认）"
+
+msgid "Role"
+msgstr "角色"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Runtime Override"
+msgstr "运行时覆盖"
+
+msgid "SBU"
+msgstr "SBU"
+
+msgid "SFU (Bridge)"
+msgstr "SFU（桥接型）"
+
+msgid "SHA-256 verification failed"
+msgstr "SHA-256 校验失败"
+
+msgid "Select an active GPON / XG(S)-PON or EPON mode in Optical Link & Protocol to edit OMCI / OAM identity fields."
+msgstr "请先在“光路与协议”中选择有效的 GPON / XG(S)-PON 或 EPON 模式后再编辑 OMCI / OAM 身份参数。"
+
+msgid "Select an active GPON / XG(S)-PON or EPON mode in Optical Link & Protocol to edit authentication fields. Saved fields remain intact."
+msgstr "请先在“光路与协议”中选择有效的 GPON / XG(S)-PON 或 EPON 模式后再编辑认证参数。已保存字段会完整保留。"
+
+msgid "Select the mode matching your ISP fiber line. Mode 0 (Off) keeps the laser parked."
+msgstr "请选择与运营商光纤线路匹配的模式，模式 0（关闭）保持激光停泊。"
+
+msgid "Selects carrier-specific protocol defaults when fields are left automatic."
+msgstr "当字段保持自动时，选择对应运营商的协议默认值。"
+
+msgid "Shut Off (Safe)"
+msgstr "安全关闭"
+
+msgid "Size mismatch: expected %d bytes, received %d bytes"
+msgstr "大小不匹配：预期 %d 字节，实际接收 %d 字节"
+
+msgid "SoC Platform"
+msgstr "SoC 平台"
+
+msgid "Software Version"
+msgstr "软件版本"
+
+msgid "Source"
+msgstr "来源状态"
+
+msgid "Space-separated 2-digit hex versions (e.g. 21 30)."
+msgstr "以空格分隔的 2 位十六进制版本号（如 21 30）。"
+
+msgid "Speed"
+msgstr "速率"
+
+msgid "Standard IEEE 802.3ah"
+msgstr "标准 IEEE 802.3ah"
+
+msgid "Supply Voltage"
+msgstr "供电电压"
+
+msgid "Supported: %s"
+msgstr "支持：%s"
+
+msgid "TX Power"
+msgstr "发射光功率"
+
+msgid "Timeout in seconds for Alloc-ID watchdog recovery (0 disables)."
+msgstr "Alloc-ID 看门狗恢复超时时间（秒，0 表示禁用）。"
+
+msgid "To change SN, ONU MAC, or LOID, open Line & Authentication. Clearing an override field immediately restores the factory default without writing flash."
+msgstr "修改 SN、ONU MAC 或 LOID 请前往“线路与认证”页，清空对应字段即可立即恢复出厂默认值，全程不擦写闪存。"
+
+msgid "Unexpected backup error"
+msgstr "备份时发生未知错误"
+
+msgid "Unified runtime configuration for optical protocol, laser safety, ISP credentials, and OMCI/OAM identity."
+msgstr "光路协议、激光安全、运营商认证与 OMCI/OAM 身份的统一运行时配置。"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Unsupported by optical module"
+msgstr "当前光模块不支持"
+
+msgid "Vendor ID must be exactly 4 alphanumeric characters."
+msgstr "厂商标识必须为恰好 4 位字母或数字字符。"
+
+msgid "WAN Interface Settings"
+msgstr "WAN 接口设置"
+
+msgid "Warm"
+msgstr "偏温"
+
+msgid "Warning: the current optical module does not support %s. Select a supported mode or Off (0)."
+msgstr "警告：当前光模块不支持 %s，请选择支持的模式或关闭（0）。"
+
+msgid "XG/XGS-PON Registration-ID (36 bytes)"
+msgstr "XG/XGS-PON Registration-ID（36 字节）"
+
+msgid "text:<=36B or hex:up to 72 hex digits"
+msgstr "text:≤36 字节或 hex:最多 72 位十六进制"
+
+msgid "%d Harts"
+msgstr "%d 核心"
+
+msgid "%d faults"
+msgstr "%d 次故障"
+
+msgid "%d flows"
+msgstr "%d 条流"
+
+msgid "%d ports up"
+msgstr "%d 个端口已连接"
+
+msgid "%d/%d Online"
+msgstr "%d/%d 在线"
+
+msgid "%s SRAM + %s DRAM"
+msgstr "%s SRAM + %s DRAM"
+
+msgid "%s hits"
+msgstr "命中 %s"
+
+msgid "5-Tuple (Orig → NAT)"
+msgstr "五元组（原始 → NAT）"
+
+msgid "64-Slot IFC · PPPoE / L2B"
+msgstr "64 槽位 IFC · PPPoE / L2B"
+
+msgid "AN7581 Dual-PPE FOE table holds %s SRAM + %s DRAM slots (%s total). BND entries bypass the CPU at line rate; UNB entries are hardware learning / pre-bind candidates."
+msgstr "AN7581 双 PPE FOE 表包含 %s SRAM + %s DRAM 槽位（共 %s 个）。BND 表项由硬件线速旁路 CPU 转发；UNB 表项为硬件学习/预绑定候选流。"
+
+msgid "Active HW Flows"
+msgstr "活动硬件流"
+
+msgid "Airoha AN7581 Hardware Offload Data Path"
+msgstr "Airoha AN7581 硬件卸载数据通路"
+
+msgid "All Entries (BND+UNB)"
+msgstr "全部表项（BND+UNB）"
+
+msgid "BND %s / %s"
+msgstr "已绑定 %s / %s"
+
+msgid "Bound Only (BND)"
+msgstr "仅已绑定（BND）"
+
+msgid "Bypassed"
+msgstr "未旁路"
+
+msgid "CPU Bypass"
+msgstr "CPU 旁路"
+
+msgid "CPU RX"
+msgstr "CPU 接收"
+
+msgid "CPU Slow Path & Flow Setup"
+msgstr "CPU 慢速路径与流建立"
+
+msgid "CPU TX"
+msgstr "CPU 发送"
+
+msgid "Click Refresh Flows to inspect live PPE1/PPE2 entries."
+msgstr "点击“刷新流表”以查看实时 PPE1/PPE2 表项。"
+
+msgid "Cluster Load %s%%"
+msgstr "集群负载 %s%%"
+
+msgid "DPI & xPON DBA"
+msgstr "DPI 与 xPON DBA"
+
+msgid "DSCP Ring · TX"
+msgstr "DSCP 描述符环 · 发送"
+
+msgid "Dequeue to GDM·QDMA"
+msgstr "出队至 GDM·QDMA"
+
+msgid "Direction / Egress"
+msgstr "方向 / 出接口"
+
+msgid "Downstream"
+msgstr "下行"
+
+msgid "Downstream Fast Path: %s → %s/PSE → PPE1/2 → IFC/FE → QDMA → LAN"
+msgstr "下行快速路径：%s → %s/PSE → PPE1/2 → IFC/FE → QDMA → LAN"
+
+msgid "Downstream Fast Path: PON → GDM2/PSE → PPE1/2 → IFC/FE → QDMA0 → LAN"
+msgstr "下行快速路径：PON → GDM2/PSE → PPE1/2 → IFC/FE → QDMA0 → LAN"
+
+msgid "Dual-Direction SQM"
+msgstr "双向 SQM 流控"
+
+msgid "Dual-PPE (PPE1+PPE2)"
+msgstr "双 PPE（PPE1+PPE2）"
+
+msgid "Dual-PPE + OpenNPU"
+msgstr "双 PPE + OpenNPU"
+
+msgid "Dual-PPE Active"
+msgstr "双 PPE 已启用"
+
+msgid "Dual-PPE idle"
+msgstr "双 PPE 空闲"
+
+msgid "Encap / decap · Multicast"
+msgstr "隧道封装 / 解封装 · 组播"
+
+msgid "Enqueue to PPE"
+msgstr "入队至 PPE"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "FE PSE Switch Bus"
+msgstr "FE PSE 交换总线"
+
+msgid "Failed to read hardware flow table: %s"
+msgstr "读取硬件流表失败：%s"
+
+msgid "Filter IP, port, slot…"
+msgstr "筛选 IP、端口或槽位…"
+
+msgid "First-packet flow setup & L7 DPI · Slow path"
+msgstr "首包建流与 L7 DPI 识别 · 慢速路径"
+
+msgid "Free DSCP %s"
+msgstr "空闲 DSCP %s"
+
+msgid "FullCone Off"
+msgstr "FullCone 关闭"
+
+msgid "FullCone On"
+msgstr "FullCone 开启"
+
+msgid "HW"
+msgstr "硬件"
+
+msgid "HW Bypassed"
+msgstr "硬件已旁路"
+
+msgid "HW Off"
+msgstr "硬件关"
+
+msgid "HW On"
+msgstr "硬件开"
+
+msgid "Hardware Acceleration & Offload"
+msgstr "硬件加速与卸载"
+
+msgid "Hardware Queues & IFC"
+msgstr "硬件队列与 IFC"
+
+msgid "Hardware flow table debug interface is currently unavailable."
+msgstr "硬件流表调试接口当前不可用。"
+
+msgid "Hardware offloading requires software flow offloading to be enabled in Firewall settings."
+msgstr "硬件卸载需要在防火墙设置中同时启用软件流卸载。"
+
+msgid "Hart %d"
+msgstr "Hart %d"
+
+msgid "Hit Bytes"
+msgstr "命中字节"
+
+msgid "Hit Packets"
+msgstr "命中报文"
+
+msgid "IFC %d/%d slots"
+msgstr "IFC %d/%d 槽位"
+
+msgid "IFC %d/%d · Hits %s"
+msgstr "IFC %d/%d · 命中 %s"
+
+msgid "IFC + FE Rewrite"
+msgstr "IFC + FE 报文改写"
+
+msgid "IFC unavailable"
+msgstr "IFC 不可用"
+
+msgid "Inspect Hardware Flow Table (%d bound · %d total entries)"
+msgstr "查看硬件流表（%d 条已绑定 · 共 %d 条表项）"
+
+msgid "Inspect Hardware Flow Table (0 bound · %d learning entries)"
+msgstr "查看硬件流表（0 条已绑定 · %d 条学习中表项）"
+
+msgid "Inspect Hardware Flow Table (no active entries)"
+msgstr "查看硬件流表（无活动表项）"
+
+msgid "Inspect Hardware Flow Table (unavailable)"
+msgstr "查看硬件流表（不可用）"
+
+msgid "L7 DPI · DBA scheduler"
+msgstr "L7 DPI · DBA 动态带宽调度"
+
+msgid "LAN (%s)"
+msgstr "LAN（%s）"
+
+msgid "LAN Ports (GDM1)"
+msgstr "LAN 端口（GDM1）"
+
+msgid "LAN → PON"
+msgstr "LAN → PON"
+
+msgid "LAN → WAN"
+msgstr "LAN → WAN"
+
+msgid "Laser Off"
+msgstr "激光已关"
+
+msgid "Learning (CPU)"
+msgstr "学习中（CPU）"
+
+msgid "Learning (UNB) %s"
+msgstr "学习中（UNB）%s"
+
+msgid "Link Up"
+msgstr "已连接"
+
+msgid "Load %s%%"
+msgstr "负载 %s%%"
+
+msgid "Loading…"
+msgstr "正在加载…"
+
+msgid "MB Timeouts %d"
+msgstr "邮箱超时 %d"
+
+msgid "MB Timeouts: %d"
+msgstr "邮箱超时：%d"
+
+msgid "Manage OpenNPU"
+msgstr "管理 OpenNPU"
+
+msgid "No Dual-PPE flow entries match the current filter."
+msgstr "没有匹配当前筛选条件的双 PPE 流表项。"
+
+msgid "No bound (BND) entries right now; %d learning (UNB) entries exist in Dual-PPE."
+msgstr "当前没有已绑定（BND）表项；双 PPE 中存在 %d 条学习中（UNB）表项。"
+
+msgid "No bound queued flows yet"
+msgstr "暂无已绑定的排队流"
+
+msgid "No physical link"
+msgstr "无物理链路"
+
+msgid "Not Enabled"
+msgstr "未启用"
+
+msgid "Not in flowtable"
+msgstr "未加入流表"
+
+msgid "Not in wan zone"
+msgstr "未加入 wan 区域"
+
+msgid "Offload Mode"
+msgstr "卸载模式"
+
+msgid "Offload flows to Dual-PPE"
+msgstr "将流卸载至双 PPE"
+
+msgid "OpenNPU 8-Hart Offload"
+msgstr "OpenNPU 8 核协同卸载"
+
+msgid "OpenNPU Cluster"
+msgstr "OpenNPU 集群"
+
+msgid "OpenNPU RV32 Coprocessor Cluster (%d Harts)"
+msgstr "OpenNPU RV32 协处理器集群（%d 核心）"
+
+msgid "OpenNPU RV32 Coprocessor Cluster (%d/%d Online)"
+msgstr "OpenNPU RV32 协处理器集群（%d/%d 在线）"
+
+msgid "Other"
+msgstr "其他"
+
+msgid "PLOAM Password"
+msgstr "PLOAM 密码"
+
+msgid "PON Port (GDM2)"
+msgstr "PON 端口（GDM2）"
+
+msgid "PON → LAN"
+msgstr "PON → LAN"
+
+msgid "PPE Bound"
+msgstr "PPE 已绑定"
+
+msgid "PPE Ready"
+msgstr "PPE 就绪"
+
+msgid "PPE1 + PPE2 Lookup"
+msgstr "PPE1 + PPE2 查表"
+
+msgid "PPPoE · NAT · VLAN"
+msgstr "PPPoE · NAT · VLAN"
+
+msgid "Protocol filter"
+msgstr "协议筛选"
+
+msgid "QDMA status unavailable"
+msgstr "QDMA 状态不可用"
+
+msgid "Queue / DSCP"
+msgstr "队列 / DSCP"
+
+msgid "Reading Dual-PPE flow entries…"
+msgstr "正在读取双 PPE 流表项…"
+
+msgid "Refresh Flows"
+msgstr "刷新流表"
+
+msgid "Refreshing…"
+msgstr "正在刷新…"
+
+msgid "Roles: %s"
+msgstr "角色：%s"
+
+msgid "SRAM %s / DRAM %s"
+msgstr "SRAM %s / DRAM %s"
+
+msgid "SRAM %s · DRAM %s"
+msgstr "SRAM %s · DRAM %s"
+
+msgid "SW Flowtable Only"
+msgstr "仅软件流表"
+
+msgid "SW Off"
+msgstr "软件关"
+
+msgid "SW On"
+msgstr "软件开"
+
+msgid "Serial (ASCII)"
+msgstr "序列号（ASCII）"
+
+msgid "Show All Entries (BND+UNB)"
+msgstr "显示全部表项（BND+UNB）"
+
+msgid "Showing %d of %d"
+msgstr "显示 %d / %d"
+
+msgid "Showing first %d of %d matching entries (BND %d · UNB %d). Narrow with protocol or text filters."
+msgstr "显示前 %d / %d 条匹配表项（BND %d · UNB %d），可通过协议或关键词进一步筛选。"
+
+msgid "Slow-path DMA RX"
+msgstr "慢速路径 DMA 接收"
+
+msgid "Slow-path TX"
+msgstr "慢速路径发送"
+
+msgid "Software flowtable / CPU forwarding"
+msgstr "软件流表 / CPU 转发"
+
+msgid "Standard kernel forwarding (via CPU)"
+msgstr "标准内核转发（经由 CPU）"
+
+msgid "State / Tier"
+msgstr "状态 / 存储层"
+
+msgid "The Dual-PPE flow table returned no entries."
+msgstr "双 PPE 流表未返回任何表项。"
+
+msgid "Total %s entries"
+msgstr "共 %s 条表项"
+
+msgid "Tunnel %s"
+msgstr "隧道 %s"
+
+msgid "Tunnel & IPTV M2U"
+msgstr "隧道与 IPTV M2U"
+
+msgid "Type / Encap"
+msgstr "类型 / 封装"
+
+msgid "UL / DL queue shaping"
+msgstr "上行 / 下行队列整形"
+
+msgid "UNB %s learning"
+msgstr "UNB %s 条学习中"
+
+msgid "Unassigned"
+msgstr "未分配"
+
+msgid "Up / Down Paths"
+msgstr "上行 / 下行路径"
+
+msgid "Upstream"
+msgstr "上行"
+
+msgid "Upstream Fast Path: LAN → %s/PSE → PPE1/2 → IFC/FE → QDMA → %s"
+msgstr "上行快速路径：LAN → %s/PSE → PPE1/2 → IFC/FE → QDMA → %s"
+
+msgid "Upstream Fast Path: LAN → GDM1/PSE → PPE1/2 → IFC/FE → QDMA1 → PON"
+msgstr "上行快速路径：LAN → GDM1/PSE → PPE1/2 → IFC/FE → QDMA1 → PON"
+
+msgid "WAN Port (%s)"
+msgstr "WAN 端口（%s）"
+
+msgid "WAN → LAN"
+msgstr "WAN → LAN"
+
+msgid "Wi-Fi WFO Offload"
+msgstr "Wi-Fi WFO 硬件卸载"
+
+msgid "Wireless RX/TX rings"
+msgstr "无线收发描述符环"
+
+msgid "flows"
+msgstr "条流"
+
+msgid "offline"
+msgstr "离线"
+
+msgid "online"
+msgstr "在线"
+
+msgid "unassigned"
+msgstr "未分配"

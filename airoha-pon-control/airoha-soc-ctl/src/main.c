@@ -23,8 +23,8 @@
 #include <string.h>
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
-#define SOC_PPE_SRAM_ENTRIES 8192U
-#define SOC_PPE_DRAM_ENTRIES 57344U
+#define SOC_PPE_SRAM_ENTRIES_PER_PPE 8192U
+#define SOC_PPE_DRAM_ENTRIES         16384U
 
 static bool g_json;
 
@@ -290,6 +290,12 @@ static const char *npu_role_name(uint32_t role)
 		return "sqm";
 	case 8:
 		return "tr471";
+	case 9:
+		return "dpi";
+	case 10:
+		return "sqm-dl";
+	case 11:
+		return "tunnel-decap";
 	default:
 		return "unknown";
 	}
@@ -300,7 +306,7 @@ static bool role_from_string(const char *text, uint32_t *role)
 	uint32_t value;
 
 	if (parse_u32(text, &value)) {
-		if (value <= 8) {
+		if (value <= AIROHA_NPU_ROLE_MAX) {
 			*role = value;
 			return true;
 		}
@@ -316,14 +322,23 @@ static bool role_from_string(const char *text, uint32_t *role)
 		*role = 3;
 	} else if (strcmp(text, "dba") == 0 || strcmp(text, "xpon-dba") == 0) {
 		*role = 4;
-	} else if (strcmp(text, "tunnel") == 0 || strcmp(text, "tunnel-ipv6") == 0) {
+	} else if (strcmp(text, "tunnel") == 0 || strcmp(text, "tunnel-ipv6") == 0 ||
+		   strcmp(text, "tunnel-encap") == 0 || strcmp(text, "tunnel_encap") == 0) {
 		*role = 5;
 	} else if (strcmp(text, "m2u") == 0 || strcmp(text, "iptv-m2u") == 0) {
 		*role = 6;
-	} else if (strcmp(text, "sqm") == 0 || strcmp(text, "fq-codel") == 0) {
+	} else if (strcmp(text, "sqm") == 0 || strcmp(text, "fq-codel") == 0 ||
+		   strcmp(text, "sqm-ul") == 0 || strcmp(text, "sqm_ul") == 0) {
 		*role = 7;
 	} else if (strcmp(text, "tr471") == 0 || strcmp(text, "tr-471") == 0) {
 		*role = 8;
+	} else if (strcmp(text, "dpi") == 0 || strcmp(text, "dpi-audit") == 0 ||
+		   strcmp(text, "dpi_audit") == 0) {
+		*role = 9;
+	} else if (strcmp(text, "sqm-dl") == 0 || strcmp(text, "sqm_dl") == 0) {
+		*role = 10;
+	} else if (strcmp(text, "tunnel-decap") == 0 || strcmp(text, "tunnel_decap") == 0) {
+		*role = 11;
 	} else {
 		return false;
 	}
@@ -379,11 +394,29 @@ fail:
 	return rc;
 }
 
+static const char *soc_chip_name(uint32_t family, char *buf, size_t cap)
+{
+	switch (family) {
+	case 0x7581U:
+	case 0x000eU:
+		return "AN7581";
+	case 0x7583U:
+		return "AN7583";
+	case 0x7552U:
+		return "AN7552";
+	default:
+		snprintf(buf, cap, "0x%04" PRIx32, family);
+		return buf;
+	}
+}
+
 static int cmd_caps(void)
 {
 	struct airoha_nl nl;
 	struct airoha_nl_msg msg;
 	struct caps_result caps;
+	char chip_buf[16];
+	const char *chip_name;
 	uint16_t family;
 	int rc;
 
@@ -403,16 +436,19 @@ static int cmd_caps(void)
 	if (rc < 0 || !caps.seen)
 		return read_error(&nl, "GET_CAPS");
 
+	chip_name = soc_chip_name(caps.chip_family, chip_buf, sizeof(chip_buf));
 	if (g_json) {
-		printf("{\"chip_family\":%" PRIu32 ",\"chip_revision\":%" PRIu32
+		fputs("{\"chip_name\":", stdout);
+		json_string(chip_name);
+		printf(",\"chip_family\":%" PRIu32 ",\"chip_revision\":%" PRIu32
 		       ",\"hart_count\":%" PRIu32 ",\"has_ppe2\":%s,\"has_fttr_olt\":%s"
 		       ",\"driver_abi\":%" PRIu32 "}\n",
 		       caps.chip_family, caps.chip_revision, caps.hart_count,
 		       caps.has_ppe2 ? "true" : "false",
 		       caps.has_fttr_olt ? "true" : "false", caps.driver_abi);
 	} else {
-		printf("Chip family: %" PRIu32 "\n", caps.chip_family);
-		printf("Chip revision: %" PRIu32 "\n", caps.chip_revision);
+		printf("Chip: %s (0x%04" PRIx32 " rev %" PRIu32 ")\n",
+		       chip_name, caps.chip_family, caps.chip_revision);
 		printf("NPU hart count: %" PRIu32 "\n", caps.hart_count);
 		printf("PPE2 present: %s\n", caps.has_ppe2 ? "yes" : "no");
 		printf("FTTR OLT present: %s\n", caps.has_fttr_olt ? "yes" : "no");
@@ -545,12 +581,56 @@ static int cmd_xpon_state(void)
 struct xpon_auth_result {
 	char loid[128];
 	char password[128];
+	uint8_t ploam_password[AIROHA_NL_PLOAM_PASSWORD_LEN];
+	size_t ploam_password_len;
+	uint8_t reg_id_bytes[AIROHA_NL_REG_ID_LEN];
+	size_t reg_id_len;
 	uint8_t serial[AIROHA_NL_SERIAL_NUMBER_LEN];
 	uint32_t reg_id;
 	char vendor[128];
+	uint8_t onu_mac[AIROHA_NL_MAC_LEN];
+	uint8_t factory_mac[AIROHA_NL_MAC_LEN];
+	int have_onu_mac;
+	int have_factory_mac;
+	uint8_t onu_mac_override;
 	uint8_t auth_valid;
 	int seen;
 };
+
+static bool is_alnum_ascii(uint8_t c)
+{
+	return (c >= 'A' && c <= 'Z') ||
+	       (c >= 'a' && c <= 'z') ||
+	       (c >= '0' && c <= '9');
+}
+
+static void format_serial_ascii(const uint8_t serial[AIROHA_NL_SERIAL_NUMBER_LEN],
+				char out[13])
+{
+	size_t i;
+	bool nonzero = false;
+
+	out[0] = '\0';
+	for (i = 0; i < AIROHA_NL_SERIAL_NUMBER_LEN; i++) {
+		if (serial[i] != 0)
+			nonzero = true;
+	}
+	if (!nonzero)
+		return;
+	for (i = 0; i < 4; i++) {
+		if (!is_alnum_ascii(serial[i]))
+			return;
+	}
+	snprintf(out, 13, "%c%c%c%c%02x%02x%02x%02x",
+		 (char)serial[0], (char)serial[1], (char)serial[2], (char)serial[3],
+		 serial[4], serial[5], serial[6], serial[7]);
+}
+
+static void format_mac_str(const uint8_t mac[AIROHA_NL_MAC_LEN], char out[18])
+{
+	snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
+		 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
 
 static int xpon_auth_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			const uint8_t *attrs, size_t attrs_len, void *ctx)
@@ -570,6 +650,30 @@ static int xpon_auth_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			     sizeof(out->password));
 	if (rc < 0)
 		goto fail;
+	rc = airoha_nl_attr_find(attrs, attrs_len, AIROHA_XPON_A_PLOAM_PASSWORD, &attr);
+	if (rc < 0)
+		goto fail;
+	if (rc > 0) {
+		if (attr.len > sizeof(out->ploam_password)) {
+			rc = -EPROTO;
+			goto fail;
+		}
+		if (attr.len > 0)
+			memcpy(out->ploam_password, attr.data, attr.len);
+		out->ploam_password_len = attr.len;
+	}
+	rc = airoha_nl_attr_find(attrs, attrs_len, AIROHA_XPON_A_REG_ID_BYTES, &attr);
+	if (rc < 0)
+		goto fail;
+	if (rc > 0) {
+		if (attr.len > sizeof(out->reg_id_bytes)) {
+			rc = -EPROTO;
+			goto fail;
+		}
+		if (attr.len > 0)
+			memcpy(out->reg_id_bytes, attr.data, attr.len);
+		out->reg_id_len = attr.len;
+	}
 	rc = airoha_nl_attr_find(attrs, attrs_len, AIROHA_XPON_A_SERIAL_NUMBER, &attr);
 	if (rc <= 0 || attr.len != sizeof(out->serial))
 		goto fail;
@@ -579,6 +683,31 @@ static int xpon_auth_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 		goto fail;
 	rc = get_attr_string(attrs, attrs_len, AIROHA_XPON_A_VENDOR, out->vendor, sizeof(out->vendor));
 	if (rc < 0)
+		goto fail;
+	rc = airoha_nl_attr_find(attrs, attrs_len, AIROHA_XPON_A_ONU_MAC, &attr);
+	if (rc < 0)
+		goto fail;
+	if (rc > 0) {
+		if (attr.len != sizeof(out->onu_mac)) {
+			rc = -EPROTO;
+			goto fail;
+		}
+		memcpy(out->onu_mac, attr.data, sizeof(out->onu_mac));
+		out->have_onu_mac = 1;
+	}
+	rc = airoha_nl_attr_find(attrs, attrs_len, AIROHA_XPON_A_FACTORY_MAC, &attr);
+	if (rc < 0)
+		goto fail;
+	if (rc > 0) {
+		if (attr.len != sizeof(out->factory_mac)) {
+			rc = -EPROTO;
+			goto fail;
+		}
+		memcpy(out->factory_mac, attr.data, sizeof(out->factory_mac));
+		out->have_factory_mac = 1;
+	}
+	rc = get_attr_u8(attrs, attrs_len, AIROHA_XPON_A_ONU_MAC_OVERRIDE, &out->onu_mac_override);
+	if (rc < 0 && rc != -ENOENT)
 		goto fail;
 	rc = get_attr_u8(attrs, attrs_len, AIROHA_XPON_A_AUTH_VALID, &out->auth_valid);
 	if (rc < 0)
@@ -597,6 +726,10 @@ static int cmd_xpon_auth(void)
 	struct xpon_auth_result auth;
 	uint16_t family;
 	char serial_hex[AIROHA_NL_SERIAL_NUMBER_LEN * 2 + 1];
+	char serial_ascii[13];
+	char onu_mac_str[18] = "";
+	char factory_mac_str[18] = "";
+	size_t pw_len;
 	size_t i;
 	int rc;
 
@@ -617,22 +750,65 @@ static int cmd_xpon_auth(void)
 	for (i = 0; i < sizeof(auth.serial); i++)
 		sprintf(serial_hex + i * 2, "%02x", auth.serial[i]);
 	serial_hex[sizeof(auth.serial) * 2] = '\0';
+	format_serial_ascii(auth.serial, serial_ascii);
+	if (auth.have_onu_mac)
+		format_mac_str(auth.onu_mac, onu_mac_str);
+	if (auth.have_factory_mac)
+		format_mac_str(auth.factory_mac, factory_mac_str);
+	pw_len = strlen(auth.password);
 	if (g_json) {
 		fputs("{\"loid\":", stdout);
 		json_string(auth.loid);
 		fputs(",\"password\":", stdout);
-		json_string(auth.password[0] != '\0' ? "***" : "");
+		json_string(pw_len > 0 ? "***" : "");
+		printf(",\"password_set\":%s,\"password_len\":%zu",
+		       pw_len > 0 ? "true" : "false", pw_len);
+		printf(",\"ploam_password_set\":%s,\"ploam_password_len\":%zu",
+		       auth.ploam_password_len > 0 ? "true" : "false",
+		       auth.ploam_password_len);
+		printf(",\"reg_id_set\":%s,\"reg_id_len\":%zu",
+		       auth.reg_id_len > 0 ? "true" : "false",
+		       auth.reg_id_len);
 		fputs(",\"serial_number\":", stdout);
 		json_string(serial_hex);
+		fputs(",\"serial_ascii\":", stdout);
+		json_string(serial_ascii);
 		printf(",\"reg_id\":%" PRIu32 ",\"vendor\":", auth.reg_id);
 		json_string(auth.vendor);
+		fputs(",\"onu_mac\":", stdout);
+		json_string(onu_mac_str);
+		fputs(",\"factory_mac\":", stdout);
+		json_string(factory_mac_str);
+		printf(",\"onu_mac_override\":%s",
+		       auth.onu_mac_override ? "true" : "false");
 		printf(",\"auth_valid\":%s}\n", auth.auth_valid ? "true" : "false");
 	} else {
 		printf("LOID: %s\n", auth.loid[0] != '\0' ? auth.loid : "(not set)");
-		printf("Password: %s\n", auth.password[0] != '\0' ? "*** (redacted)" : "(not set)");
-		printf("Serial number: %s\n", serial_hex);
-		printf("Registration ID: %" PRIu32 "\n", auth.reg_id);
+		if (pw_len > 0)
+			printf("LOID password: *** (redacted, %zu bytes)\n", pw_len);
+		else
+			puts("LOID password: (not set)");
+		if (auth.ploam_password_len > 0)
+			printf("PLOAM password: *** (redacted, %zu bytes)\n",
+			       auth.ploam_password_len);
+		else
+			puts("PLOAM password: (not set)");
+		if (auth.reg_id_len > 0)
+			printf("Registration-ID: *** (redacted, %zu bytes)\n",
+			       auth.reg_id_len);
+		else
+			puts("Registration-ID: (not set)");
+		if (serial_ascii[0] != '\0')
+			printf("Serial number: %s (%s)\n", serial_hex, serial_ascii);
+		else
+			printf("Serial number: %s\n", serial_hex);
+		printf("Registration ID (u32): %" PRIu32 "\n", auth.reg_id);
 		printf("Vendor: %s\n", auth.vendor[0] != '\0' ? auth.vendor : "(not set)");
+		printf("ONU MAC: %s%s\n",
+		       onu_mac_str[0] != '\0' ? onu_mac_str : "(unavailable)",
+		       auth.have_onu_mac ? (auth.onu_mac_override ? " (override)" : " (factory)") : "");
+		printf("Factory MAC: %s\n",
+		       factory_mac_str[0] != '\0' ? factory_mac_str : "(unavailable)");
 		printf("Auth valid: %s\n", auth.auth_valid ? "yes" : "no");
 	}
 	return 0;
@@ -868,6 +1044,8 @@ static int cmd_xpon_bosa(void)
 
 struct ppe_result {
 	uint32_t entries;
+	uint32_t sram;
+	uint32_t dram;
 	uint32_t unbind_age;
 	uint8_t ppe2_present;
 	int seen;
@@ -885,6 +1063,12 @@ static int ppe_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 		return 0;
 	rc = get_attr_u32(attrs, attrs_len, AIROHA_QOS_A_PPE_ENTRIES, &out->entries);
 	if (rc < 0)
+		goto fail;
+	rc = get_attr_u32(attrs, attrs_len, AIROHA_QOS_A_PPE_SRAM, &out->sram);
+	if (rc < 0 && rc != -ENOENT)
+		goto fail;
+	rc = get_attr_u32(attrs, attrs_len, AIROHA_QOS_A_PPE_DRAM, &out->dram);
+	if (rc < 0 && rc != -ENOENT)
 		goto fail;
 	rc = get_attr_u32(attrs, attrs_len, AIROHA_QOS_A_PPE_UNBIND_AGE, &out->unbind_age);
 	if (rc < 0)
@@ -904,6 +1088,9 @@ static int cmd_ppe_overview(void)
 	struct airoha_nl nl;
 	struct airoha_nl_msg msg;
 	struct ppe_result ppe;
+	uint32_t sram_cap;
+	uint32_t dram_cap;
+	uint32_t total_cap;
 	uint16_t family;
 	int rc;
 
@@ -928,21 +1115,35 @@ static int cmd_ppe_overview(void)
 	if (rc < 0)
 		return read_error(&nl, "GET_PPE_OVERVIEW");
 
+	sram_cap = (ppe.seen && ppe.ppe2_present) ?
+		   (SOC_PPE_SRAM_ENTRIES_PER_PPE * 2U) :
+		   SOC_PPE_SRAM_ENTRIES_PER_PPE;
+	dram_cap = SOC_PPE_DRAM_ENTRIES;
+	total_cap = sram_cap + dram_cap;
+
 	if (g_json) {
 		printf("{\"ppe1_present\":%s,\"ppe2_present\":%s,\"entries\":%" PRIu32
-		       ",\"sram_entries\":%u,\"dram_entries\":%u,\"unbind_age\":%" PRIu32 "}\n",
+		       ",\"sram_used\":%" PRIu32 ",\"dram_used\":%" PRIu32
+		       ",\"sram_entries\":%" PRIu32 ",\"dram_entries\":%" PRIu32
+		       ",\"total_entries\":%" PRIu32 ",\"unbind_age\":%" PRIu32 "}\n",
 		       ppe.seen ? "true" : "false",
-		       (ppe.seen && ppe.ppe2_present) ? "true" : "false", ppe.entries,
-		       SOC_PPE_SRAM_ENTRIES, SOC_PPE_DRAM_ENTRIES, ppe.unbind_age);
+		       (ppe.seen && ppe.ppe2_present) ? "true" : "false",
+		       ppe.entries, ppe.sram, ppe.dram,
+		       sram_cap, dram_cap, total_cap, ppe.unbind_age);
 	} else {
 		puts("PPE overview");
 		printf("  PPE1: %s\n", ppe.seen ? "present" : "absent");
 		printf("  PPE2: %s\n", (ppe.seen && ppe.ppe2_present) ? "present" : "absent");
 		printf("  Used entries: %" PRIu32 "\n", ppe.entries);
-		printf("  SRAM capacity: %u entries\n", SOC_PPE_SRAM_ENTRIES);
-		printf("  DRAM capacity: %u entries\n", SOC_PPE_DRAM_ENTRIES);
-		printf("  Total table capacity: %u entries (63.5K architecture)\n",
-		       SOC_PPE_SRAM_ENTRIES + SOC_PPE_DRAM_ENTRIES);
+		printf("  SRAM used / capacity: %" PRIu32 " / %" PRIu32 " entries\n",
+		       ppe.sram, sram_cap);
+		printf("  DRAM used / capacity: %" PRIu32 " / %" PRIu32 " entries\n",
+		       ppe.dram, dram_cap);
+		printf("  Total table capacity: %" PRIu32 " entries (%s)\n",
+		       total_cap,
+		       (ppe.seen && ppe.ppe2_present) ?
+		       "Dual-PPE 16K SRAM + 16K DRAM" :
+		       "Single-PPE 8K SRAM + 16K DRAM");
 		printf("  Unbind age: %" PRIu32 " s\n", ppe.unbind_age);
 	}
 	return 0;
@@ -1236,6 +1437,7 @@ struct npu_hart {
 	uint32_t role;
 	uint32_t heartbeat;
 	uint32_t faults;
+	uint32_t busy_pct_x10;
 	uint8_t online;
 	uint8_t clock_on;
 	char app[64];
@@ -1248,6 +1450,10 @@ struct npu_result {
 	int have_magic;
 	uint32_t wifi_profile;
 	int have_wifi_profile;
+	uint32_t firmware_bytes;
+	int have_fw_bytes;
+	uint64_t mailbox_timeouts;
+	int have_timeouts;
 };
 
 static int npu_hart_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
@@ -1255,6 +1461,7 @@ static int npu_hart_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 {
 	struct npu_result *out = ctx;
 	struct npu_hart *h;
+	uint32_t bp = 0;
 	int rc;
 
 	(void)cmd;
@@ -1282,6 +1489,10 @@ static int npu_hart_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 	rc = get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_FAULTS, &h->faults);
 	if (rc < 0)
 		goto fail;
+	if (get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_BUSY_PCT_X10, &bp) == 0)
+		h->busy_pct_x10 = bp > 1000U ? 1000U : bp;
+	else
+		h->busy_pct_x10 = 0;
 	out->count++;
 	return 0;
 fail:
@@ -1293,7 +1504,8 @@ static int npu_mailbox_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 			  const uint8_t *attrs, size_t attrs_len, void *ctx)
 {
 	struct npu_result *out = ctx;
-	uint32_t magic;
+	uint32_t magic, fw_bytes;
+	uint64_t timeouts;
 	int rc;
 
 	(void)cmd;
@@ -1308,6 +1520,14 @@ static int npu_mailbox_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
 	if (get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_WIFI_PROFILE, &magic) == 0) {
 		out->wifi_profile = magic;
 		out->have_wifi_profile = 1;
+	}
+	if (get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_FIRMWARE_BYTES, &fw_bytes) == 0) {
+		out->firmware_bytes = fw_bytes;
+		out->have_fw_bytes = 1;
+	}
+	if (get_attr_u64(attrs, attrs_len, AIROHA_NPU_A_MAILBOX_TIMEOUTS, &timeouts) == 0) {
+		out->mailbox_timeouts = timeouts;
+		out->have_timeouts = 1;
 	}
 	return 0;
 }
@@ -1400,6 +1620,14 @@ static int cmd_npu_status(void)
 			printf(",\"wifi_profile\":%" PRIu32, result.wifi_profile);
 		else
 			printf(",\"wifi_profile\":null");
+		if (result.have_fw_bytes)
+			printf(",\"firmware_bytes\":%" PRIu32, result.firmware_bytes);
+		else
+			printf(",\"firmware_bytes\":null");
+		if (result.have_timeouts)
+			printf(",\"mailbox_timeouts\":%" PRIu64, result.mailbox_timeouts);
+		else
+			printf(",\"mailbox_timeouts\":null");
 		fputs(",\"harts\":[", stdout);
 		for (i = 0; i < result.count; i++) {
 			const struct npu_hart *h = &result.harts[i];
@@ -1407,10 +1635,13 @@ static int cmd_npu_status(void)
 			if (i != 0)
 				putchar(',');
 			printf("{\"hart\":%" PRIu32 ",\"online\":%s,\"clock_on\":%s"
-			       ",\"heartbeat\":%" PRIu32 ",\"role\":%" PRIu32
-			       ",\"faults\":%" PRIu32 ",\"app\":",
+			       ",\"heartbeat\":%" PRIu32 ",\"busy_pct_x10\":%" PRIu32
+			       ",\"util_pct\":%" PRIu32 ".%" PRIu32
+			       ",\"role\":%" PRIu32 ",\"faults\":%" PRIu32 ",\"app\":",
 			       h->hart, h->online ? "true" : "false",
 			       h->clock_on ? "true" : "false", h->heartbeat,
+			       h->busy_pct_x10,
+			       h->busy_pct_x10 / 10U, h->busy_pct_x10 % 10U,
 			       h->role, h->faults);
 			json_string(h->app);
 			putchar('}');
@@ -1421,19 +1652,217 @@ static int cmd_npu_status(void)
 			puts("NPU: absent (no active harts)");
 		printf("NPU firmware ready magic: 0x%08" PRIx32 " (%" PRIu32 ")\n",
 		       result.ready_magic, result.ready_magic);
-		printf("%4s  %-12s  %6s  %8s  %10s  %8s  %s\n",
-		       "Hart", "Role", "Online", "Clock", "Heartbeat", "Faults", "App");
+		if (result.have_fw_bytes)
+			printf("NPU firmware size: %" PRIu32 " bytes\n", result.firmware_bytes);
+		else
+			puts("NPU firmware size: unknown");
+		if (result.have_timeouts)
+			printf("NPU mailbox timeouts: %" PRIu64 "\n", result.mailbox_timeouts);
+		else
+			puts("NPU mailbox timeouts: unknown");
+		printf("%4s  %-12s  %6s  %8s  %10s  %8s  %8s  %s\n",
+		       "Hart", "Role", "Online", "Clock", "Heartbeat", "Load", "Faults", "App");
 		for (i = 0; i < result.count; i++) {
 			const struct npu_hart *h = &result.harts[i];
 
-			printf("%4" PRIu32 "  %-12s  %6s  %8s  %10" PRIu32 "  %8" PRIu32 "  %s\n",
+			printf("%4" PRIu32 "  %-12s  %6s  %8s  %10" PRIu32
+			       "  %5" PRIu32 ".%" PRIu32 "%%  %8" PRIu32 "  %s\n",
 			       h->hart, npu_role_name(h->role),
 			       h->online ? "yes" : "no", h->clock_on ? "on" : "off",
-			       h->heartbeat, h->faults,
+			       h->heartbeat,
+			       h->busy_pct_x10 / 10U, h->busy_pct_x10 % 10U,
+			       h->faults,
 			       h->app[0] != '\0' ? h->app : "-");
 		}
 		if (result.count == 0)
 			puts("(no active NPU harts)");
+	}
+	return 0;
+}
+
+struct npu_app_stat {
+	uint32_t hart;
+	uint32_t role;
+	uint32_t state;
+	uint64_t processed;
+	uint64_t secondary;
+	uint64_t drops;
+	uint32_t aux[6];
+	char app[AIROHA_NL_MAX_APP_NAME_LEN];
+};
+
+struct npu_app_stats_result {
+	struct npu_app_stat apps[AIROHA_NL_NPU_HARTS];
+	size_t count;
+};
+
+static int npu_app_stats_cb(struct airoha_nl *nl, uint8_t cmd, uint8_t version,
+			    const uint8_t *attrs, size_t attrs_len, void *ctx)
+{
+	struct npu_app_stats_result *out = ctx;
+	struct npu_app_stat *a;
+	int rc;
+
+	(void)cmd;
+	(void)version;
+	if (out->count >= ARRAY_SIZE(out->apps)) {
+		airoha_nl_seterror(nl, "more than eight NPU app-stat records");
+		return -EOVERFLOW;
+	}
+	a = &out->apps[out->count];
+	memset(a, 0, sizeof(*a));
+	rc = get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_HART, &a->hart);
+	if (rc < 0)
+		goto fail;
+	rc = get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_ROLE, &a->role);
+	if (rc < 0)
+		goto fail;
+	rc = get_attr_string(attrs, attrs_len, AIROHA_NPU_A_APP_NAME,
+			     a->app, sizeof(a->app));
+	if (rc < 0)
+		goto fail;
+	rc = get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_APP_STATE, &a->state);
+	if (rc < 0)
+		goto fail;
+	(void)get_attr_u64(attrs, attrs_len, AIROHA_NPU_A_STAT_PROCESSED, &a->processed);
+	(void)get_attr_u64(attrs, attrs_len, AIROHA_NPU_A_STAT_SECONDARY, &a->secondary);
+	(void)get_attr_u64(attrs, attrs_len, AIROHA_NPU_A_STAT_DROPS, &a->drops);
+	(void)get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_STAT_AUX0, &a->aux[0]);
+	(void)get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_STAT_AUX1, &a->aux[1]);
+	(void)get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_STAT_AUX2, &a->aux[2]);
+	(void)get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_STAT_AUX3, &a->aux[3]);
+	(void)get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_STAT_AUX4, &a->aux[4]);
+	(void)get_attr_u32(attrs, attrs_len, AIROHA_NPU_A_STAT_AUX5, &a->aux[5]);
+	out->count++;
+	return 0;
+fail:
+	airoha_nl_seterror(nl, "GET_APP_STATS record missing or malformed attribute");
+	return rc;
+}
+
+static void format_npu_app_detail(const struct npu_app_stat *a,
+				  char *buf, size_t cap)
+{
+	switch (a->role) {
+	case AIROHA_NPU_ROLE_DPI:
+		snprintf(buf, cap,
+			 "sni=%" PRIu32 " http=%" PRIu32 " bt=%" PRIu32
+			 " rules=%" PRIu32 " audit_ev=%" PRIu32 " buckets=%" PRIu32,
+			 a->aux[0], a->aux[1], a->aux[2],
+			 a->aux[3], a->aux[4], a->aux[5]);
+		break;
+	case AIROHA_NPU_ROLE_SQM:
+	case AIROHA_NPU_ROLE_SQM_DL:
+		snprintf(buf, cap,
+			 "dir=%s qlen=%" PRIu32 " aqm=%" PRIu32 " flows=%" PRIu32
+			 " deq=%" PRIu32 " ring_drop=%" PRIu32,
+			 a->aux[3] ? "dl" : "ul",
+			 a->aux[0], a->aux[1], a->aux[2],
+			 a->aux[4], a->aux[5]);
+		break;
+	case AIROHA_NPU_ROLE_TUNNEL:
+	case AIROHA_NPU_ROLE_TUNNEL_DECAP:
+		snprintf(buf, cap,
+			 "dir=%s encap=%" PRIu32 " decap=%" PRIu32
+			 " mtu=%" PRIu32 " fmt=%" PRIu32 " room=%" PRIu32,
+			 a->aux[5] ? "decap" : "encap",
+			 a->aux[0], a->aux[1], a->aux[2],
+			 a->aux[3], a->aux[4]);
+		break;
+	case AIROHA_NPU_ROLE_M2U:
+		snprintf(buf, cap,
+			 "enabled=%" PRIu32 " seq=%" PRIu32
+			 " nobuf=%" PRIu32 " ring=%" PRIu32,
+			 a->aux[0], a->aux[1], a->aux[2], a->aux[3]);
+		break;
+	case AIROHA_NPU_ROLE_DBA:
+		snprintf(buf, cap,
+			 "demand=%" PRIu32 " grant=%" PRIu32
+			 " lmg_free=%" PRIu32 " flags=0x%" PRIx32 " seq=%" PRIu32,
+			 a->aux[0], a->aux[1], a->aux[2],
+			 a->aux[3], a->aux[4]);
+		break;
+	default:
+		snprintf(buf, cap,
+			 "aux=%" PRIu32 ",%" PRIu32 ",%" PRIu32
+			 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
+			 a->aux[0], a->aux[1], a->aux[2],
+			 a->aux[3], a->aux[4], a->aux[5]);
+		break;
+	}
+}
+
+static int cmd_npu_app_stats(void)
+{
+	struct airoha_nl nl;
+	struct airoha_nl_msg msg;
+	struct npu_app_stats_result result;
+	uint16_t family;
+	size_t i;
+	int rc;
+
+	rc = airoha_nl_open(&nl);
+	if (rc < 0)
+		return read_error(&nl, "netlink open");
+	if (airoha_nl_resolve_family(&nl, AIROHA_NL_NPU_FAMILY, &family) < 0) {
+		read_error(&nl, "resolve " AIROHA_NL_NPU_FAMILY);
+		airoha_nl_close(&nl);
+		return 1;
+	}
+	memset(&result, 0, sizeof(result));
+	airoha_nl_msg_init(&msg, family, AIROHA_NPU_CMD_GET_APP_STATS,
+			   AIROHA_NL_VERSION, NLM_F_DUMP);
+	rc = airoha_nl_transact(&nl, &msg, npu_app_stats_cb, &result);
+	airoha_nl_close(&nl);
+	if (rc == -ENODEV) {
+		result.count = 0;
+		rc = 0;
+	} else if (rc < 0) {
+		return read_error(&nl, "GET_APP_STATS");
+	}
+
+	if (g_json) {
+		fputs("{\"apps\":[", stdout);
+		for (i = 0; i < result.count; i++) {
+			const struct npu_app_stat *a = &result.apps[i];
+
+			if (i != 0)
+				putchar(',');
+			printf("{\"hart\":%" PRIu32 ",\"role\":%" PRIu32
+			       ",\"role_name\":",
+			       a->hart, a->role);
+			json_string(npu_role_name(a->role));
+			fputs(",\"app\":", stdout);
+			json_string(a->app);
+			printf(",\"state\":%" PRIu32 ",\"processed\":%" PRIu64
+			       ",\"secondary\":%" PRIu64 ",\"drops\":%" PRIu64
+			       ",\"aux0\":%" PRIu32 ",\"aux1\":%" PRIu32
+			       ",\"aux2\":%" PRIu32 ",\"aux3\":%" PRIu32
+			       ",\"aux4\":%" PRIu32 ",\"aux5\":%" PRIu32 "}",
+			       a->state, a->processed, a->secondary, a->drops,
+			       a->aux[0], a->aux[1], a->aux[2],
+			       a->aux[3], a->aux[4], a->aux[5]);
+		}
+		fputs("]}\n", stdout);
+	} else {
+		printf("%4s  %-12s  %-12s  %-5s  %10s  %10s  %8s  %s\n",
+		       "Hart", "Role", "App", "State",
+		       "Processed", "Secondary", "Drops", "Detail");
+		for (i = 0; i < result.count; i++) {
+			const struct npu_app_stat *a = &result.apps[i];
+			const char *state_str = (a->state == 1) ? "ok" :
+						(a->state == 2) ? "err" : "idle";
+			char detail[160];
+
+			format_npu_app_detail(a, detail, sizeof(detail));
+			printf("%4" PRIu32 "  %-12s  %-12s  %-5s  %10" PRIu64
+			       "  %10" PRIu64 "  %8" PRIu64 "  %s\n",
+			       a->hart, npu_role_name(a->role), a->app,
+			       state_str, a->processed, a->secondary,
+			       a->drops, detail);
+		}
+		if (result.count == 0)
+			puts("(no active NPU offload apps)");
 	}
 	return 0;
 }
@@ -1727,31 +2156,190 @@ static bool hex_nibble(char c, uint8_t *value)
 	return false;
 }
 
-static bool parse_hex16_serial(const char *text, uint8_t out[AIROHA_NL_SERIAL_NUMBER_LEN])
+static bool is_clear_keyword(const char *text)
 {
-	size_t i;
+	return text[0] == '\0' || strcmp(text, "clear") == 0 ||
+	       strcmp(text, "default") == 0;
+}
 
-	if (text == NULL || strlen(text) != 16)
-		return false;
-	for (i = 0; i < 8; i++) {
-		uint8_t hi, lo;
+static bool parse_hex_bytes(const char *hex, uint8_t *out, size_t max_bytes,
+			    size_t *out_len)
+{
+	size_t n_nibbles = 0;
+	uint8_t hi = 0;
+	const char *p;
 
-		if (!hex_nibble(text[i * 2], &hi) || !hex_nibble(text[i * 2 + 1], &lo))
+	for (p = hex; *p != '\0'; p++) {
+		uint8_t nib;
+
+		if (*p == ':' || *p == '-')
+			continue;
+		if (!hex_nibble(*p, &nib))
 			return false;
-		out[i] = (uint8_t)((hi << 4) | lo);
+		if ((n_nibbles & 1U) == 0) {
+			if (n_nibbles / 2 >= max_bytes)
+				return false;
+			hi = nib;
+		} else {
+			out[n_nibbles / 2] = (uint8_t)((hi << 4) | nib);
+		}
+		n_nibbles++;
 	}
+	if ((n_nibbles & 1U) != 0)
+		return false;
+	*out_len = n_nibbles / 2;
 	return true;
 }
 
-static int load_auth_file(const char *path,
-			  char *loid, size_t loid_sz,
-			  char *password, size_t pass_sz,
-			  char *vendor, size_t vendor_sz,
-			  char *serial_text, size_t serial_sz,
-			  char *reg_text, size_t reg_sz)
+static bool parse_cred_bytes(const char *text, uint8_t *out, size_t max_bytes,
+			     size_t *out_len)
+{
+	memset(out, 0, max_bytes);
+	*out_len = 0;
+	if (text == NULL)
+		return false;
+	if (is_clear_keyword(text))
+		return true;
+	if (strncmp(text, "hex:", 4) == 0)
+		return parse_hex_bytes(text + 4, out, max_bytes, out_len);
+	if (strncmp(text, "text:", 5) == 0) {
+		size_t n = strlen(text + 5);
+
+		if (n > max_bytes)
+			return false;
+		if (n > 0)
+			memcpy(out, text + 5, n);
+		*out_len = n;
+		return true;
+	}
+	{
+		size_t n = strlen(text);
+
+		if (n > max_bytes)
+			return false;
+		if (n > 0)
+			memcpy(out, text, n);
+		*out_len = n;
+		return true;
+	}
+}
+
+static bool parse_serial_value(const char *text,
+			       uint8_t out[AIROHA_NL_SERIAL_NUMBER_LEN])
+{
+	size_t len, i, out_len = 0;
+
+	memset(out, 0, AIROHA_NL_SERIAL_NUMBER_LEN);
+	if (text == NULL)
+		return false;
+	if (is_clear_keyword(text))
+		return true;
+
+	len = strlen(text);
+	if (len == 12) {
+		bool vendor_ok = true;
+
+		for (i = 0; i < 4; i++) {
+			unsigned char c = (unsigned char)text[i];
+
+			if (c < 0x21 || c > 0x7e) {
+				vendor_ok = false;
+				break;
+			}
+		}
+		if (vendor_ok) {
+			uint8_t tail[4];
+			bool tail_ok = true;
+
+			for (i = 4; i < 12; i++) {
+				uint8_t nib;
+
+				if (!hex_nibble(text[i], &nib)) {
+					tail_ok = false;
+					break;
+				}
+				if ((i & 1U) == 0)
+					tail[(i - 4) / 2] = (uint8_t)(nib << 4);
+				else
+					tail[(i - 4) / 2] |= nib;
+			}
+			if (tail_ok) {
+				memcpy(out, text, 4);
+				memcpy(out + 4, tail, 4);
+				return true;
+			}
+		}
+	}
+
+	if (!parse_hex_bytes(text, out, AIROHA_NL_SERIAL_NUMBER_LEN, &out_len) ||
+	    out_len != AIROHA_NL_SERIAL_NUMBER_LEN)
+		return false;
+	return true;
+}
+
+static bool parse_mac_value(const char *text, uint8_t out[AIROHA_NL_MAC_LEN])
+{
+	size_t i;
+	bool all_zero = true;
+
+	memset(out, 0, AIROHA_NL_MAC_LEN);
+	if (text == NULL)
+		return false;
+	if (is_clear_keyword(text))
+		return true;
+	if (strlen(text) != 17)
+		return false;
+	for (i = 0; i < AIROHA_NL_MAC_LEN; i++) {
+		uint8_t hi, lo;
+
+		if (i > 0 && text[i * 3 - 1] != ':' && text[i * 3 - 1] != '-')
+			return false;
+		if (!hex_nibble(text[i * 3], &hi) ||
+		    !hex_nibble(text[i * 3 + 1], &lo))
+			return false;
+		out[i] = (uint8_t)((hi << 4) | lo);
+		if (out[i] != 0)
+			all_zero = false;
+	}
+	if (!all_zero && (out[0] & 0x01U) != 0)
+		return false;
+	return true;
+}
+
+struct auth_file_values {
+	char loid[AIROHA_NL_MAX_LOID_LEN + 2];
+	char password[AIROHA_NL_MAX_PASSWORD_LEN + 2];
+	char ploam_password[128];
+	char reg_id_bytes[256];
+	char reg_id_u32[64];
+	char vendor[AIROHA_NL_MAX_VENDOR_LEN + 2];
+	char serial[64];
+	char onu_mac[64];
+	bool have_loid;
+	bool have_password;
+	bool have_ploam_password;
+	bool have_reg_id_bytes;
+	bool have_reg_id_u32;
+	bool have_vendor;
+	bool have_serial;
+	bool have_onu_mac;
+};
+
+static int copy_auth_field(char *dst, size_t dst_sz, const char *val, bool *have)
+{
+	int n = snprintf(dst, dst_sz, "%s", val);
+
+	if (n < 0 || (size_t)n >= dst_sz)
+		return -E2BIG;
+	*have = true;
+	return 0;
+}
+
+static int load_auth_file(const char *path, struct auth_file_values *out)
 {
 	FILE *fp = fopen(path, "r");
-	char line[256];
+	char line[512];
+	int rc = 0;
 
 	if (!fp)
 		return -errno;
@@ -1759,6 +2347,10 @@ static int load_auth_file(const char *path,
 		char *eq, *val;
 		size_t n = strlen(line);
 
+		if (n > 0 && line[n - 1] != '\n' && !feof(fp)) {
+			rc = -E2BIG;
+			break;
+		}
 		while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
 			line[--n] = '\0';
 		if (line[0] == '\0' || line[0] == '#')
@@ -1769,18 +2361,41 @@ static int load_auth_file(const char *path,
 		*eq = '\0';
 		val = eq + 1;
 		if (strcmp(line, "loid") == 0)
-			snprintf(loid, loid_sz, "%s", val);
+			rc = copy_auth_field(out->loid, sizeof(out->loid), val,
+					     &out->have_loid);
 		else if (strcmp(line, "password") == 0)
-			snprintf(password, pass_sz, "%s", val);
+			rc = copy_auth_field(out->password, sizeof(out->password),
+					     val, &out->have_password);
+		else if (strcmp(line, "ploam_password") == 0 ||
+			 strcmp(line, "ploam-password") == 0)
+			rc = copy_auth_field(out->ploam_password,
+					     sizeof(out->ploam_password), val,
+					     &out->have_ploam_password);
+		else if (strcmp(line, "reg_id") == 0 ||
+			 strcmp(line, "reg-id") == 0)
+			rc = copy_auth_field(out->reg_id_bytes,
+					     sizeof(out->reg_id_bytes), val,
+					     &out->have_reg_id_bytes);
+		else if (strcmp(line, "reg_id_u32") == 0 ||
+			 strcmp(line, "reg-id-u32") == 0)
+			rc = copy_auth_field(out->reg_id_u32,
+					     sizeof(out->reg_id_u32), val,
+					     &out->have_reg_id_u32);
 		else if (strcmp(line, "vendor") == 0)
-			snprintf(vendor, vendor_sz, "%s", val);
+			rc = copy_auth_field(out->vendor, sizeof(out->vendor),
+					     val, &out->have_vendor);
 		else if (strcmp(line, "sn") == 0 || strcmp(line, "serial") == 0)
-			snprintf(serial_text, serial_sz, "%s", val);
-		else if (strcmp(line, "reg_id") == 0 || strcmp(line, "reg-id") == 0)
-			snprintf(reg_text, reg_sz, "%s", val);
+			rc = copy_auth_field(out->serial, sizeof(out->serial),
+					     val, &out->have_serial);
+		else if (strcmp(line, "onu_mac") == 0 ||
+			 strcmp(line, "onu-mac") == 0)
+			rc = copy_auth_field(out->onu_mac, sizeof(out->onu_mac),
+					     val, &out->have_onu_mac);
+		if (rc < 0)
+			break;
 	}
 	fclose(fp);
-	return 0;
+	return rc;
 }
 
 static int cmd_set_auth(int argc, char **argv)
@@ -1790,39 +2405,46 @@ static int cmd_set_auth(int argc, char **argv)
 	const char *auth_file = option_value(argc, argv, "--auth-file");
 	const char *loid = option_value(argc, argv, "--loid");
 	const char *password = option_value(argc, argv, "--password");
+	const char *ploam_pw_text = option_value(argc, argv, "--ploam-password");
+	const char *reg_id_text = option_value(argc, argv, "--reg-id");
+	const char *reg_u32_text = option_value(argc, argv, "--reg-id-u32");
 	const char *serial_text = option_value(argc, argv, "--sn");
-	const char *reg_text = option_value(argc, argv, "--reg-id");
+	const char *onu_mac_text = option_value(argc, argv, "--onu-mac");
 	const char *vendor = option_value(argc, argv, "--vendor");
-	char f_loid[AIROHA_NL_MAX_LOID_LEN + 2] = "";
-	char f_pass[AIROHA_NL_MAX_PASSWORD_LEN + 2] = "";
-	char f_vendor[AIROHA_NL_MAX_VENDOR_LEN + 2] = "";
-	char f_sn[32] = "";
-	char f_reg[32] = "";
+	struct auth_file_values fv;
+	uint8_t ploam_pw[AIROHA_NL_PLOAM_PASSWORD_LEN];
+	size_t ploam_pw_len = 0;
+	uint8_t reg_id_bytes[AIROHA_NL_REG_ID_LEN];
+	size_t reg_id_len = 0;
 	uint8_t serial[AIROHA_NL_SERIAL_NUMBER_LEN];
-	uint32_t reg_id;
+	uint8_t onu_mac[AIROHA_NL_MAC_LEN];
+	uint32_t reg_id_u32 = 0;
 	uint16_t family;
 	int rc;
 	bool any = false;
 
+	memset(&fv, 0, sizeof(fv));
 	if (auth_file != NULL) {
-		rc = load_auth_file(auth_file, f_loid, sizeof(f_loid),
-				    f_pass, sizeof(f_pass),
-				    f_vendor, sizeof(f_vendor),
-				    f_sn, sizeof(f_sn),
-				    f_reg, sizeof(f_reg));
+		rc = load_auth_file(auth_file, &fv);
 		if (rc < 0)
 			return control_fail("cannot read --auth-file %s: %s",
 					    auth_file, strerror(-rc));
-		if (loid == NULL && f_loid[0] != '\0')
-			loid = f_loid;
-		if (password == NULL && f_pass[0] != '\0')
-			password = f_pass;
-		if (vendor == NULL && f_vendor[0] != '\0')
-			vendor = f_vendor;
-		if (serial_text == NULL && f_sn[0] != '\0')
-			serial_text = f_sn;
-		if (reg_text == NULL && f_reg[0] != '\0')
-			reg_text = f_reg;
+		if (loid == NULL && fv.have_loid)
+			loid = fv.loid;
+		if (password == NULL && fv.have_password)
+			password = fv.password;
+		if (ploam_pw_text == NULL && fv.have_ploam_password)
+			ploam_pw_text = fv.ploam_password;
+		if (reg_id_text == NULL && fv.have_reg_id_bytes)
+			reg_id_text = fv.reg_id_bytes;
+		if (reg_u32_text == NULL && fv.have_reg_id_u32)
+			reg_u32_text = fv.reg_id_u32;
+		if (vendor == NULL && fv.have_vendor)
+			vendor = fv.vendor;
+		if (serial_text == NULL && fv.have_serial)
+			serial_text = fv.serial;
+		if (onu_mac_text == NULL && fv.have_onu_mac)
+			onu_mac_text = fv.onu_mac;
 	}
 
 	if (loid != NULL && strlen(loid) > AIROHA_NL_MAX_LOID_LEN)
@@ -1831,10 +2453,21 @@ static int cmd_set_auth(int argc, char **argv)
 		return control_fail("--password is longer than %u bytes", AIROHA_NL_MAX_PASSWORD_LEN);
 	if (vendor != NULL && strlen(vendor) > AIROHA_NL_MAX_VENDOR_LEN)
 		return control_fail("--vendor is longer than %u bytes", AIROHA_NL_MAX_VENDOR_LEN);
-	if (serial_text != NULL && !parse_hex16_serial(serial_text, serial))
-		return control_fail("--sn must be exactly 16 hexadecimal characters");
-	if (reg_text != NULL && !parse_u32(reg_text, &reg_id))
-		return control_fail("--reg-id must be an unsigned 32-bit integer");
+	if (ploam_pw_text != NULL &&
+	    !parse_cred_bytes(ploam_pw_text, ploam_pw, sizeof(ploam_pw),
+			      &ploam_pw_len))
+		return control_fail("--ploam-password must be empty/clear/default, hex:<0..20 hex digits>, text:<0..10 bytes>, or plain 0..10 bytes");
+	if (reg_id_text != NULL &&
+	    !parse_cred_bytes(reg_id_text, reg_id_bytes, sizeof(reg_id_bytes),
+			      &reg_id_len))
+		return control_fail("--reg-id must be empty/clear/default, hex:<0..72 hex digits>, text:<0..36 bytes>, or plain 0..36 bytes");
+	if (reg_u32_text != NULL && !parse_u32(reg_u32_text, &reg_id_u32))
+		return control_fail("--reg-id-u32 must be an unsigned 32-bit integer");
+	if (serial_text != NULL && !parse_serial_value(serial_text, serial))
+		return control_fail("--sn must be default/clear, 12-char VENDxxxxxxxx, or 16 hex digits");
+	if (onu_mac_text != NULL && !parse_mac_value(onu_mac_text, onu_mac))
+		return control_fail("--onu-mac must be a valid unicast MAC (XX:XX:XX:XX:XX:XX) or default/clear/00:00:00:00:00:00");
+
 	rc = open_family(&nl, AIROHA_NL_XPON_FAMILY, &family);
 	if (rc < 0)
 		return control_fail("xpon netlink unavailable: %s", airoha_nl_error(&nl));
@@ -1847,21 +2480,35 @@ static int cmd_set_auth(int argc, char **argv)
 		airoha_nl_put_string(&msg, AIROHA_XPON_A_PASSWORD, password);
 		any = true;
 	}
+	if (ploam_pw_text != NULL) {
+		airoha_nl_put(&msg, AIROHA_XPON_A_PLOAM_PASSWORD, ploam_pw,
+			      ploam_pw_len);
+		any = true;
+	}
+	if (reg_id_text != NULL) {
+		airoha_nl_put(&msg, AIROHA_XPON_A_REG_ID_BYTES, reg_id_bytes,
+			      reg_id_len);
+		any = true;
+	}
 	if (serial_text != NULL) {
 		airoha_nl_put(&msg, AIROHA_XPON_A_SERIAL_NUMBER, serial, sizeof(serial));
 		any = true;
 	}
-	if (reg_text != NULL) {
-		airoha_nl_put_u32(&msg, AIROHA_XPON_A_REG_ID, reg_id);
+	if (reg_u32_text != NULL) {
+		airoha_nl_put_u32(&msg, AIROHA_XPON_A_REG_ID, reg_id_u32);
 		any = true;
 	}
 	if (vendor != NULL) {
 		airoha_nl_put_string(&msg, AIROHA_XPON_A_VENDOR, vendor);
 		any = true;
 	}
+	if (onu_mac_text != NULL) {
+		airoha_nl_put(&msg, AIROHA_XPON_A_ONU_MAC, onu_mac, sizeof(onu_mac));
+		any = true;
+	}
 	if (!any) {
 		airoha_nl_close(&nl);
-		return control_fail("xpon set-auth requires at least one of --auth-file --loid --password --sn --reg-id --vendor");
+		return control_fail("xpon set-auth requires at least one of --auth-file --loid --password --ploam-password --reg-id --reg-id-u32 --sn --onu-mac --vendor");
 	}
 	rc = airoha_nl_transact(&nl, &msg, NULL, NULL);
 	if (rc < 0) {
@@ -1919,7 +2566,7 @@ static int cmd_npu_set_role(int argc, char **argv)
 	int rc;
 
 	if (argc < 5 || !parse_hart(argv[3], &hart) || !role_from_string(argv[4], &role))
-		return control_fail("usage: npu set-role <hart 0..7> <role 0..8|name>");
+		return control_fail("usage: npu set-role <hart 0..7> <role 0..11|name>");
 	rc = open_family(&nl, AIROHA_NL_NPU_FAMILY, &family);
 	if (rc < 0)
 		return control_fail("npu netlink unavailable: %s", airoha_nl_error(&nl));
@@ -2133,14 +2780,17 @@ static void usage(FILE *out)
 	      "  ifc counters\n"
 	      "  qdma queues\n"
 	      "  npu status\n"
+	      "  npu app-stats\n"
 	      "  fe status\n"
 	      "  pcs\n"
 	      "\n"
 	      "Control commands:\n"
 	      "  xpon set-mode <0..6>\n"
-	      "  xpon set-auth --loid TEXT --password TEXT --sn HEX16 --reg-id N --vendor TEXT\n"
+	      "  xpon set-auth [--auth-file PATH] [--loid TEXT] [--password TEXT]\n"
+	      "                [--ploam-password VAL] [--reg-id VAL] [--reg-id-u32 N]\n"
+	      "                [--sn SN] [--onu-mac MAC] [--vendor TEXT]\n"
 	      "  xpon set-tx-disable <0|1>\n"
-	      "  npu set-role <hart> <role>\n"
+	      "  npu set-role <hart 0..7> <role 0..11|name>\n"
 	      "  npu reset <hart>\n"
 	      "  npu set-power <hart> <0|1>\n"
 	      "  qos set-dpi --app NAME --rate KBPS --dscp N\n"
@@ -2233,6 +2883,8 @@ int main(int argc, char **argv)
 			rc = control_fail("missing npu subcommand");
 		else if (strcmp(args[2], "status") == 0)
 			rc = cmd_npu_status();
+		else if (strcmp(args[2], "app-stats") == 0)
+			rc = cmd_npu_app_stats();
 		else if (strcmp(args[2], "set-role") == 0)
 			rc = cmd_npu_set_role(n, args);
 		else if (strcmp(args[2], "reset") == 0)

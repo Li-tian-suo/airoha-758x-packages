@@ -207,17 +207,26 @@ static int ifc_read_mib_locked(struct airoha_ifc *ifc, u32 idx, u64 *packets,
 			       u64 *bytes)
 {
 	u32 d[4];
+	u32 bytes_hi;
 	int ret;
 
 	ret = ifc_table_rw(ifc, AIROHA_IFC_SEL_MIB, AIROHA_IFC_CMD_READ,
 			   idx, 0, d);
 	if (ret)
 		return ret;
-	/* Word order is hardware-unverified: packets in words 0..1,
-	 * bytes in words 2..3.  Reported as such in the hand-off notes.
+	/*
+	 * Live AN7581 (XG2010G) testing of /proc/net/airoha_qos_stats showed
+	 * that AIROHA_FE_IFC_DATA3_REG (d[3]) bits [31:24] echo the 5-bit
+	 * hardware MIB slot index ((idx & 0x1F) << 24), causing empty slots
+	 * 1..31 and 33..63 to report bytes = (idx & 0x1F) << 56 (72 PB..2.2 EB).
+	 * Mask the echoed index byte when it matches idx & 0x1F or idx & 0xFF.
 	 */
+	bytes_hi = d[3];
+	if (((bytes_hi >> 24) & 0xFFU) == (idx & 0x1FU) ||
+	    ((bytes_hi >> 24) & 0xFFU) == (idx & 0xFFU))
+		bytes_hi &= 0x00FFFFFFU;
 	*packets = ((u64)d[1] << 32) | d[0];
-	*bytes = ((u64)d[3] << 32) | d[2];
+	*bytes = ((u64)bytes_hi << 32) | d[2];
 	return 0;
 }
 
@@ -1004,22 +1013,37 @@ static void ifc_read_queue_hw_stats(struct airoha_ifc *ifc, u32 ch, u32 q,
 {
 	u32 close_val, slot, cfg, pkts;
 
+	lockdep_assert_held(&ifc->lock);
+
 	out->channel = ch;
 	out->queue = q;
 	close_val = ioread32(ifc->qdma1 + AIROHA_QDMA_QUEUE_CLOSE_REG(ch));
 	out->active = (close_val & AIROHA_QDMA_QUEUE_CLOSE_Q(q, ch)) ? 0 : 1;
 
-	/* Use upper half (slots 32..63) of DBG_CNTR to avoid colliding with
-	 * host QDMA1 default debug slots 0..27. */
-	slot = 32U + ((ch & 0x3U) * 8U) + (q & 0x7U);
-	cfg = AIROHA_QDMA_DBG_CNTR_EN |
-	      (AIROHA_QDMA_DBG_CNTR_SRC_FWD_TX << AIROHA_QDMA_DBG_CNTR_SRC_SHIFT) |
-	      AIROHA_QDMA_DBG_CNTR_ALL_RING |
-	      ((ch & 0x1fU) << AIROHA_QDMA_DBG_CNTR_CHNL_SHIFT) |
-	      ((q & 0x7U) << AIROHA_QDMA_DBG_CNTR_QUEUE_SHIFT);
-	if (ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot)) != cfg)
-		iowrite32(cfg, ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot));
-	pkts = ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_VAL(slot));
+	/*
+	 * AN7581 QDMA provides 32 valid DBG_CNTR slots (0..31, 0x0400..0x04FC).
+	 * Mainline airoha_eth uses slots 0..7 for its 4 QoS channels, leaving
+	 * slots 8..31 (24 slots = 3 channels x 8 queues) free here.
+	 */
+	if (ch < 3U) {
+		slot = 8U + (ch * 8U) + (q & 0x7U);
+		cfg = AIROHA_QDMA_DBG_CNTR_EN |
+		      (AIROHA_QDMA_DBG_CNTR_SRC_FWD_TX << AIROHA_QDMA_DBG_CNTR_SRC_SHIFT) |
+		      AIROHA_QDMA_DBG_CNTR_ALL_RING |
+		      ((ch & 0x1fU) << AIROHA_QDMA_DBG_CNTR_CHNL_SHIFT) |
+		      ((q & 0x7U) << AIROHA_QDMA_DBG_CNTR_QUEUE_SHIFT);
+		if (ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot)) != cfg) {
+			iowrite32(0, ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_VAL(slot));
+			wmb();
+			iowrite32(cfg, ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot));
+			wmb();
+		}
+		pkts = ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_VAL(slot));
+		if (pkts == 0xdeadbeefU)
+			pkts = 0;
+	} else {
+		pkts = 0;
+	}
 	out->packets = pkts;
 	out->bytes = 0;
 }

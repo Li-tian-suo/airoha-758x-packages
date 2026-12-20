@@ -1,0 +1,855 @@
+From: Airoha Open SoC Team <dev@airoha-open-soc.local>
+Subject: [PATCH] net: airoha: add QDMA0/QDMA1 64-bit hardware group accounting
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Enable the QDMA0/QDMA1 indirect 64-bit group accounting engine (ACNT_G0,
+ACNT_G1, ACNT_G2) at QDMA base + 0x0800..0x080c for AN7581/AN7583/AN7552.
+Fix default FOE disabled sentinels (PORT_AG = 0x7ff, meter = 0xffff),
+preserve meter bypass bits (0x1ff) when assigning ACNT_G2, set disabled
+ACNT sentinels on CPU slow-path TX descriptors, export an RCU-protected
+flow accounting callback and counter access helpers on airoha_soc_bus,
+and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1809,6 +1809,237 @@
+ 	}
+ }
+ 
++#define AIROHA_QDMA_ACNT_G0_SLOTS_DEFAULT	63
++#define AIROHA_QDMA_ACNT_G0_SLOTS_AN7552	15
++#define AIROHA_QDMA_ACNT_G1_SLOTS		31
++#define AIROHA_QDMA_ACNT_G2_SLOTS		127
++#define AIROHA_QDMA_ACNT_POLL_US		1
++#define AIROHA_QDMA_ACNT_TIMEOUT_US		100
++
++static int airoha_qdma_acnt_validate(const struct airoha_qdma *qdma, u8 grp,
++				     u16 idx)
++{
++	if (!qdma || !qdma->regs || !qdma->acnt_ready)
++		return -ENODEV;
++
++	switch (grp) {
++	case 0:
++		if (idx >= qdma->acnt_g0_slots)
++			return -EINVAL;
++		break;
++	case 1:
++		if (idx >= qdma->acnt_g1_slots)
++			return -EINVAL;
++		break;
++	case 2:
++		if (idx >= qdma->acnt_g2_slots)
++			return -EINVAL;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int airoha_qdma_acnt_cmd_locked(struct airoha_qdma *qdma, u8 grp,
++				       u16 idx, bool pkt_sel, bool write)
++{
++	u32 val, cmd;
++
++	lockdep_assert_held(&qdma->acnt_lock);
++
++	cmd = FIELD_PREP(QDMA_ACNT_GRP_MASK, grp) |
++	      FIELD_PREP(QDMA_ACNT_IDX_MASK, idx);
++	if (pkt_sel)
++		cmd |= QDMA_ACNT_PKT_SEL;
++	if (write)
++		cmd |= QDMA_ACNT_RWCMD;
++
++	airoha_qdma_wr(qdma, REG_QDMA_ACNT_PARAM, cmd);
++
++	return readl_poll_timeout_atomic(qdma->regs + REG_QDMA_ACNT_PARAM,
++					 val, val & QDMA_ACNT_DONE,
++					 AIROHA_QDMA_ACNT_POLL_US,
++					 AIROHA_QDMA_ACNT_TIMEOUT_US);
++}
++
++static int airoha_qdma_acnt_clear_slot_locked(struct airoha_qdma *qdma,
++					      u8 grp, u16 idx, bool pkt_sel)
++{
++	airoha_qdma_wr(qdma, REG_QDMA_ACNT_DATA_LO, 0);
++	/* Ensure data registers land before triggering indirect write. */
++	wmb();
++	airoha_qdma_wr(qdma, REG_QDMA_ACNT_DATA_HI, 0);
++	wmb();
++
++	return airoha_qdma_acnt_cmd_locked(qdma, grp, idx, pkt_sel, true);
++}
++
++static int airoha_qdma_acnt_read_slot_locked(struct airoha_qdma *qdma,
++					     u8 grp, u16 idx, bool pkt_sel,
++					     u64 *out)
++{
++	u32 lo, hi;
++	int err;
++
++	err = airoha_qdma_acnt_cmd_locked(qdma, grp, idx, pkt_sel, false);
++	if (err)
++		return err;
++
++	lo = airoha_qdma_rr(qdma, REG_QDMA_ACNT_DATA_LO);
++	hi = airoha_qdma_rr(qdma, REG_QDMA_ACNT_DATA_HI);
++	*out = ((u64)hi << 32) | lo;
++
++	return 0;
++}
++
++static void airoha_qdma_acnt_init(struct airoha_qdma *qdma)
++{
++	int id = qdma - &qdma->eth->qdma[0];
++	unsigned long flags;
++	u16 slots[3];
++	u8 grp = 0;
++	u16 i = 0;
++	int err = 0;
++
++	spin_lock_init(&qdma->acnt_lock);
++	qdma->acnt_ready = false;
++	if (airoha_is_7581(qdma->eth) || airoha_is_7583(qdma->eth))
++		qdma->acnt_g0_slots = AIROHA_QDMA_ACNT_G0_SLOTS_DEFAULT;
++	else if (of_device_is_compatible(qdma->eth->dev->of_node,
++					 "airoha,an7552-eth"))
++		qdma->acnt_g0_slots = AIROHA_QDMA_ACNT_G0_SLOTS_AN7552;
++	else
++		qdma->acnt_g0_slots = AIROHA_QDMA_ACNT_G0_SLOTS_DEFAULT;
++
++	qdma->acnt_g1_slots = AIROHA_QDMA_ACNT_G1_SLOTS;
++	qdma->acnt_g2_slots = AIROHA_QDMA_ACNT_G2_SLOTS;
++
++	slots[0] = qdma->acnt_g0_slots;
++	slots[1] = qdma->acnt_g1_slots;
++	slots[2] = qdma->acnt_g2_slots;
++
++	spin_lock_irqsave(&qdma->acnt_lock, flags);
++	airoha_qdma_rmw(qdma, REG_QDMA_ACNT_CFG,
++			QDMA_ACNT_EN | QDMA_ACNT_CPU_RX_EN |
++			QDMA_ACNT_GRP2_INC_DROP | QDMA_ACNT_GRP1_INC_DROP |
++			QDMA_ACNT_GRP0_INC_DROP,
++			QDMA_ACNT_EN);
++
++	for (grp = 0; grp < ARRAY_SIZE(slots); grp++) {
++		for (i = 0; i < slots[grp]; i++) {
++			err = airoha_qdma_acnt_clear_slot_locked(qdma, grp, i,
++								 false);
++			if (err)
++				goto out_unlock;
++			err = airoha_qdma_acnt_clear_slot_locked(qdma, grp, i,
++								 true);
++			if (err)
++				goto out_unlock;
++		}
++	}
++
++out_unlock:
++	spin_unlock_irqrestore(&qdma->acnt_lock, flags);
++
++	if (err) {
++		dev_warn(qdma->eth->dev,
++			 "qdma%d ACNT init timed out (grp=%u idx=%u err=%d)\n",
++			 id, grp, i, err);
++		return;
++	}
++
++	qdma->acnt_ready = true;
++}
++
++int airoha_qdma_acnt_get_caps(struct airoha_eth *eth, u32 *g0_slots,
++			      u32 *g1_slots, u32 *g2_slots)
++{
++	u32 g0 = UINT_MAX, g1 = UINT_MAX, g2 = UINT_MAX;
++	bool ready = false;
++	int i;
++
++	if (!eth)
++		return -EINVAL;
++
++	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
++		const struct airoha_qdma *qdma = &eth->qdma[i];
++
++		if (!qdma->acnt_ready)
++			continue;
++
++		ready = true;
++		g0 = min_t(u32, g0, qdma->acnt_g0_slots);
++		g1 = min_t(u32, g1, qdma->acnt_g1_slots);
++		g2 = min_t(u32, g2, qdma->acnt_g2_slots);
++	}
++
++	if (!ready)
++		return -ENODEV;
++
++	if (g0_slots)
++		*g0_slots = g0;
++	if (g1_slots)
++		*g1_slots = g1;
++	if (g2_slots)
++		*g2_slots = g2;
++
++	return 0;
++}
++
++int airoha_qdma_acnt_read_raw(struct airoha_qdma *qdma, u8 grp, u16 idx,
++			      u64 *packets, u64 *bytes)
++{
++	unsigned long flags;
++	u64 p = 0, b = 0;
++	int err = 0;
++
++	if (!packets && !bytes)
++		return -EINVAL;
++
++	err = airoha_qdma_acnt_validate(qdma, grp, idx);
++	if (err)
++		return err;
++
++	spin_lock_irqsave(&qdma->acnt_lock, flags);
++	if (bytes)
++		err = airoha_qdma_acnt_read_slot_locked(qdma, grp, idx,
++							false, &b);
++	if (!err && packets)
++		err = airoha_qdma_acnt_read_slot_locked(qdma, grp, idx,
++							true, &p);
++	spin_unlock_irqrestore(&qdma->acnt_lock, flags);
++
++	if (err)
++		return err;
++
++	if (bytes)
++		*bytes = b;
++	if (packets)
++		*packets = p;
++
++	return 0;
++}
++
++int airoha_qdma_acnt_clear_raw(struct airoha_qdma *qdma, u8 grp, u16 idx)
++{
++	unsigned long flags;
++	int err;
++
++	err = airoha_qdma_acnt_validate(qdma, grp, idx);
++	if (err)
++		return err;
++
++	spin_lock_irqsave(&qdma->acnt_lock, flags);
++	err = airoha_qdma_acnt_clear_slot_locked(qdma, grp, idx, false);
++	if (!err)
++		err = airoha_qdma_acnt_clear_slot_locked(qdma, grp, idx, true);
++	spin_unlock_irqrestore(&qdma->acnt_lock, flags);
++
++	return err;
++}
++
+ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
+ {
+ 	int i;
+@@ -1871,6 +2102,7 @@
+ 	airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
+ 			TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
+ 	airoha_qdma_init_qos_stats(qdma);
++	airoha_qdma_acnt_init(qdma);
+ 
+ 	return 0;
+ }
+@@ -2914,7 +3146,9 @@
+ 	fport = airoha_get_fe_port(dev);
+ 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G1_MASK, AIROHA_ACNT_G1_DISABLED) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G0_MASK, AIROHA_ACNT_G0_DISABLED);
+ 
+ 	q = &qdma->q_tx[qid];
+ 	if (WARN_ON_ONCE(!q->ndesc))
+@@ -3081,6 +3315,8 @@
+ 
+ 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, FE_PSE_PORT_GDM2) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G1_MASK, AIROHA_ACNT_G1_DISABLED) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G0_MASK, AIROHA_ACNT_G0_DISABLED) |
+ 	       (nodrop ? QDMA_ETH_TXMSG_NO_DROP : 0);
+ 
+ 	spin_lock_bh(&q->lock);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -374,6 +374,10 @@
+ #define AIROHA_FOE_METER_GRP3			GENMASK(8, 5)
+ #define AIROHA_FOE_METER_GRP2			GENMASK(4, 0)
+ 
++#define AIROHA_FOE_PORT_AG_DISABLED		0x7ffU
++#define AIROHA_FOE_METER_BYPASS			0x1ffU
++#define AIROHA_FOE_METER_ALL_DISABLED		0xffffU
++
+ struct airoha_foe_bridge {
+ 	u32 dest_mac_hi;
+ 
+@@ -409,6 +413,7 @@
+ 	u16 vlan2;
+ 	u16 reserved3;
+ 	u32 reserved4;
++	u32 meter;
+ };
+ 
+ struct airoha_foe_ipv4_tuple {
+@@ -502,6 +507,7 @@
+ static_assert(offsetof(struct airoha_foe_entry, l2b.data) == 40);
+ static_assert(offsetof(struct airoha_foe_entry, l2b.ib2) == 44);
+ static_assert(offsetof(struct airoha_foe_entry, l2b.vlan1) == 48);
++static_assert(offsetof(struct airoha_foe_entry, l2b.meter) == 0x40);
+ static_assert(sizeof(struct airoha_foe_entry) == PPE_ENTRY_SIZE);
+ 
+ struct airoha_foe_stats {
+@@ -623,6 +629,13 @@
+ 	struct airoha_queue q_rx[AIROHA_NUM_RX_RING];
+ 
+ 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
++
++	/* protect indirect QDMA ACNT register window */
++	spinlock_t acnt_lock;
++	bool acnt_ready;
++	u16 acnt_g0_slots;
++	u16 acnt_g1_slots;
++	u16 acnt_g2_slots;
+ };
+ 
+ enum airoha_dev_flags {
+@@ -842,5 +855,10 @@
+ void airoha_soc_bus_rx_notify(struct sk_buff *skb, u32 meta0, u32 meta1);
+ int airoha_soc_bus_register(struct airoha_eth *eth);
+ void airoha_soc_bus_unregister(struct airoha_eth *eth);
++int airoha_qdma_acnt_get_caps(struct airoha_eth *eth, u32 *g0_slots,
++			      u32 *g1_slots, u32 *g2_slots);
++int airoha_qdma_acnt_read_raw(struct airoha_qdma *qdma, u8 grp, u16 idx,
++			      u64 *packets, u64 *bytes);
++int airoha_qdma_acnt_clear_raw(struct airoha_qdma *qdma, u8 grp, u16 idx);
+ 
+ #endif /* AIROHA_ETH_H */
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -479,7 +479,7 @@
+ 		val |= AIROHA_FOE_IB1_BIND_TTL;
+ 	hwe->ib1 = val;
+ 
+-	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);
++	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, AIROHA_FOE_PORT_AG_DISABLED);
+ 	if (netdev) {
+ 		struct airoha_wdma_info info = {};
+ 
+@@ -608,15 +608,18 @@
+ 		airoha_ppe_foe_set_bridge_addrs(&hwe->bridge, &data->eth);
+ 		hwe->bridge.data = qdata;
+ 		hwe->bridge.ib2 = val;
++		hwe->bridge.l2.meter = AIROHA_FOE_METER_ALL_DISABLED;
+ 		l2 = &hwe->bridge.l2.common;
+ 	} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+ 		hwe->ipv6.data = qdata;
+ 		hwe->ipv6.ib2 = val;
++		hwe->ipv6.meter = AIROHA_FOE_METER_ALL_DISABLED;
+ 		l2 = &hwe->ipv6.l2;
+ 		l2->etype = ETH_P_IPV6;
+ 	} else {
+ 		hwe->ipv4.data = qdata;
+ 		hwe->ipv4.ib2 = val;
++		hwe->ipv4.l2.meter = AIROHA_FOE_METER_ALL_DISABLED;
+ 		l2 = &hwe->ipv4.l2.common;
+ 		l2->etype = ETH_P_IP;
+ 	}
+@@ -1070,11 +1073,13 @@
+ 		hwe.l2b.vlan1 = e->data.bridge.l2.common.vlan1;
+ 		hwe.l2b.vlan2 = e->data.bridge.l2.common.vlan2;
+ 		hwe.l2b.etype = e->data.bridge.l2.common.etype;
++		hwe.l2b.meter = e->data.bridge.l2.meter;
+ 		goto commit;
+ 	}
+ 	if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+ 		memcpy(&hwe.ipv6.l2, &e->data.bridge.l2, sizeof(hwe.ipv6.l2));
+ 		hwe.ipv6.ib2 = e->data.bridge.ib2;
++		hwe.ipv6.meter = e->data.bridge.l2.meter;
+ 		/* setting smac_id to 0xf instruct the hw to keep original
+ 		 * source mac address
+ 		 */
+@@ -1361,6 +1366,80 @@
+ 	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ }
+ 
++static void airoha_ppe_apply_acnt_target(struct airoha_eth *eth,
++					 struct airoha_foe_entry *hwe,
++					 int offload_type, u8 l4proto,
++					 const struct airoha_flow_data *data,
++					 int ingress_ifindex,
++					 int egress_ifindex)
++{
++	struct airoha_acnt_target tgt = {
++		.acnt_g0 = AIROHA_ACNT_G0_DISABLED,
++		.acnt_g1 = AIROHA_ACNT_G1_DISABLED,
++		.acnt_g2 = AIROHA_ACNT_G2_DISABLED,
++	};
++	struct airoha_acnt_flow_query q = {};
++	u32 g0_cap = 63, g1_cap = 31, g2_cap = 127;
++	struct airoha_acnt_dp_ops *ops;
++	u32 *ib2_p, *meter_p, port_ag;
++
++	if (offload_type == PPE_PKT_TYPE_IPV4_HNAPT) {
++		ib2_p = &hwe->ipv4.ib2;
++		meter_p = &hwe->ipv4.l2.meter;
++		q.family = AF_INET;
++		q.v4.saddr = data->v4.src_addr;
++		q.v4.daddr = data->v4.dst_addr;
++	} else if (offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++		ib2_p = &hwe->ipv6.ib2;
++		meter_p = &hwe->ipv6.meter;
++		q.family = AF_INET6;
++		q.v6.saddr = data->v6.src_addr;
++		q.v6.daddr = data->v6.dst_addr;
++	} else {
++		return;
++	}
++
++	if (!(*ib2_p & AIROHA_FOE_IB2_PSE_QOS) ||
++	    FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2_p) == FE_PSE_PORT_CDM4)
++		return;
++
++	q.proto = l4proto;
++	q.sport = data->src_port;
++	q.dport = data->dst_port;
++	q.ingress_ifindex = ingress_ifindex;
++	q.egress_ifindex = egress_ifindex;
++
++	rcu_read_lock();
++	ops = airoha_get_acnt_dp_ops();
++	if (ops && ops->resolve_flow)
++		ops->resolve_flow(&q, &tgt);
++	rcu_read_unlock();
++
++	if (airoha_qdma_acnt_get_caps(eth, &g0_cap, &g1_cap, &g2_cap)) {
++		tgt.acnt_g0 = AIROHA_ACNT_G0_DISABLED;
++		tgt.acnt_g1 = AIROHA_ACNT_G1_DISABLED;
++		tgt.acnt_g2 = AIROHA_ACNT_G2_DISABLED;
++	} else {
++		if (tgt.acnt_g0 >= g0_cap ||
++		    tgt.acnt_g0 >= AIROHA_ACNT_G0_DISABLED)
++			tgt.acnt_g0 = AIROHA_ACNT_G0_DISABLED;
++		if (tgt.acnt_g1 >= g1_cap ||
++		    tgt.acnt_g1 >= AIROHA_ACNT_G1_DISABLED)
++			tgt.acnt_g1 = AIROHA_ACNT_G1_DISABLED;
++		if (tgt.acnt_g2 >= g2_cap ||
++		    tgt.acnt_g2 >= AIROHA_ACNT_G2_DISABLED)
++			tgt.acnt_g2 = AIROHA_ACNT_G2_DISABLED;
++	}
++
++	port_ag = ((u32)(tgt.acnt_g1 & 0x1f) << 6) | (tgt.acnt_g0 & 0x3f);
++	*ib2_p = (*ib2_p & ~AIROHA_FOE_IB2_PORT_AG) |
++		 FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, port_ag);
++	/* Keep low 9 meter bits at 0x1ff so METER_G1/G2 remain bypassed. */
++	*meter_p = (*meter_p & AIROHA_FOE_TUNNEL_MTU) |
++		   FIELD_PREP(AIROHA_FOE_ACNT_GRP3, tgt.acnt_g2 & 0x7f) |
++		   AIROHA_FOE_METER_BYPASS;
++}
++
+ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 					   struct flow_cls_offload *f)
+ {
+@@ -1564,6 +1643,12 @@
+ 		airoha_ppe_foe_entry_set_ipv6_tuple(&hwe, &data);
+ 	}
+ 
++	if (offload_type == PPE_PKT_TYPE_IPV4_HNAPT ||
++	    offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		airoha_ppe_apply_acnt_target(eth, &hwe, offload_type, l4proto,
++					     &data, meta.key->ingress_ifindex,
++					     (int)egress_dev_idx);
++
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		if (act->id != FLOW_ACTION_MANGLE)
+ 			continue;
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include "airoha_regs.h"
+ #include "airoha_eth.h"
+ 
+ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
+@@ -185,6 +186,59 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_foe_bind);
+ 
++static int airoha_ppe_debugfs_acnt_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	u32 g0 = 0, g1 = 0, g2 = 0;
++	int q, grp, i, err;
++
++	err = airoha_qdma_acnt_get_caps(eth, &g0, &g1, &g2);
++	seq_printf(m, "caps g0=%u g1=%u g2=%u status=%d\n", g0, g1, g2, err);
++
++	for (q = 0; q < AIROHA_MAX_NUM_QDMA; q++) {
++		struct airoha_qdma *qdma = &eth->qdma[q];
++		u16 slots[3] = {
++			qdma->acnt_g0_slots,
++			qdma->acnt_g1_slots,
++			qdma->acnt_g2_slots,
++		};
++		u32 cfg = qdma->regs ?
++			  airoha_qdma_rr(qdma, REG_QDMA_ACNT_CFG) : 0;
++
++		seq_printf(m, "qdma%d cfg=0x%08x ready=%u g0=%u g1=%u g2=%u\n",
++			   q, cfg, qdma->acnt_ready ? 1 : 0,
++			   slots[0], slots[1], slots[2]);
++		if (!qdma->acnt_ready)
++			continue;
++
++		for (grp = 0; grp < ARRAY_SIZE(slots); grp++) {
++			for (i = 0; i < slots[grp]; i++) {
++				u64 packets = 0, bytes = 0;
++
++				err = airoha_qdma_acnt_read_raw(qdma, grp, i,
++								&packets,
++								&bytes);
++				if (err) {
++					seq_printf(m,
++						   "qdma=%u grp=%u idx=%u err=%d\n",
++						   q, grp, i, err);
++					continue;
++				}
++				if (!packets && !bytes)
++					continue;
++
++				seq_printf(m,
++					   "qdma=%u grp=%u idx=%u packets=%llu bytes=%llu\n",
++					   q, grp, i, packets, bytes);
++			}
++		}
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_acnt);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -192,6 +246,8 @@
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_bind_fops);
++	debugfs_create_file("acnt", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_acnt_fops);
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -807,6 +807,23 @@
+ 
+ #define REG_CNTR_VAL(_n)		(0x0404 + ((_n) << 3))
+ 
++#define REG_QDMA_ACNT_CFG		0x0800
++#define QDMA_ACNT_EN			BIT(31)
++#define QDMA_ACNT_CPU_RX_EN		BIT(3)
++#define QDMA_ACNT_GRP2_INC_DROP		BIT(2)
++#define QDMA_ACNT_GRP1_INC_DROP		BIT(1)
++#define QDMA_ACNT_GRP0_INC_DROP		BIT(0)
++
++#define REG_QDMA_ACNT_PARAM		0x0804
++#define QDMA_ACNT_RWCMD			BIT(31)
++#define QDMA_ACNT_DONE			BIT(30)
++#define QDMA_ACNT_GRP_MASK		GENMASK(18, 17)
++#define QDMA_ACNT_PKT_SEL		BIT(16)
++#define QDMA_ACNT_IDX_MASK		GENMASK(15, 0)
++
++#define REG_QDMA_ACNT_DATA_LO		0x0808
++#define REG_QDMA_ACNT_DATA_HI		0x080c
++
+ #define REG_LMGR_INIT_CFG		0x1000
+ #define LMGR_INIT_START			BIT(31)
+ #define LMGR_SRAM_MODE_MASK		BIT(30)
+--- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
++++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
+@@ -349,3 +349,142 @@
+ 	return rcu_dereference(airoha_soc_bus.wfo_dp_ops);
+ }
+ EXPORT_SYMBOL_GPL(airoha_get_wfo_dp_ops);
++
++int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
++{
++	int ret = 0;
++
++	if (!ops || ops->abi_version != AIROHA_ACNT_DP_ABI_VERSION)
++		return -EINVAL;
++
++	mutex_lock(&airoha_soc_bus_lock);
++	if (rcu_access_pointer(airoha_soc_bus.acnt_dp_ops))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(airoha_soc_bus.acnt_dp_ops, ops);
++	mutex_unlock(&airoha_soc_bus_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_register_acnt_dp_ops);
++
++void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
++{
++	bool removed = false;
++
++	if (!ops)
++		return;
++
++	mutex_lock(&airoha_soc_bus_lock);
++	if (rcu_access_pointer(airoha_soc_bus.acnt_dp_ops) == ops) {
++		rcu_assign_pointer(airoha_soc_bus.acnt_dp_ops, NULL);
++		removed = true;
++	}
++	mutex_unlock(&airoha_soc_bus_lock);
++
++	if (removed)
++		synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(airoha_unregister_acnt_dp_ops);
++
++struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void)
++{
++	return rcu_dereference(airoha_soc_bus.acnt_dp_ops);
++}
++EXPORT_SYMBOL_GPL(airoha_get_acnt_dp_ops);
++
++int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots, u32 *g2_slots)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	return airoha_qdma_acnt_get_caps(eth, g0_slots, g1_slots, g2_slots);
++}
++EXPORT_SYMBOL_GPL(airoha_qdma_acnt_caps);
++
++int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx, u64 *packets,
++			  u64 *bytes)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	if (qdma_idx >= AIROHA_MAX_NUM_QDMA)
++		return -EINVAL;
++
++	return airoha_qdma_acnt_read_raw(&eth->qdma[qdma_idx], grp, idx,
++					 packets, bytes);
++}
++EXPORT_SYMBOL_GPL(airoha_qdma_acnt_read);
++
++int airoha_qdma_acnt_clear(u8 qdma_idx, u8 grp, u16 idx)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	if (qdma_idx >= AIROHA_MAX_NUM_QDMA)
++		return -EINVAL;
++
++	return airoha_qdma_acnt_clear_raw(&eth->qdma[qdma_idx], grp, idx);
++}
++EXPORT_SYMBOL_GPL(airoha_qdma_acnt_clear);
++
++int airoha_qdma_acnt_read_all(u8 grp, u16 idx, u64 *packets, u64 *bytes)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++	u64 total_packets = 0, total_bytes = 0;
++	int i, err;
++
++	if (!eth)
++		return -ENODEV;
++
++	if (!packets && !bytes)
++		return -EINVAL;
++
++	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
++		u64 p = 0, b = 0;
++
++		err = airoha_qdma_acnt_read_raw(&eth->qdma[i], grp, idx,
++						packets ? &p : NULL,
++						bytes ? &b : NULL);
++		if (err)
++			return err;
++
++		total_packets += p;
++		total_bytes += b;
++	}
++
++	if (packets)
++		*packets = total_packets;
++	if (bytes)
++		*bytes = total_bytes;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_qdma_acnt_read_all);
++
++int airoha_qdma_acnt_clear_all(u8 grp, u16 idx)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++	int i, ret = 0;
++
++	if (!eth)
++		return -ENODEV;
++
++	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
++		int err = airoha_qdma_acnt_clear_raw(&eth->qdma[i], grp, idx);
++
++		if (err == -EINVAL)
++			return err;
++		if (err && !ret)
++			ret = err;
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_qdma_acnt_clear_all);
+--- a/include/linux/airoha_soc_bus.h
++++ b/include/linux/airoha_soc_bus.h
+@@ -16,6 +16,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/rcupdate.h>
+ #include <linux/errno.h>
++#include <linux/in6.h>
+ 
+ #define AIROHA_SOC_BUS_ABI_VERSION 0x20261217U
+ 
+@@ -42,6 +43,44 @@
+ #define AIROHA_SOC_BUS_HAS_WFO_STUB 1
+ #define AIROHA_WFO_DP_ABI_VERSION 0x20261219U
+ 
++#define AIROHA_SOC_BUS_HAS_ACNT 1
++#define AIROHA_ACNT_DP_ABI_VERSION 0x20261221U
++
++#define AIROHA_ACNT_G0_DISABLED 0x3fU
++#define AIROHA_ACNT_G1_DISABLED 0x1fU
++#define AIROHA_ACNT_G2_DISABLED 0x7fU
++
++struct airoha_acnt_flow_query {
++	u8 family; /* AF_INET or AF_INET6 */
++	u8 proto;  /* IPPROTO_TCP or IPPROTO_UDP */
++	__be16 sport; /* pre-NAT ingress source port */
++	__be16 dport; /* pre-NAT ingress dest port */
++	int ingress_ifindex;
++	int egress_ifindex;
++	union {
++		struct {
++			__be32 saddr;
++			__be32 daddr;
++		} v4;
++		struct {
++			struct in6_addr saddr;
++			struct in6_addr daddr;
++		} v6;
++	};
++};
++
++struct airoha_acnt_target {
++	u8 acnt_g0; /* 0..62 (0..14 on AN7552), or 0x3f disabled */
++	u8 acnt_g1; /* 0..30, or 0x1f disabled */
++	u8 acnt_g2; /* 0..126, or 0x7f disabled */
++};
++
++struct airoha_acnt_dp_ops {
++	u32 abi_version;
++	void (*resolve_flow)(const struct airoha_acnt_flow_query *q,
++			     struct airoha_acnt_target *out);
++};
++
+ enum airoha_wfo_backend_family {
+ 	AIROHA_WFO_BACKEND_NONE    = 0,
+ 	AIROHA_WFO_BACKEND_GENERIC = 1,
+@@ -114,6 +153,9 @@
+ 
+ 	/* RCU-protected WFO dataplane stub. Read via airoha_get_wfo_dp_ops(). */
+ 	struct airoha_wfo_dp_ops __rcu *wfo_dp_ops;
++
++	/* RCU-protected QDMA hardware accounting callback. */
++	struct airoha_acnt_dp_ops __rcu *acnt_dp_ops;
+ };
+ 
+ #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)
+@@ -129,6 +171,17 @@
+ void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops);
+ struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void);
+ 
++int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
++void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
++struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void);
++
++int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots, u32 *g2_slots);
++int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx, u64 *packets,
++			  u64 *bytes);
++int airoha_qdma_acnt_clear(u8 qdma_idx, u8 grp, u16 idx);
++int airoha_qdma_acnt_read_all(u8 grp, u16 idx, u64 *packets, u64 *bytes);
++int airoha_qdma_acnt_clear_all(u8 grp, u16 idx);
++
+ #else
+ 
+ static inline const struct airoha_soc_bus_export *airoha_soc_bus_get(void)
+@@ -168,6 +221,48 @@
+ 	return NULL;
+ }
+ 
++static inline int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
++{
++	return -ENODEV;
++}
++
++static inline void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
++{
++}
++
++static inline struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void)
++{
++	return NULL;
++}
++
++static inline int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots,
++					u32 *g2_slots)
++{
++	return -ENODEV;
++}
++
++static inline int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx,
++					u64 *packets, u64 *bytes)
++{
++	return -ENODEV;
++}
++
++static inline int airoha_qdma_acnt_clear(u8 qdma_idx, u8 grp, u16 idx)
++{
++	return -ENODEV;
++}
++
++static inline int airoha_qdma_acnt_read_all(u8 grp, u16 idx, u64 *packets,
++					    u64 *bytes)
++{
++	return -ENODEV;
++}
++
++static inline int airoha_qdma_acnt_clear_all(u8 grp, u16 idx)
++{
++	return -ENODEV;
++}
++
+ #endif
+ 
+ #endif /* _LINUX_AIROHA_SOC_BUS_H */

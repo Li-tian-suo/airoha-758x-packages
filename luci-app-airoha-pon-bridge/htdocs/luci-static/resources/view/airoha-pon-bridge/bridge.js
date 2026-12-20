@@ -5,6 +5,7 @@
 'require ui';
 'require dom';
 'require poll';
+'require airoha-ui.ui as ahui';
 
 var callStatus = rpc.declare({
 	object: 'luci.airoha-pon-bridge',
@@ -39,6 +40,7 @@ var callRollback = rpc.declare({
 });
 
 function ensureCss() {
+	ahui.loadCss();
 	if (document.getElementById('airoha-pon-bridge-css'))
 		return;
 	var link = document.createElement('link');
@@ -105,10 +107,10 @@ function translateIssue(item) {
 		return _('LAN port %s is assigned untagged to multiple bridges.').format(item.port || '');
 	case 'DUP_PORT_TAGGED':
 		return _('Tagged VLAN port %s is assigned to multiple bridges.').format(item.token || '');
-	case 'IPTV_V2_CONFLICT':
+	case 'IPTV_CONFLICT':
 		return item.vid != null
-			? _('Bridge %s uses VLAN %s which is managed by active IPTV v2.').format(item.bridge || '', String(item.vid))
-			: _('LAN port %s is already used by active IPTV v2.').format(item.port || '');
+			? _('Bridge %s uses VLAN %s which is managed by active Airoha IPTV.').format(item.bridge || '', String(item.vid))
+			: _('LAN port %s is already used by active Airoha IPTV.').format(item.port || '');
 	case 'UNMANAGED_BRIDGE_CONFLICT':
 		return _('Device %s is already enslaved in unmanaged bridge %s. Remove it in Network -> Interfaces -> Devices first.').format(item.device || '', item.owner || '');
 	case 'UNMANAGED_VLAN_CONFLICT':
@@ -461,7 +463,7 @@ return view.extend({
 
 		self.modalOpen = true;
 		ui.showModal(titles[kind] || _('Configure Bridge Preset'), [
-			E('div', { 'class': 'rtlpb' }, [
+			E('div', { 'class': 'ah-pb' }, [
 				E('div', { 'class': 'pb-form' }, [
 					errBox,
 					E('div', { 'class': 'pb-form-grid' }, fields),
@@ -484,14 +486,14 @@ return view.extend({
 									errBox.textContent = _('Please enter a valid broadband VLAN ID (1-4094).');
 									return;
 								}
-								var v2 = fVid2.value.trim();
+								var vid2 = fVid2.value.trim();
 								if (needIptv) {
-									if (!/^[0-9]+$/.test(v2) || Number(v2) < 1 || Number(v2) > 4094) {
+									if (!/^[0-9]+$/.test(vid2) || Number(vid2) < 1 || Number(vid2) > 4094) {
 										errBox.style.display = 'flex';
 										errBox.textContent = _('Please enter a valid IPTV VLAN ID (1-4094).');
 										return;
 									}
-									if (Number(v1) === Number(v2)) {
+									if (Number(v1) === Number(vid2)) {
 										errBox.style.display = 'flex';
 										errBox.textContent = _('Broadband VLAN ID and IPTV VLAN ID must be different.');
 										return;
@@ -508,7 +510,7 @@ return view.extend({
 									primary: fPort1.value,
 									secondary: needSecondPort ? fPort2.value : null,
 									vid1: String(Number(v1)),
-									vid2: needIptv ? String(Number(v2)) : ''
+									vid2: needIptv ? String(Number(vid2)) : ''
 								});
 							}
 						}, _('Load into Draft'))
@@ -592,7 +594,7 @@ return view.extend({
 			return;
 		self.modalOpen = true;
 		ui.showModal(_('Confirm Rollback'), [
-			E('div', { 'class': 'rtlpb' }, [
+			E('div', { 'class': 'ah-pb' }, [
 				E('p', { 'class': 'pb-subtitle', 'style': 'color:var(--pb-text);' },
 					_('This will disable PON L2 Bridge, remove all pb_* managed bridges/interfaces, and restore br-lan ports, firewall settings, and disabled WAN interfaces from the saved snapshot.')),
 				E('div', { 'class': 'pb-modal-footer' }, [
@@ -636,7 +638,7 @@ return view.extend({
 		var self = this;
 		self.modalOpen = true;
 		ui.showModal(_('Preview Generated Configuration'), [
-			E('div', { 'class': 'rtlpb' }, [
+			E('div', { 'class': 'ah-pb' }, [
 				E('p', { 'class': 'spinning' }, _('Compiling UCI network and firewall plan...'))
 			])
 		]);
@@ -725,7 +727,7 @@ return view.extend({
 			}
 			body.push(E('div', { 'class': 'pb-modal-footer' }, footerBtns));
 
-			ui.showModal(_('Preview Generated Configuration'), [ E('div', { 'class': 'rtlpb' }, body) ]);
+			ui.showModal(_('Preview Generated Configuration'), [ E('div', { 'class': 'ah-pb' }, body) ]);
 		}).catch(function(err) {
 			self.modalOpen = false;
 			ui.hideModal();
@@ -843,7 +845,7 @@ return view.extend({
 
 		self.modalOpen = true;
 		ui.showModal(isEdit ? _('Edit Bridge Rule') : _('Add Bridge Rule'), [
-			E('div', { 'class': 'rtlpb' }, [
+			E('div', { 'class': 'ah-pb' }, [
 				E('div', { 'class': 'pb-form' }, [
 					errBox,
 					E('div', { 'class': 'pb-form-grid' }, [
@@ -1521,7 +1523,7 @@ return view.extend({
 			])
 		]);
 
-		dom.content(this.rootEl, E('div', { 'class': 'rtlpb' }, [
+		dom.content(this.rootEl, E('div', { 'class': 'ah-pb' }, [
 			header,
 			this.renderAlerts(),
 			this.renderKpiStrip(),

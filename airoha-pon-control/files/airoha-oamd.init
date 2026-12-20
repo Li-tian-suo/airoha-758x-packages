@@ -5,56 +5,143 @@ START=91
 STOP=10
 USE_PROCD=1
 
+AUTH_FILE="/var/run/airoha-oamd.auth"
+
 start_service() {
-	local enabled netdev mode oui loid_pad equipment_id loid password sn regid vendor poll oam report
-	local xpon_mode auth_file="/var/run/airoha-oamd.auth"
+	local x_mode x_loid x_password x_vendor x_sn x_regid x_equipment_id
+	local x_hw_ver x_sw_ver x_fw_ver x_model x_operator x_oui x_versions
+	local x_loid_pad x_chipset_id x_ge_ports x_llid_count
+	local enabled netdev mode operator oui versions loid_pad equipment_id
+	local model hw_ver sw_ver fw_ver chipset_id ge_ports llid_count
+	local loid password sn regid vendor poll oam report
 
 	config_load airoha-xpon
-	config_get xpon_mode main mode "0"
+	config_get x_mode main mode "0"
+	config_get x_loid main loid ""
+	config_get x_password main password ""
+	config_get x_vendor main vendor ""
+	config_get x_sn main serial ""
+	config_get x_regid main reg_id ""
+	config_get x_equipment_id main equipment_id ""
+	config_get x_hw_ver main hardware_version ""
+	config_get x_sw_ver main software_version ""
+	config_get x_fw_ver main firmware_version ""
+	config_get x_model main oam_model ""
+	config_get x_operator main oam_operator ""
+	config_get x_oui main ctc_oui ""
+	config_get x_versions main ctc_versions ""
+	config_get x_loid_pad main loid_pad ""
+	config_get x_chipset_id main chipset_id ""
+	config_get x_ge_ports main ge_ports ""
+	config_get x_llid_count main llid_count ""
+
 	config_load airoha-oamd
 	config_get_bool enabled main enabled 1
-	[ "$enabled" = "1" ] || return 0
+	if [ "$enabled" != "1" ]; then
+		rm -f "$AUTH_FILE"
+		return 0
+	fi
 	config_get netdev main netdev ""
 	config_get mode main mode ""
 	if [ -z "$mode" ]; then
-		case "$xpon_mode" in
+		case "$x_mode" in
 		4|5|6) ;;
-		*) return 0 ;;
+		*)
+			rm -f "$AUTH_FILE"
+			return 0
+			;;
 		esac
 	fi
-	config_get oui main ctc_oui ""
+
+	# Prefer unified airoha-xpon.main values, falling back to airoha-oamd.main.
+	loid="$x_loid"
+	[ -n "$loid" ] || config_get loid main loid ""
+	password="$x_password"
+	[ -n "$password" ] || config_get password main password ""
+	vendor="$x_vendor"
+	[ -n "$vendor" ] || config_get vendor main vendor ""
+	sn="$x_sn"
+	[ -n "$sn" ] || config_get sn main serial ""
+	regid="$x_regid"
+	[ -n "$regid" ] || config_get regid main reg_id ""
+	equipment_id="$x_equipment_id"
+	[ -n "$equipment_id" ] || config_get equipment_id main equipment_id ""
+	hw_ver="$x_hw_ver"
+	[ -n "$hw_ver" ] || config_get hw_ver main hardware_version ""
+	sw_ver="$x_sw_ver"
+	[ -n "$sw_ver" ] || config_get sw_ver main software_version ""
+	fw_ver="$x_fw_ver"
+	[ -n "$fw_ver" ] || config_get fw_ver main firmware_version ""
+	model="$x_model"
+	[ -n "$model" ] || config_get model main model ""
+	operator="$x_operator"
+	[ -n "$operator" ] || config_get operator main operator "ctc"
+	oui="$x_oui"
+	[ -n "$oui" ] || config_get oui main ctc_oui ""
 	[ -n "$oui" ] || config_get oui main oui "111111"
-	config_get loid_pad main loid_pad "right"
-	config_get equipment_id main equipment_id ""
-	config_get loid main loid ""
-	config_get password main password ""
-	config_get sn main serial ""
-	config_get regid main reg_id ""
-	config_get vendor main vendor ""
+	versions="$x_versions"
+	[ -n "$versions" ] || config_get versions main ctc_versions "21 30"
+	loid_pad="$x_loid_pad"
+	[ -n "$loid_pad" ] || config_get loid_pad main loid_pad "right"
+	chipset_id="$x_chipset_id"
+	[ -n "$chipset_id" ] || config_get chipset_id main chipset_id ""
+	ge_ports="$x_ge_ports"
+	[ -n "$ge_ports" ] || config_get ge_ports main ge_ports "4"
+	llid_count="$x_llid_count"
+	[ -n "$llid_count" ] || config_get llid_count main llid_count "1"
+
 	config_get poll main poll_ms "1000"
 	config_get oam main oam_interval_ms "1000"
 	config_get report main report_interval_ms "1000"
 
-	rm -f "$auth_file"
-	if [ -n "$loid$password$vendor" ]; then
-		umask 077
-		: > "$auth_file"
-		[ -n "$loid" ] && printf 'loid=%s\n' "$loid" >> "$auth_file"
-		[ -n "$password" ] && printf 'password=%s\n' "$password" >> "$auth_file"
-		[ -n "$vendor" ] && printf 'vendor=%s\n' "$vendor" >> "$auth_file"
-		chmod 0600 "$auth_file"
+	# Convert 12-char FSAN (VENDxxxxxxxx) to 16-hex wire serial if present.
+	if [ "${#sn}" -eq 12 ]; then
+		local suffix prefix
+		suffix=$(printf '%s' "$sn" | cut -c5-12)
+		case "$suffix" in
+		*[!0-9a-fA-F]*|"") ;;
+		*)
+			if command -v hexdump >/dev/null 2>&1; then
+				prefix=$(printf '%.4s' "$sn" | hexdump -ve '1/1 "%02x"')
+				[ "${#prefix}" -eq 8 ] && sn="${prefix}${suffix}"
+			elif command -v od >/dev/null 2>&1; then
+				prefix=$(printf '%.4s' "$sn" | od -An -tx1 | tr -d ' \n')
+				[ "${#prefix}" -eq 8 ] && sn="${prefix}${suffix}"
+			fi
+			;;
+		esac
 	fi
+
+	# Pass all credentials and CTC parameters through a 0600 file (never cmdline).
+	rm -f "$AUTH_FILE"
+	(
+		umask 077
+		: > "$AUTH_FILE"
+		[ -n "$loid" ] && printf 'loid=%s\n' "$loid" >> "$AUTH_FILE"
+		[ -n "$password" ] && printf 'password=%s\n' "$password" >> "$AUTH_FILE"
+		[ -n "$vendor" ] && printf 'vendor=%s\n' "$vendor" >> "$AUTH_FILE"
+		[ -n "$sn" ] && printf 'sn=%s\n' "$sn" >> "$AUTH_FILE"
+		[ -n "$regid" ] && printf 'reg_id=%s\n' "$regid" >> "$AUTH_FILE"
+		[ -n "$operator" ] && printf 'operator=%s\n' "$operator" >> "$AUTH_FILE"
+		[ -n "$oui" ] && printf 'ctc_oui=%s\n' "$oui" >> "$AUTH_FILE"
+		[ -n "$versions" ] && printf 'ctc_versions=%s\n' "$versions" >> "$AUTH_FILE"
+		[ -n "$loid_pad" ] && printf 'loid_pad=%s\n' "$loid_pad" >> "$AUTH_FILE"
+		[ -n "$equipment_id" ] && printf 'equipment_id=%s\n' "$equipment_id" >> "$AUTH_FILE"
+		[ -n "$model" ] && printf 'model=%s\n' "$model" >> "$AUTH_FILE"
+		[ -n "$hw_ver" ] && printf 'hardware_version=%s\n' "$hw_ver" >> "$AUTH_FILE"
+		[ -n "$sw_ver" ] && printf 'software_version=%s\n' "$sw_ver" >> "$AUTH_FILE"
+		[ -n "$fw_ver" ] && printf 'firmware_version=%s\n' "$fw_ver" >> "$AUTH_FILE"
+		[ -n "$chipset_id" ] && printf 'chipset_id=%s\n' "$chipset_id" >> "$AUTH_FILE"
+		[ -n "$ge_ports" ] && printf 'ge_ports=%s\n' "$ge_ports" >> "$AUTH_FILE"
+		[ -n "$llid_count" ] && printf 'llid_count=%s\n' "$llid_count" >> "$AUTH_FILE"
+	)
+	chmod 0600 "$AUTH_FILE" 2>/dev/null || true
 
 	procd_open_instance
 	procd_set_param command /usr/sbin/airoha-oamd
 	[ -n "$netdev" ] && procd_append_param command --netdev "$netdev"
 	[ -n "$mode" ] && procd_append_param command --mode "$mode"
-	[ -n "$oui" ] && procd_append_param command --ctc-oui "$oui"
-	[ -n "$loid_pad" ] && procd_append_param command --loid-pad "$loid_pad"
-	[ -n "$equipment_id" ] && procd_append_param command --equipment-id "$equipment_id"
-	[ -f "$auth_file" ] && procd_append_param command --auth-file "$auth_file"
-	[ -n "$sn" ] && procd_append_param command --sn "$sn"
-	[ -n "$regid" ] && procd_append_param command --reg-id "$regid"
+	procd_append_param command --auth-file "$AUTH_FILE"
 	[ -n "$poll" ] && procd_append_param command --poll-ms "$poll"
 	[ -n "$oam" ] && procd_append_param command --oam-interval-ms "$oam"
 	[ -n "$report" ] && procd_append_param command --report-interval-ms "$report"

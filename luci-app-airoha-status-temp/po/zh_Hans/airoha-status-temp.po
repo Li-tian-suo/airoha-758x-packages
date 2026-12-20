@@ -1,11 +1,46 @@
 # SPDX-License-Identifier: GPL-2.0-only
 msgid ""
 msgstr ""
-"Content-Type: text/plain; charset=UTF-8\n"
+"Project-Id-Version: luci-app-airoha-status-temp\n"
+"POT-Creation-Date: 2026-12-20 00:00+0800\n"
+"PO-Revision-Date: 2026-12-20 00:00+0800\n"
+"Last-Translator: Airoha Open SoC Enablement Stack\n"
+"Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "Temperature"
-msgstr "温度"
+msgid "Critical"
+msgstr "过高"
+
+msgid "EN7572 transceiver"
+msgstr "EN7572 光模块"
+
+msgid "Max thermal zone"
+msgstr "最高温区"
+
+msgid "Normal"
+msgstr "正常"
+
+msgid "Optical BOSA"
+msgstr "光模块 BOSA"
+
+msgid "PHY"
+msgstr "PHY 芯片"
+
+msgid "Peak"
+msgstr "峰值"
+
+msgid "Sensor"
+msgstr "传感器"
+
+msgid "Sensors"
+msgstr "传感器"
+
+msgid "SoC CPU"
+msgstr "SoC 主控"
 
 msgid "Temperature read error"
 msgstr "温度读取失败"
@@ -13,5 +48,14 @@ msgstr "温度读取失败"
 msgid "Temperature unavailable"
 msgstr "温度不可用"
 
-msgid "Optical"
-msgstr "光模块"
+msgid "Thermal Sensors"
+msgstr "温度传感器"
+
+msgid "Thermal Zone"
+msgstr "热区"
+
+msgid "Warm"
+msgstr "偏高"
+
+msgid "Wi-Fi Radio"
+msgstr "无线射频"

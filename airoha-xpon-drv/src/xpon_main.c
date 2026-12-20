@@ -27,6 +27,7 @@
 #include <linux/etherdevice.h>
 #include <linux/if_vlan.h>
 #include <linux/rtnetlink.h>
+#include <linux/socket.h>
 #include <linux/random.h>
 #include <linux/iopoll.h>
 #include <linux/delay.h>
@@ -442,14 +443,27 @@ static void xpon_update_leds_locked(struct airoha_xpon_dev *p)
 		led_trigger_event(p->led_los, los ? LED_FULL : LED_OFF);
 }
 
+static bool xpon_has_serial(const struct airoha_xpon_dev *p)
+{
+	const u8 *s = p->auth.serial;
+
+	return s[0] || s[1] || s[2] || s[3] || s[4] || s[5] || s[6] || s[7];
+}
+
+static bool xpon_auth_has_data_locked(const struct airoha_xpon_dev *p)
+{
+	return p->auth.loid[0] || p->auth.password[0] ||
+	       p->auth.ploam_password_len > 0 || p->auth.reg_id_len > 0 ||
+	       xpon_has_serial(p) || p->auth.reg_id || p->auth.vendor[0] ||
+	       p->auth.onu_mac_override;
+}
+
 static void xpon_program_sn_unlocked(struct airoha_xpon_dev *p)
 {
 	const u8 *sn = p->auth.serial;
 	u32 vid, vsn;
-	bool nonzero = sn[0] || sn[1] || sn[2] || sn[3] ||
-		       sn[4] || sn[5] || sn[6] || sn[7];
 
-	if (!nonzero)
+	if (!xpon_has_serial(p))
 		return;
 	vid = ((u32)sn[0] << 24) | ((u32)sn[1] << 16) |
 	      ((u32)sn[2] << 8) | (u32)sn[3];
@@ -465,32 +479,128 @@ static void xpon_program_sn_unlocked(struct airoha_xpon_dev *p)
 	}
 }
 
-int xpon_auth_set(struct airoha_xpon_dev *p, const char *loid,
-		  const char *password, const u8 *serial, size_t serial_len,
-		  u32 reg_id, const char *vendor)
+/*
+ * Apply runtime pon0 MAC override under rtnl_lock().
+ * Lock order across driver: rtnl_lock() -> p->lock (never reversed).
+ */
+static int xpon_apply_onu_mac(struct airoha_xpon_dev *p,
+			      const u8 target_mac[ETH_ALEN])
 {
-	mutex_lock(&p->lock);
-	if (loid)
-		strscpy(p->auth.loid, loid, sizeof(p->auth.loid));
-	if (password)
-		strscpy(p->auth.password, password, sizeof(p->auth.password));
-	if (serial) {
-		size_t n = min_t(size_t, serial_len, sizeof(p->auth.serial));
+	struct sockaddr_storage ss = { 0 };
+	struct net_device *ndev;
+	int ret;
 
-		memset(p->auth.serial, 0, sizeof(p->auth.serial));
-		memcpy(p->auth.serial, serial, n);
-		xpon_program_sn_unlocked(p);
+	rtnl_lock();
+	ndev = p->netdev;
+	if (!ndev) {
+		rtnl_unlock();
+		return -ENODEV;
 	}
-	if (reg_id != (u32)-1)
-		p->auth.reg_id = reg_id;
-	if (vendor)
-		strscpy(p->auth.vendor, vendor, sizeof(p->auth.vendor));
-	p->auth.valid = p->auth.loid[0] || p->auth.password[0] ||
-			p->auth.serial[0] || p->auth.serial[1] ||
-			p->auth.serial[2] || p->auth.serial[3] ||
-			p->auth.serial[4] || p->auth.serial[5] ||
-			p->auth.serial[6] || p->auth.serial[7] ||
-			p->auth.reg_id || p->auth.vendor[0];
+	ss.ss_family = ndev->type;
+	memcpy(ss.__data, target_mac, ETH_ALEN);
+	ret = dev_set_mac_address(ndev, &ss, NULL);
+	if (!ret) {
+		mutex_lock(&p->lock);
+		memcpy(p->auth.onu_mac, ndev->dev_addr, ETH_ALEN);
+		p->auth.onu_mac_override = p->factory_mac_valid ?
+			!ether_addr_equal(ndev->dev_addr, p->factory_mac) : true;
+		p->auth.valid = xpon_auth_has_data_locked(p);
+		mutex_unlock(&p->lock);
+	}
+	rtnl_unlock();
+	return ret;
+}
+
+int xpon_auth_set(struct airoha_xpon_dev *p,
+		  const struct airoha_xpon_auth_update *upd)
+{
+	u8 target_mac[ETH_ALEN];
+	bool apply_mac = false;
+
+	if (!p || !upd)
+		return -EINVAL;
+	if (upd->have_ploam_password &&
+	    upd->ploam_password_len > AIROHA_NL_PLOAM_PASSWORD_LEN)
+		return -EINVAL;
+	if (upd->have_reg_id_bytes &&
+	    upd->reg_id_len > AIROHA_NL_REG_ID_LEN)
+		return -EINVAL;
+	if (upd->have_serial && upd->serial_len > AIROHA_NL_SERIAL_NUMBER_LEN)
+		return -EINVAL;
+	if (upd->have_onu_mac) {
+		if (!upd->onu_mac ||
+		    (!is_zero_ether_addr(upd->onu_mac) &&
+		     !is_valid_ether_addr(upd->onu_mac)))
+			return -EINVAL;
+		if (is_zero_ether_addr(upd->onu_mac)) {
+			mutex_lock(&p->lock);
+			if (p->factory_mac_valid) {
+				memcpy(target_mac, p->factory_mac, ETH_ALEN);
+				apply_mac = true;
+			}
+			mutex_unlock(&p->lock);
+			if (!apply_mac)
+				return -EOPNOTSUPP;
+		} else {
+			memcpy(target_mac, upd->onu_mac, ETH_ALEN);
+			apply_mac = true;
+		}
+	}
+
+	if (apply_mac) {
+		int ret = xpon_apply_onu_mac(p, target_mac);
+
+		if (ret)
+			return ret;
+	}
+
+	mutex_lock(&p->lock);
+	if (upd->loid)
+		strscpy(p->auth.loid, upd->loid, sizeof(p->auth.loid));
+	if (upd->password)
+		strscpy(p->auth.password, upd->password, sizeof(p->auth.password));
+	if (upd->have_ploam_password) {
+		memset(p->auth.ploam_password, 0,
+		       sizeof(p->auth.ploam_password));
+		if (upd->ploam_password && upd->ploam_password_len > 0)
+			memcpy(p->auth.ploam_password, upd->ploam_password,
+			       upd->ploam_password_len);
+		p->auth.ploam_password_len = (u8)upd->ploam_password_len;
+	}
+	if (upd->have_reg_id_bytes) {
+		memset(p->auth.reg_id_bytes, 0, sizeof(p->auth.reg_id_bytes));
+		if (upd->reg_id_bytes && upd->reg_id_len > 0)
+			memcpy(p->auth.reg_id_bytes, upd->reg_id_bytes,
+			       upd->reg_id_len);
+		p->auth.reg_id_len = (u8)upd->reg_id_len;
+	}
+	if (upd->have_serial) {
+		u8 sn[AIROHA_NL_SERIAL_NUMBER_LEN] = { 0 };
+
+		if (upd->serial && upd->serial_len > 0)
+			memcpy(sn, upd->serial, upd->serial_len);
+		if (!memchr_inv(sn, 0, sizeof(sn)))
+			memcpy(p->auth.serial, p->factory_serial,
+			       sizeof(p->auth.serial));
+		else
+			memcpy(p->auth.serial, sn, sizeof(p->auth.serial));
+
+		if (xpon_has_serial(p)) {
+			xpon_program_sn_unlocked(p);
+		} else if (p->mode == AIROHA_PON_GPON) {
+			writel(0, p->gpon + XPON_GPON_VENDOR_ID);
+			writel(0, p->gpon + XPON_GPON_VS_SN);
+		} else if (p->mode == AIROHA_PON_XGPON ||
+			   p->mode == AIROHA_PON_XGSPON) {
+			writel(0, p->xgpon + XPON_XG_VENDOR_ID);
+			writel(0, p->xgpon + XPON_XG_VS_SN);
+		}
+	}
+	if (upd->have_reg_id)
+		p->auth.reg_id = upd->reg_id;
+	if (upd->vendor)
+		strscpy(p->auth.vendor, upd->vendor, sizeof(p->auth.vendor));
+	p->auth.valid = xpon_auth_has_data_locked(p);
 	mutex_unlock(&p->lock);
 	return 0;
 }
@@ -559,9 +669,21 @@ int xpon_auth_get(struct airoha_xpon_dev *p,
 	memset(out, 0, sizeof(*out));
 	strscpy(out->loid, p->auth.loid, sizeof(out->loid));
 	strscpy(out->password, p->auth.password, sizeof(out->password));
+	out->ploam_password_len = min_t(u8, p->auth.ploam_password_len,
+					AIROHA_NL_PLOAM_PASSWORD_LEN);
+	if (out->ploam_password_len)
+		memcpy(out->ploam_password, p->auth.ploam_password,
+		       out->ploam_password_len);
+	out->reg_id_len = min_t(u8, p->auth.reg_id_len, AIROHA_NL_REG_ID_LEN);
+	if (out->reg_id_len)
+		memcpy(out->reg_id_bytes, p->auth.reg_id_bytes,
+		       out->reg_id_len);
 	memcpy(out->serial, p->auth.serial, sizeof(out->serial));
 	out->reg_id = p->auth.reg_id;
 	strscpy(out->vendor, p->auth.vendor, sizeof(out->vendor));
+	memcpy(out->onu_mac, p->auth.onu_mac, sizeof(out->onu_mac));
+	memcpy(out->factory_mac, p->factory_mac, sizeof(out->factory_mac));
+	out->onu_mac_override = p->auth.onu_mac_override ? 1 : 0;
 	out->valid = p->auth.valid ? 1 : 0;
 	mutex_unlock(&p->lock);
 	return 0;
@@ -689,13 +811,6 @@ static int xpon_ploam_deassign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 	return -ENOENT;
 }
 
-static bool xpon_has_serial(const struct airoha_xpon_dev *p)
-{
-	const u8 *s = p->auth.serial;
-
-	return s[0] || s[1] || s[2] || s[3] || s[4] || s[5] || s[6] || s[7];
-}
-
 /*
  * Push an upstream PLOAM message into the GPON (3 words / 12B) or XG(S)-PON
  * (12 words / 48B) PLOAMU hardware TX FIFO. Caller holds p->lock.
@@ -760,24 +875,28 @@ static void xpon_ploamu_tx_reg_locked(struct airoha_xpon_dev *p, bool is_xg,
 				      u8 seq_no)
 {
 	u8 m[48] = { 0 };
-	const char *cred = p->auth.password[0] ? p->auth.password : p->auth.loid;
-	size_t clen = strlen(cred);
 
 	if (is_xg) {
+		size_t rlen = min_t(size_t, p->auth.reg_id_len,
+				    AIROHA_NL_REG_ID_LEN);
+
 		/* ITU-T G.987.3 / G.9807.1 Registration (0x02): 36-byte Reg-ID */
 		m[0] = (p->onu_id >> 8) & 0x03;
 		m[1] = p->onu_id & 0xff;
 		m[2] = XPON_PLOAMU_MSG_REGISTRATION;
 		m[3] = seq_no;
-		if (clen > 0)
-			memcpy(&m[4], cred, min_t(size_t, clen, 36U));
+		if (rlen > 0)
+			memcpy(&m[4], p->auth.reg_id_bytes, rlen);
 		xpon_ploamu_send_locked(p, true, m, 12U);
 	} else {
+		size_t plen = min_t(size_t, p->auth.ploam_password_len,
+				    AIROHA_NL_PLOAM_PASSWORD_LEN);
+
 		/* ITU-T G.984.3 Password (0x02): 10-byte password field */
 		m[0] = p->onu_id & 0xff;
 		m[1] = XPON_PLOAMU_MSG_REGISTRATION;
-		if (clen > 0)
-			memcpy(&m[2], cred, min_t(size_t, clen, 10U));
+		if (plen > 0)
+			memcpy(&m[2], p->auth.ploam_password, plen);
 		xpon_ploamu_send_locked(p, false, m, 3U);
 	}
 }
@@ -1586,6 +1705,15 @@ static int xpon_netdev_set_mac_address(struct net_device *ndev, void *addr)
 	if (p && p->bus && p->bus->set_xpon_mac_addr)
 		p->bus->set_xpon_mac_addr(ndev->dev_addr);
 
+	if (p) {
+		mutex_lock(&p->lock);
+		memcpy(p->auth.onu_mac, ndev->dev_addr, ETH_ALEN);
+		p->auth.onu_mac_override = p->factory_mac_valid ?
+			!ether_addr_equal(ndev->dev_addr, p->factory_mac) : true;
+		p->auth.valid = xpon_auth_has_data_locked(p);
+		mutex_unlock(&p->lock);
+	}
+
 	return 0;
 }
 
@@ -1615,7 +1743,7 @@ static void xpon_netdev_setup(struct net_device *ndev)
 {
 	ether_setup(ndev);
 	ndev->netdev_ops = &xpon_netdev_ops;
-	ndev->priv_flags |= IFF_NO_QUEUE;
+	ndev->priv_flags |= IFF_NO_QUEUE | IFF_LIVE_ADDR_CHANGE;
 	/* Keep NETIF_F_GRO togglable via ethtool -K pon0 gro on, but leave it
 	 * disabled by default to avoid PPPoE IPv6 flowtable stalls. */
 	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_GRO;
@@ -2222,8 +2350,14 @@ static int xpon_probe(struct platform_device *pdev)
 	else
 		eth_hw_addr_random(ndev);
 
+	memcpy(p->factory_mac, ndev->dev_addr, ETH_ALEN);
+	p->factory_mac_valid = true;
+	memcpy(p->auth.onu_mac, ndev->dev_addr, ETH_ALEN);
+	p->auth.onu_mac_override = false;
+
 	xpon_parse_dt_tconts(p);
 	xpon_parse_dt_serial(p);
+	memcpy(p->factory_serial, p->auth.serial, sizeof(p->factory_serial));
 
 	ret = register_netdev(ndev);
 	if (ret) {

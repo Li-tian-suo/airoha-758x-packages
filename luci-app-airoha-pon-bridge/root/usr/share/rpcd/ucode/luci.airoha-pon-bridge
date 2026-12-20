@@ -121,9 +121,17 @@ function read_telemetry() {
 			fe_state.available = true;
 			fe_state.enabled = true;
 			fe_state.prepared = true;
-			fe_state.pon_attached = access('/sys/class/net/pon0', 'r') ? true : false;
-			if (xp_st && xp_st.netdev == 'pon0')
-				fe_state.pon_attached = true;
+			let xp_mode_raw = xp_st ? xp_st.mode : null;
+			let xp_mode_on = false;
+			if (type(xp_mode_raw) == 'int' || type(xp_mode_raw) == 'double')
+				xp_mode_on = (xp_mode_raw != 0);
+			else if (type(xp_mode_raw) == 'string') {
+				let ms = lc(trim(xp_mode_raw));
+				xp_mode_on = (ms != '' && ms != '0' && ms != 'off' && ms != 'disabled');
+			}
+			let pon_carrier = read_trim('/sys/class/net/pon0/carrier') == '1';
+			let pon_netdev = (xp_st && xp_st.netdev != null) ? ('' + xp_st.netdev) : 'pon0';
+			fe_state.pon_attached = (pon_netdev == 'pon0' && xp_mode_on && pon_carrier);
 			fe_state.flows = fe_flows.total;
 			fe_state.bridge_flows = fe_flows.bridge_count;
 			if (ppe_ov && ppe_ov.bound_entries != null)
@@ -515,7 +523,7 @@ function build_env(u, tel) {
 		network: pb.inspect_network(u),
 		firewall: pb.inspect_firewall(u),
 		multiwan: pb.inspect_multiwan(u),
-		iptv_v2: pb.inspect_iptv_v2(u),
+		iptv: pb.inspect_iptv(u),
 		pon_data_path: tel ? tel.pon_dp : null
 	};
 }
@@ -603,7 +611,7 @@ function rpc_status() {
 		flowtables: tel.flowtables,
 		firewall: env.firewall,
 		multiwan: env.multiwan,
-		iptv_v2: env.iptv_v2,
+		iptv: env.iptv,
 		bridges: bridge_states,
 		has_snapshot: !!access(pb.SNAPSHOT_PATH, 'r')
 	};

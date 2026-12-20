@@ -5,20 +5,50 @@ START=90
 STOP=10
 USE_PROCD=1
 
+RUNTIME_IDENTITY="/var/run/airoha-omcid.identity"
+
 start_service() {
+	local x_mode x_carrier x_onu_type x_auth_mode x_serial x_onu_mac
+	local x_loid x_password x_reg_id x_vendor x_vendor_profile
+	local x_equipment_id x_hw_ver x_sw_ver x_operator_id
+	local x_omcc_version x_disable_sec x_omci_psk x_alloc_timeout
 	local enabled netdev override profile prefer key_rotate poll keepalive retries mac
-	local xpon_mode
 
 	config_load airoha-xpon
-	config_get xpon_mode main mode "0"
-	case "$xpon_mode" in
+	config_get x_mode main mode "0"
+	config_get x_carrier main carrier "auto"
+	config_get x_onu_type main onu_type "0"
+	config_get x_auth_mode main auth_mode "loid"
+	config_get x_serial main serial ""
+	config_get x_onu_mac main onu_mac ""
+	config_get x_loid main loid ""
+	config_get x_password main password ""
+	config_get x_reg_id main reg_id ""
+	config_get x_vendor main vendor ""
+	config_get x_vendor_profile main vendor_profile ""
+	config_get x_equipment_id main equipment_id ""
+	config_get x_hw_ver main hardware_version ""
+	config_get x_sw_ver main software_version ""
+	config_get x_operator_id main operator_id ""
+	config_get x_omcc_version main omcc_version "0xa0"
+	config_get x_disable_sec main disable_enhanced_security "0"
+	config_get x_omci_psk main omci_psk ""
+	config_get x_alloc_timeout main alloc_id_timeout "0"
+
+	case "$x_mode" in
 	1|2|3) ;;
-	*) return 0 ;;
+	*)
+		rm -f "$RUNTIME_IDENTITY"
+		return 0
+		;;
 	esac
 
 	config_load airoha-omcid
 	config_get_bool enabled main enabled 1
-	[ "$enabled" = "1" ] || return 0
+	if [ "$enabled" != "1" ]; then
+		rm -f "$RUNTIME_IDENTITY"
+		return 0
+	fi
 	config_get netdev main netdev ""
 	config_get override main identity_override "/etc/airoha/omci-identity.conf"
 	config_get profile main vendor_profile "auto"
@@ -29,10 +59,58 @@ start_service() {
 	config_get retries main keepalive_retries "3"
 	config_get mac main omcc_mac ""
 
+	if [ -n "$x_vendor_profile" ] && [ "$x_vendor_profile" != "auto" ]; then
+		profile="$x_vendor_profile"
+	fi
+
+	rm -f "$RUNTIME_IDENTITY"
+	(
+		umask 077
+		: > "$RUNTIME_IDENTITY"
+		if [ -n "$override" ] && [ -r "$override" ]; then
+			cat "$override" >> "$RUNTIME_IDENTITY"
+			printf '\n' >> "$RUNTIME_IDENTITY"
+		fi
+		[ -n "$x_auth_mode" ] && printf 'auth_mode=%s\n' "$x_auth_mode" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_carrier" ] && printf 'carrier=%s\n' "$x_carrier" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_onu_type" ] && printf 'onu_type=%s\n' "$x_onu_type" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_omcc_version" ] && printf 'omcc_version=%s\n' "$x_omcc_version" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_disable_sec" ] && printf 'disable_enhanced_security=%s\n' "$x_disable_sec" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_omci_psk" ] && printf 'omci_psk=%s\n' "$x_omci_psk" >> "$RUNTIME_IDENTITY"
+		if [ -n "$x_vendor" ]; then
+			if [ "${#x_vendor}" -eq 4 ]; then
+				printf 'vendor_id=%s\n' "$x_vendor" >> "$RUNTIME_IDENTITY"
+			else
+				printf 'vendor_name=%s\n' "$x_vendor" >> "$RUNTIME_IDENTITY"
+			fi
+		fi
+		if [ -n "$x_serial" ]; then
+			local non_hex
+			non_hex=$(printf '%s' "$x_serial" | tr -d '0-9a-fA-F')
+			if [ "${#x_serial}" -eq 16 ] && [ -z "$non_hex" ]; then
+				printf 'serial_hex=%s\n' "$x_serial" >> "$RUNTIME_IDENTITY"
+			elif [ "${#x_serial}" -eq 12 ]; then
+				printf 'fsan=%s\n' "$x_serial" >> "$RUNTIME_IDENTITY"
+			else
+				printf 'serial_number=%s\n' "$x_serial" >> "$RUNTIME_IDENTITY"
+			fi
+		fi
+		[ -n "$x_equipment_id" ] && printf 'equipment_id=%s\n' "$x_equipment_id" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_hw_ver" ] && printf 'hardware_version=%s\n' "$x_hw_ver" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_sw_ver" ] && printf 'software_version=%s\n' "$x_sw_ver" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_operator_id" ] && printf 'operator_id=%s\n' "$x_operator_id" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_loid" ] && printf 'loid=%s\n' "$x_loid" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_password" ] && printf 'loid_password=%s\n' "$x_password" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_reg_id" ] && printf 'reg_id=%s\n' "$x_reg_id" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_alloc_timeout" ] && printf 'alloc_id_timeout=%s\n' "$x_alloc_timeout" >> "$RUNTIME_IDENTITY"
+		[ -n "$x_onu_mac" ] && printf 'mac=%s\n' "$x_onu_mac" >> "$RUNTIME_IDENTITY"
+	)
+	chmod 0600 "$RUNTIME_IDENTITY" 2>/dev/null || true
+
 	procd_open_instance
 	procd_set_param command /usr/sbin/airoha-omcid --daemon
 	[ -n "$netdev" ] && procd_append_param command --netdev "$netdev"
-	[ -n "$override" ] && procd_append_param command --identity-override "$override"
+	procd_append_param command --identity-override "$RUNTIME_IDENTITY"
 	[ -n "$profile" ] && procd_append_param command --vendor-profile "$profile"
 	[ -n "$prefer" ] && procd_append_param command --prefer-veip "$prefer"
 	[ -n "$key_rotate" ] && procd_append_param command --key-rotate-seconds "$key_rotate"

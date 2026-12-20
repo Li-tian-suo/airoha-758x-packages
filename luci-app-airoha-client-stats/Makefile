@@ -15,7 +15,7 @@ LUCI_DESCRIPTION:=Appends IPv6 address, upload rate, download rate and total \
   traffic columns to the LuCI Status Overview DHCP lease table using an \
   in-process ucode RPC backed by neighbor and conntrack accounting. \
   Zero feeds/luci patching; wraps view.status.include.40_dhcp at runtime.
-LUCI_DEPENDS:=@TARGET_airoha +luci-mod-status +rpcd-mod-ucode +ucode-mod-fs
+LUCI_DEPENDS:=@TARGET_airoha +luci-mod-status +luci-lib-airoha-ui +rpcd-mod-ucode +ucode-mod-fs
 LUCI_PKGARCH:=all
 LUCI_MAINTAINER:=Airoha Open SoC Enablement Stack
 

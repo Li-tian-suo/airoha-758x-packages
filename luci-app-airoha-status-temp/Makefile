@@ -15,7 +15,7 @@ LUCI_DESCRIPTION:=Inserts an Airoha AN7581/AN7583 SoC thermal & BOSA transceiver
   temperature row into LuCI Status Overview via luci.airoha-system ubus RPC, \
   without modifying feeds/luci. Also exports runtime board capabilities \
   (wifi_profile, has_xpon, has_fttr_olt, has_npu).
-LUCI_DEPENDS:=@TARGET_airoha +luci-mod-status +rpcd-mod-ucode +ucode-mod-fs
+LUCI_DEPENDS:=@TARGET_airoha +luci-mod-status +luci-lib-airoha-ui +rpcd-mod-ucode +ucode-mod-fs
 LUCI_PKGARCH:=all
 LUCI_MAINTAINER:=Airoha Open SoC Enablement Stack
 

@@ -36,7 +36,7 @@ that fixes known NPU/PPE/PCS defects and exports a read-only SoC bus handle.
 | `airoha-crypto-eip93/` | `kmod-airoha-eip93` Linux Crypto API driver |
 | `airoha-xpon-drv/` | `kmod-airoha-bosa`, `kmod-airoha-pon-phy`, `kmod-airoha-xpon` |
 | `airoha-pon-control/` | Rust `airoha-omcid`, C11 `airoha-oamd` and `airoha-soc-ctl` |
-| `luci-app-airoha-*` | PON, NPU, QoS v2, IPTV v2, multi-WAN and FTTR cockpits |
+| `luci-app-airoha-*` | PON, NPU, QoS, IPTV, multi-WAN, PON bridge and FTTR cockpits |
 | `tools/` | Portable traffic generator used by the torture self-test |
 | `tests/`, `scripts/` | ABI tests, clean-room gate and validation harnesses |
 

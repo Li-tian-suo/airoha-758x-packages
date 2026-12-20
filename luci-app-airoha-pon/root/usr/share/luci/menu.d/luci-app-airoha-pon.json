@@ -1,7 +1,7 @@
 {
-	"admin/network/airoha-pon": {
-		"title": "Airoha PON",
-		"order": 60,
+	"admin/onu": {
+		"title": "ONU",
+		"order": 25,
 		"action": {
 			"type": "firstchild"
 		},
@@ -11,33 +11,52 @@
 			]
 		}
 	},
-	"admin/network/airoha-pon/overview": {
-		"title": "Overview",
+	"admin/onu/status": {
+		"title": "Status",
 		"order": 10,
 		"action": {
 			"type": "view",
 			"path": "airoha-pon/overview"
 		}
 	},
-	"admin/network/airoha-pon/identity": {
-		"title": "Identity",
+	"admin/onu/hardware": {
+		"title": "Hardware Identity",
 		"order": 20,
 		"action": {
 			"type": "view",
 			"path": "airoha-pon/identity"
 		}
 	},
-	"admin/network/airoha-pon/diagnostics": {
-		"title": "Diagnostics",
+	"admin/onu/config": {
+		"title": "Line & Authentication",
 		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "airoha-pon/config"
+		}
+	},
+	"admin/onu/diagnostics": {
+		"title": "Diagnostics",
+		"order": 70,
 		"action": {
 			"type": "view",
 			"path": "airoha-pon/diagnostics"
 		}
 	},
+	"admin/network/airoha-pon": {
+		"action": {
+			"type": "alias",
+			"path": "admin/onu/config"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-pon"
+			]
+		}
+	},
 	"admin/system/airoha-cpu": {
-		"title": "CPU Frequency & Thermal",
-		"order": 55,
+		"title": "CPU Frequency",
+		"order": 15,
 		"action": {
 			"type": "view",
 			"path": "system/airoha-cpu"

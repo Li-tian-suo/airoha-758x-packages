@@ -26,6 +26,9 @@
 #define AIROHA_NL_MAX_APP_NAME_LEN          32U
 #define AIROHA_NL_MAX_NETDEV_LEN            16U
 #define AIROHA_NL_SERIAL_NUMBER_LEN         8U
+#define AIROHA_NL_PLOAM_PASSWORD_LEN        10U
+#define AIROHA_NL_REG_ID_LEN                36U
+#define AIROHA_NL_MAC_LEN                   6U
 #define AIROHA_NL_TCAM_WORDS                9U
 #define AIROHA_NL_ACTION_WORDS              6U
 #define AIROHA_NL_IFC_SLOTS                 64U
@@ -105,6 +108,11 @@ enum airoha_xpon_attr {
 	AIROHA_XPON_A_ALLOC_ID,      /* u32 */
 	AIROHA_XPON_A_OMCI_GEM,      /* u32 */
 	AIROHA_XPON_A_SUPPORTED_MODES, /* u32 bitmask indexed by enum airoha_pon_mode */
+	AIROHA_XPON_A_PLOAM_PASSWORD,  /* binary 0..10 bytes (G.984.3 PLOAM password) */
+	AIROHA_XPON_A_REG_ID_BYTES,    /* binary 0..36 bytes (G.987.3/G.9807.1 Registration-ID) */
+	AIROHA_XPON_A_ONU_MAC,         /* binary 6 bytes (runtime pon0 ONU MAC; all-zeros restores factory) */
+	AIROHA_XPON_A_FACTORY_MAC,     /* binary 6 bytes (read-only factory pon0 MAC captured at probe) */
+	AIROHA_XPON_A_ONU_MAC_OVERRIDE,/* u8: 1 if runtime ONU MAC override is active */
 	__AIROHA_XPON_A_MAX,
 };
 #define AIROHA_XPON_A_MAX (__AIROHA_XPON_A_MAX - 1)
@@ -178,6 +186,7 @@ enum airoha_npu_cmd {
 	AIROHA_NPU_CMD_SET_POWER = 4,
 	AIROHA_NPU_CMD_GET_PLUGINS = 5,
 	AIROHA_NPU_CMD_GET_MAILBOX_STATS = 6,
+	AIROHA_NPU_CMD_GET_APP_STATS = 7,
 	__AIROHA_NPU_CMD_MAX,
 };
 
@@ -187,11 +196,15 @@ enum airoha_npu_role {
 	AIROHA_NPU_ROLE_WFO_RX = 2,
 	AIROHA_NPU_ROLE_WFO_TX = 3,
 	AIROHA_NPU_ROLE_DBA = 4,
-	AIROHA_NPU_ROLE_TUNNEL = 5,
+	AIROHA_NPU_ROLE_TUNNEL = 5,       /* Tunnel Encap (VXLAN/SRv6/MAP-T) */
 	AIROHA_NPU_ROLE_M2U = 6,
-	AIROHA_NPU_ROLE_SQM = 7,
+	AIROHA_NPU_ROLE_SQM = 7,          /* SQM Uplink (WAN FQ-CoDel) */
 	AIROHA_NPU_ROLE_TR471 = 8,
+	AIROHA_NPU_ROLE_DPI = 9,          /* L7 DPI & Audit Stream Aggregator */
+	AIROHA_NPU_ROLE_SQM_DL = 10,      /* SQM Downlink (LAN FQ-CoDel) */
+	AIROHA_NPU_ROLE_TUNNEL_DECAP = 11,/* Tunnel Decap (VXLAN/SRv6/MAP-T) */
 };
+#define AIROHA_NPU_ROLE_MAX AIROHA_NPU_ROLE_TUNNEL_DECAP
 
 enum airoha_npu_attr {
 	AIROHA_NPU_A_UNSPEC = 0,
@@ -207,6 +220,16 @@ enum airoha_npu_attr {
 	AIROHA_NPU_A_READY_MAGIC,   /* u32 */
 	AIROHA_NPU_A_FIRMWARE_BYTES,/* u32 */
 	AIROHA_NPU_A_WIFI_PROFILE,  /* u32: 0 = no Wi-Fi, non-zero = Wi-Fi profile */
+	AIROHA_NPU_A_STAT_PROCESSED,/* u64: primary micro-app processed counter */
+	AIROHA_NPU_A_STAT_SECONDARY,/* u64: secondary counter (emitted/matches/tconts) */
+	AIROHA_NPU_A_STAT_DROPS,    /* u64: drops or errors counter */
+	AIROHA_NPU_A_STAT_AUX0,     /* u32: role-specific counter 0 */
+	AIROHA_NPU_A_STAT_AUX1,     /* u32: role-specific counter 1 */
+	AIROHA_NPU_A_STAT_AUX2,     /* u32: role-specific counter 2 */
+	AIROHA_NPU_A_STAT_AUX3,     /* u32: role-specific counter 3 */
+	AIROHA_NPU_A_STAT_AUX4,     /* u32: role-specific counter 4 */
+	AIROHA_NPU_A_STAT_AUX5,     /* u32: role-specific counter 5 */
+	AIROHA_NPU_A_BUSY_PCT_X10,  /* u32: 0..1000 (0.0%..100.0% RV32 mcycle load) */
 	__AIROHA_NPU_A_MAX,
 };
 #define AIROHA_NPU_A_MAX (__AIROHA_NPU_A_MAX - 1)
@@ -289,5 +312,8 @@ _Static_assert(AIROHA_NL_IFC_SLOTS == AIROHA_NL_IFC_VIP_SLOTS + AIROHA_NL_TCAM_S
 	       "64 IFC slots = 8 VIP + 56 user slots");
 _Static_assert(AIROHA_NL_QDMA_CHANNELS * AIROHA_NL_QDMA_QUEUES_PER_CHANNEL == 256U,
 	       "QDMA 32 channels x 8 queues");
+_Static_assert(AIROHA_NL_PLOAM_PASSWORD_LEN == 10U, "G.984.3 PLOAM password is 10 bytes");
+_Static_assert(AIROHA_NL_REG_ID_LEN == 36U, "G.987.3/G.9807.1 Registration-ID is 36 bytes");
+_Static_assert(AIROHA_NL_MAC_LEN == 6U, "Ethernet MAC address is 6 bytes");
 
 #endif /* AIROHA_NETLINK_UAPI_H */

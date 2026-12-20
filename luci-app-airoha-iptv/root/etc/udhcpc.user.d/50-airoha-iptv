@@ -1,0 +1,171 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# udhcpc hook for Airoha IPTV (network.iptv): handles DHCP Option 60/61
+# telemetry plus Option 121/249 classless static routes into isolated ip4table
+# (default 108) without touching main WAN default route or /etc/resolv.conf.
+
+IPTV_IFACE="$(uci -q get airoha_iptv.uplink.iface 2>/dev/null || echo iptv)"
+[ "${INTERFACE:-}" = "$IPTV_IFACE" ] || return 0 2>/dev/null || exit 0
+
+STATE_DIR="/var/run/airoha-iptv"
+LEASE_FILE="$STATE_DIR/lease.env"
+OPT121_FILE="$STATE_DIR/opt121.routes"
+MAIN_OPT121_FILE="$STATE_DIR/main_opt121.routes"
+
+iptv_uci() {
+	uci -q get "airoha_iptv.uplink.$1" 2>/dev/null || printf '%s' "${2:-}"
+}
+
+iptv_clean_main_opt121() {
+	[ -f "$MAIN_OPT121_FILE" ] || return 0
+	while IFS=' ' read -r dst gw dev; do
+		[ -n "$dst" ] || continue
+		if [ -n "$gw" ] && [ "$gw" != "0.0.0.0" ]; then
+			ip -4 route del "$dst" via "$gw" dev "$dev" metric 208 2>/dev/null || true
+		elif [ -n "$dev" ]; then
+			ip -4 route del "$dst" dev "$dev" metric 208 2>/dev/null || true
+		fi
+	done < "$MAIN_OPT121_FILE"
+	rm -f "$MAIN_OPT121_FILE"
+}
+
+iptv_set_rpfilter_zero() {
+	local d
+	for d in all default "${interface:-}" br-iptv; do
+		[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+	done
+}
+
+iptv_install_classless() {
+	local tbl="$1" sync_main="$2" max=128 dest gw
+	shift 2
+	while [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ "$max" -gt 0 ]; do
+		dest="$1"
+		gw="$2"
+		shift 2
+		max=$((max - 1))
+
+		case "$dest" in
+			*/*) ;;
+			*) continue ;;
+		esac
+
+		if [ "$gw" = "0.0.0.0" ] || [ -z "$gw" ]; then
+			ip -4 route replace "$dest" dev "$interface" ${ip:+src "$ip"} table "$tbl" 2>/dev/null || true
+		else
+			ip -4 route replace "$gw/32" dev "$interface" scope link ${ip:+src "$ip"} table "$tbl" 2>/dev/null || true
+			ip -4 route replace "$dest" via "$gw" dev "$interface" ${ip:+src "$ip"} table "$tbl" 2>/dev/null || true
+		fi
+		printf '%s %s\n' "$dest" "$gw" >> "$OPT121_FILE.tmp"
+
+		if [ "$sync_main" = "1" ] && [ "$dest" != "0.0.0.0/0" ]; then
+			if [ "$gw" = "0.0.0.0" ] || [ -z "$gw" ]; then
+				ip -4 route replace "$dest" dev "$interface" ${ip:+src "$ip"} metric 208 2>/dev/null || true
+			else
+				ip -4 route replace "$gw/32" dev "$interface" scope link ${ip:+src "$ip"} metric 208 2>/dev/null || true
+				ip -4 route replace "$dest" via "$gw" dev "$interface" ${ip:+src "$ip"} metric 208 2>/dev/null || true
+			fi
+			printf '%s %s %s\n' "$dest" "$gw" "$interface" >> "$MAIN_OPT121_FILE.tmp"
+		fi
+	done
+}
+
+ENABLED="$(uci -q get airoha_iptv.global.enabled 2>/dev/null || echo 0)"
+MODE="$(uci -q get airoha_iptv.global.mode 2>/dev/null || echo off)"
+[ "$ENABLED" = "1" ] && [ "$MODE" != "off" ] || return 0 2>/dev/null || exit 0
+
+TABLE_ID="$(iptv_uci ip4table 108)"
+case "$TABLE_ID" in
+	''|*[!0-9]*) TABLE_ID=108 ;;
+esac
+[ "$TABLE_ID" -ge 1 ] && [ "$TABLE_ID" -le 252 ] || TABLE_ID=108
+
+OPT60_CFG="$(iptv_uci dhcp_opt60 '')"
+OPT61_CFG="$(iptv_uci dhcp_opt61 '')"
+USE_OPT121="$(iptv_uci dhcp_opt121 1)"
+USE_OPT249="$(iptv_uci dhcp_opt249 1)"
+
+case "${1:-}" in
+	deconfig)
+		iptv_clean_main_opt121
+		ip -4 route flush table "$TABLE_ID" 2>/dev/null || true
+		rm -f "$LEASE_FILE" "$OPT121_FILE"
+		ip -4 route replace unreachable default metric 65535 table "$TABLE_ID" 2>/dev/null || true
+		;;
+
+	bound|renew)
+		mkdir -p "$STATE_DIR"
+		iptv_set_rpfilter_zero
+		iptv_clean_main_opt121
+		rm -f "$OPT121_FILE.tmp" "$MAIN_OPT121_FILE.tmp"
+		ip -4 route replace unreachable default metric 65535 table "$TABLE_ID" 2>/dev/null || true
+
+		if [ -n "${ip:-}" ]; then
+			NETWORK=""
+			PREFIX=""
+			eval "$(ipcalc.sh "$ip" "${subnet:-255.255.255.0}" 2>/dev/null || true)"
+			if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+				ip -4 route replace "$NETWORK/$PREFIX" dev "$interface" scope link src "$ip" table "$TABLE_ID" 2>/dev/null || true
+			fi
+		fi
+
+		FIRST_GW=""
+		for gw in ${router:-}; do
+			FIRST_GW="$gw"
+			ip -4 route replace "$gw/32" dev "$interface" scope link ${ip:+src "$ip"} table "$TABLE_ID" 2>/dev/null || true
+			ip -4 route replace default via "$gw" dev "$interface" ${ip:+src "$ip"} table "$TABLE_ID" 2>/dev/null || true
+			break
+		done
+
+		SYNC_MAIN="$(iptv_uci sync_opt121_main 1)"
+		if [ "$USE_OPT121" = "1" ] && [ -n "${staticroutes:-}" ]; then
+			# shellcheck disable=SC2086
+			iptv_install_classless "$TABLE_ID" "$SYNC_MAIN" $staticroutes
+		fi
+		if [ "$USE_OPT249" = "1" ] && [ -n "${msstaticroutes:-}" ]; then
+			# shellcheck disable=SC2086
+			iptv_install_classless "$TABLE_ID" "$SYNC_MAIN" $msstaticroutes
+		fi
+
+		OPT121_COUNT=0
+		if [ -f "$OPT121_FILE.tmp" ]; then
+			mv -f "$OPT121_FILE.tmp" "$OPT121_FILE"
+			OPT121_COUNT="$(wc -l < "$OPT121_FILE" 2>/dev/null | tr -d ' ' || echo 0)"
+		else
+			rm -f "$OPT121_FILE"
+		fi
+		if [ -f "$MAIN_OPT121_FILE.tmp" ]; then
+			mv -f "$MAIN_OPT121_FILE.tmp" "$MAIN_OPT121_FILE"
+		fi
+
+		if [ -z "$FIRST_GW" ] && [ -f "$OPT121_FILE" ]; then
+			FIRST_GW="$(awk 'NR==1 && $2 != "0.0.0.0" { print $2; exit }' "$OPT121_FILE" 2>/dev/null || true)"
+			if [ -n "$FIRST_GW" ]; then
+				ip -4 route replace default via "$FIRST_GW" dev "$interface" ${ip:+src "$ip"} metric 500 table "$TABLE_ID" 2>/dev/null || true
+			fi
+		fi
+
+		NOW_TS="$(date +%s 2>/dev/null || echo 0)"
+		NOW_HUMAN="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '')"
+		{
+			printf 'action=%s\n' "${1:-bound}"
+			printf 'l3_device=%s\n' "${interface:-}"
+			printf 'ip=%s\n' "${ip:-}"
+			printf 'subnet=%s\n' "${subnet:-255.255.255.0}"
+			printf 'mask=%s\n' "${mask:-24}"
+			printf 'router=%s\n' "${router:-$FIRST_GW}"
+			printf 'serverid=%s\n' "${serverid:-}"
+			printf 'lease=%s\n' "${lease:-0}"
+			printf 'table=%s\n' "$TABLE_ID"
+			printf 'opt60_configured=%s\n' "${OPT60_CFG:+1}"
+			printf 'opt61_configured=%s\n' "${OPT61_CFG:+1}"
+			printf 'opt121_count=%s\n' "${OPT121_COUNT:-0}"
+			printf 'updated=%s\n' "$NOW_HUMAN"
+			printf 'updated_at=%s\n' "$NOW_TS"
+		} > "$LEASE_FILE.tmp"
+		mv -f "$LEASE_FILE.tmp" "$LEASE_FILE"
+
+		[ -x /etc/init.d/airoha-iptv ] && /etc/init.d/airoha-iptv reload >/dev/null 2>&1 || true
+		;;
+esac

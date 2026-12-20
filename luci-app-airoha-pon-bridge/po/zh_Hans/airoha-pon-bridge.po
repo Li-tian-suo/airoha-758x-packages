@@ -34,11 +34,11 @@ msgstr "LAN 口 %s 被重复分配为多条桥接的去标签（Untagged）端�
 msgid "Tagged VLAN port %s is assigned to multiple bridges."
 msgstr "带标签（Tagged）端口 %s 被重复分配到了多条桥接规则。"
 
-msgid "Bridge %s uses VLAN %s which is managed by active IPTV v2."
-msgstr "桥接 %s 使用的 VLAN %s 当前正由已启用的 IPTV v2 插件接管。"
+msgid "Bridge %s uses VLAN %s which is managed by active Airoha IPTV."
+msgstr "桥接 %s 使用的 VLAN %s 当前正由已启用的 Airoha IPTV 插件接管。"
 
-msgid "LAN port %s is already used by active IPTV v2."
-msgstr "LAN 口 %s 当前正被已启用的 IPTV v2 插件占用。"
+msgid "LAN port %s is already used by active Airoha IPTV."
+msgstr "LAN 口 %s 当前正被已启用的 Airoha IPTV 插件占用。"
 
 msgid "Device %s is already enslaved in unmanaged bridge %s. Remove it in Network -> Interfaces -> Devices first."
 msgstr "设备 %s 已加入未托管网桥 %s。请先在「网络 -> 接口 -> 设备」中将其移出。"

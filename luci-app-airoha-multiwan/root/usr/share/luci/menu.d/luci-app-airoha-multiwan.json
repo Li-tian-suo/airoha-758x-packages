@@ -1,10 +1,72 @@
 {
 	"admin/network/airoha-multiwan": {
-		"title": "Airoha Multi-WAN",
-		"order": 63,
+		"title": "Multi-WAN",
+		"order": 57,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-multiwan"
+			]
+		}
+	},
+	"admin/network/airoha-multiwan/cockpit": {
+		"title": "Cockpit",
+		"order": 10,
 		"action": {
 			"type": "view",
-			"path": "airoha-multiwan/overview"
+			"path": "airoha-multiwan/cockpit"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-multiwan"
+			]
+		}
+	},
+	"admin/network/airoha-multiwan/services": {
+		"title": "Dial & Ports",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "airoha-multiwan/services"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-multiwan"
+			]
+		}
+	},
+	"admin/network/airoha-multiwan/policy": {
+		"title": "Policy Steering",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "airoha-multiwan/policy"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-multiwan"
+			]
+		}
+	},
+	"admin/network/airoha-multiwan/settings": {
+		"title": "Health Probe",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "airoha-multiwan/settings"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-multiwan"
+			]
+		}
+	},
+	"admin/onu/multiwan": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha-multiwan"
 		},
 		"depends": {
 			"acl": [

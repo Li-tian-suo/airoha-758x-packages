@@ -18,12 +18,13 @@ extern uint8_t __shared_pool_start[];
 
 static uint32_t g_m2u_used;
 
-static void m2u_reclaim(uint32_t hart_id)
+static int m2u_reclaim(uint32_t hart_id)
 {
     uint32_t i;
+    int reclaimed = 0;
 
     if (hart_id >= NPU_HARTS_MAX)
-        return;
+        return 0;
     for (i = 0; i < NPU_PKT_OUT_DEPTH; i++) {
         volatile struct npu_pkt_out *slot = &npu_sh.pkt_out[hart_id][i];
 
@@ -35,8 +36,10 @@ static void m2u_reclaim(uint32_t hart_id)
             if (b < NPU_M2U_POOL_BUFFERS)
                 g_m2u_used &= ~(1u << b);
             slot->cookie = 0u;
+            reclaimed = 1;
         }
     }
+    return reclaimed;
 }
 
 static int m2u_init(uint32_t hart_id)
@@ -154,12 +157,13 @@ static int m2u_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
 
 static void m2u_poll(uint32_t hart_id)
 {
-    m2u_reclaim(hart_id);
+    if (m2u_reclaim(hart_id))
+        npu_hart_mark_busy(hart_id);
 }
 
 static const struct npu_hart_app m2u_app = {
     .name = "m2u",
-    .preferred_hart = 5,
+    .preferred_hart = 6,
     .mbox_func_id = AIROHA_MFUNC_M2U,
     .init = m2u_init,
     .on_mbox = m2u_on_mbox,

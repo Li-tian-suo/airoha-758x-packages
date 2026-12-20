@@ -142,6 +142,18 @@ struct airoha_foe_bfib1 {
  * iblk2.fast (BIT(10)); doing so causes burst stalls and TCP freezes.
  */
 #define AIROHA_FOE_IB2_FAST_PATH        (1U << 10)
+#define AIROHA_FOE_IB2_FQOS             (1U << 9)
+#define AIROHA_FOE_IB2_ACNT_G0_SHIFT    13U
+#define AIROHA_FOE_IB2_ACNT_G0_MASK     (0x3fU << 13)
+#define AIROHA_FOE_IB2_ACNT_G1_SHIFT    19U
+#define AIROHA_FOE_IB2_ACNT_G1_MASK     (0x1fU << 19)
+#define AIROHA_FOE_PORT_AG_DISABLED     0x7ffU
+#define AIROHA_FOE_ACNT_G0_DISABLED     0x3fU
+#define AIROHA_FOE_ACNT_G1_DISABLED     0x1fU
+#define AIROHA_FOE_ACNT_G2_DISABLED     0x7fU
+#define AIROHA_FOE_QMAP_METER_G0_DISABLED 0x7fU
+#define AIROHA_FOE_METER_BYPASS         0x1ffU
+#define AIROHA_FOE_METER_ALL_DISABLED   0xffffU
 
 struct airoha_foe_iblk2 {
     uint32_t nbq     : 5;

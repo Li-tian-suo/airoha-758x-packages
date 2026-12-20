@@ -166,11 +166,17 @@ fn optional_path(value: Option<&str>) -> Option<PathBuf> {
 }
 
 fn paths_from(args: &ParsedArgs) -> NvmemPaths {
-    NvmemPaths::discover(
+    let board_json = match args.value("--board-json") {
+        Some("") => None,
+        Some(path) => Some(PathBuf::from(path)),
+        None => Some(PathBuf::from("/etc/board.json")),
+    };
+    NvmemPaths::discover_with_board_json(
         optional_path(args.value("--ri")).as_deref(),
         optional_path(args.value("--factory")).as_deref(),
         optional_path(args.value("--bosa")).as_deref(),
         optional_path(args.value_any(&["--identity-override", "--override-file", "--out"])).as_deref(),
+        board_json.as_deref(),
     )
 }
 
@@ -178,15 +184,33 @@ fn identity_pairs_from(args: &ParsedArgs) -> Result<Vec<(String, String)>, Error
     let mut pairs = Vec::new();
     let mapping = [
         ("--vendor", "vendor"),
+        ("--vendor-id", "vendor_id"),
         ("--vendor-name", "vendor_name"),
         ("--serial", "serial"),
+        ("--serial-number", "serial_number"),
         ("--sn", "serial"),
+        ("--fsan", "fsan"),
+        ("--chassis-serial", "chassis_serial"),
+        ("--clei-code", "clei_code"),
+        ("--manufacturer", "manufacturer"),
         ("--loid", "loid"),
         ("--password", "password"),
+        ("--loid-password", "loid_password"),
+        ("--auth-mode", "auth_mode"),
+        ("--carrier", "carrier"),
+        ("--onu-type", "onu_type"),
+        ("--omcc-version", "omcc_version"),
+        ("--disable-enhanced-security", "disable_enhanced_security"),
+        ("--omci-psk", "omci_psk"),
+        ("--alloc-id-timeout", "alloc_id_timeout"),
         ("--reg-id", "reg_id"),
         ("--equipment-id", "equipment_id"),
+        ("--operator-id", "operator_id"),
         ("--version", "version"),
+        ("--hardware-version", "hardware_version"),
+        ("--software-version", "software_version"),
         ("--mac", "mac"),
+        ("--lan-base-mac", "lan_base_mac"),
         ("--bosa-vendor", "bosa_vendor"),
     ];
     for (flag, key) in mapping {
@@ -268,17 +292,32 @@ fn daemon_config(args: &ParsedArgs) -> Result<DaemonConfig, Error> {
 fn print_identity(identity: &Identity) {
     println!("vendor_id: {}", identity.vendor_id_string());
     println!("vendor_name: {}", identity.vendor_name.as_deref().unwrap_or(""));
-    println!("serial: {} ({})", identity.serial_display(), identity.serial_hex());
+    println!("serial: {} ({})", identity.serial_ascii(), identity.serial_hex());
+    println!("fsan: {}", identity.fsan_string());
+    println!("chassis_serial: {}", identity.chassis_serial.as_deref().unwrap_or(""));
+    println!("clei_code: {}", identity.clei_code.as_deref().unwrap_or(""));
+    println!("manufacturer: {}", identity.manufacturer.as_deref().unwrap_or(""));
     println!("loid: {}", identity.loid.as_deref().unwrap_or(""));
     println!(
         "password: {}",
         if identity.password.as_deref().is_some_and(|p| !p.is_empty()) { "***" } else { "" }
     );
+    println!("auth_mode: {}", identity.effective_auth_mode());
+    println!("carrier: {}", identity.effective_carrier().as_str());
+    println!("onu_type: {}", identity.effective_onu_type());
+    println!("omcc_version: 0x{:02x}", identity.effective_omcc_version());
+    println!("enhanced_security: {}", identity.enhanced_security_enabled());
     println!("reg_id: {}", identity.reg_id.map(|v| v.to_string()).unwrap_or_default());
     println!("equipment_id: {}", identity.equipment_id.as_deref().unwrap_or(""));
-    println!("version: {}", identity.version.as_deref().unwrap_or(""));
-    println!("mac: {}", identity.mac_string());
+    println!("hardware_version: {}", identity.effective_hardware_version().unwrap_or(""));
+    println!("software_version: {}", identity.effective_software_version().unwrap_or(""));
+    println!("operator_id: {}", identity.effective_operator_id());
+    println!("wan_mac: {}", identity.wan_mac_string());
+    println!("lan_base_mac: {}", identity.lan_base_mac_string());
     println!("bosa_vendor: {}", identity.bosa_vendor.as_deref().unwrap_or(""));
+    println!("bosa_header: {}", identity.bosa_header.as_deref().unwrap_or(""));
+    println!("factory_source: {}", identity.factory_source.as_deref().unwrap_or(""));
+    println!("override_active: {}", identity.override_active);
 }
 
 fn cmd_identity(args: &ParsedArgs) -> Result<(), Error> {
@@ -286,7 +325,11 @@ fn cmd_identity(args: &ParsedArgs) -> Result<(), Error> {
     match action {
         "show" => {
             let identity = load_identity(args)?;
-            print_identity(&identity);
+            if args.flag("json") {
+                println!("{}", identity.to_json());
+            } else {
+                print_identity(&identity);
+            }
             Ok(())
         }
         "set" | "writeback" => {
@@ -706,11 +749,15 @@ fn print_help() {
     println!();
     println!("COMMON OPTIONS:");
     println!("  --ri PATH --factory PATH --bosa PATH     explicit NVMEM cell files");
+    println!("  --board-json PATH                        OpenWrt board.json offset map");
     println!("  --identity-override PATH                 key=value identity override file");
-    println!("  --vendor-profile auto|huawei|zte|nokia|bell|generic");
+    println!("  --vendor-profile auto|huawei|zte|nokia|bell|gemtek|generic");
     println!("  --prefer-veip 0|1                        adaptive UNI policy override");
-    println!("  --vendor ID (4 ASCII chars) --serial SPEC --loid TEXT --password TEXT --reg-id N");
-    println!("  --equipment-id TEXT --version TEXT --mac XX:.. --bosa-vendor TEXT");
+    println!("  --vendor-id ID --serial-number SPEC --fsan SPEC --loid TEXT --loid-password TEXT");
+    println!("  --auth-mode loid|password --carrier auto|ctc|cuc|cmcc --onu-type 0|1|2");
+    println!("  --omcc-version 0x80..0xb4 --disable-enhanced-security 0|1 --omci-psk HEX32");
+    println!("  --equipment-id TEXT --hardware-version TEXT --software-version TEXT --operator-id ID");
+    println!("  --alloc-id-timeout N --reg-id N --mac XX:.. --bosa-vendor TEXT");
     println!();
     println!("DAEMON OPTIONS:");
     println!("  --daemon                     run in foreground under procd");
@@ -720,7 +767,7 @@ fn print_help() {
     println!("  --poll-ms N --keepalive-ms N --keepalive-retries N");
     println!();
     println!("IDENTITY:");
-    println!("  identity show               read ri/factory/bosa NVMEM and override");
+    println!("  identity show [--json]      read ri/factory/bosa NVMEM and override");
     println!("  identity set --opt-in --override-file PATH [fields]   atomic writeback");
     println!("  identity apply --opt-in     push effective identity through xPON SET_AUTH");
     println!();

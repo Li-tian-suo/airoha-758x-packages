@@ -13,6 +13,7 @@
 #include "algo_dba.h"
 #include "algo_m2u.h"
 #include "algo_wfo.h"
+#include "algo_dpi.h"
 #include "npu_shared.h"
 #include "npu_app.h"
 #include "wfo_layout.h"
@@ -585,6 +586,296 @@ _Static_assert(NPU_SHMEM_OFF_WFO_TX_RING == WFO_SHMEM_TX_RING_OFF, "layout sync"
 _Static_assert(NPU_SHMEM_OFF_WFO_RX_RING == WFO_SHMEM_RX_RING_OFF, "layout sync");
 _Static_assert(NPU_SHMEM_OFF_WFO_CTRL == WFO_SHMEM_CTRL_OFF, "layout sync");
 
+/* ------------------------------------------------------------------ */
+static uint16_t build_tls_client_hello(uint8_t *buf, const char *sni,
+                                       int add_dummy_ext)
+{
+    uint16_t slen = (uint16_t)strlen(sni);
+    uint16_t sni_ext_len = (uint16_t)(2u + 3u + slen);
+    uint16_t dummy_len = add_dummy_ext ? 8u : 0u; /* type(2)+len(2)+data(4) */
+    uint16_t exts_len = (uint16_t)(dummy_len + 4u + sni_ext_len);
+    uint16_t hs_body_len = (uint16_t)(2u + 32u + 1u + 2u + 2u + 1u + 1u + 2u + exts_len);
+    uint16_t rec_len = (uint16_t)(4u + hs_body_len);
+    uint32_t p = 0;
+
+    buf[p++] = 0x16; /* Handshake */
+    buf[p++] = 0x03; /* TLS 1.2 record */
+    buf[p++] = 0x03;
+    put16(buf + p, rec_len); p += 2;
+    buf[p++] = 0x01; /* ClientHello */
+    buf[p++] = 0x00;
+    put16(buf + p, hs_body_len); p += 2;
+    buf[p++] = 0x03; buf[p++] = 0x03; /* legacy_version */
+    memset(buf + p, 0xAB, 32); p += 32; /* random */
+    buf[p++] = 0; /* session_id len */
+    put16(buf + p, 2); p += 2; /* cipher_suites len */
+    put16(buf + p, 0x1301); p += 2;
+    buf[p++] = 1; /* compression_methods len */
+    buf[p++] = 0;
+    put16(buf + p, exts_len); p += 2;
+    if (add_dummy_ext) {
+        put16(buf + p, 0x0017); p += 2; /* extended_master_secret */
+        put16(buf + p, 4); p += 2;
+        put32(buf + p, 0x01020304u); p += 4;
+    }
+    put16(buf + p, 0x0000); p += 2; /* server_name */
+    put16(buf + p, sni_ext_len); p += 2;
+    put16(buf + p, (uint16_t)(3u + slen)); p += 2;
+    buf[p++] = 0x00; /* host_name */
+    put16(buf + p, slen); p += 2;
+    memcpy(buf + p, sni, slen); p += slen;
+    return (uint16_t)p;
+}
+
+static void add_dpi_rule(struct npu_dpi_ctx *ctx, const char *pat,
+                         uint8_t grp, uint8_t cos, uint8_t flags, int expect)
+{
+    struct airoha_npu_dpi_rule_req req;
+
+    memset(&req, 0, sizeof(req));
+    req.grp_id = grp;
+    req.cos = cos;
+    req.flags = flags;
+    req.pattern_len = (uint8_t)strlen(pat);
+    memcpy(req.pattern, pat, req.pattern_len);
+    CHECK(npu_dpi_add_rule(ctx, &req) == expect);
+}
+
+static void test_dpi(void)
+{
+    static struct npu_dpi_ctx ctx;
+    uint8_t buf[256];
+    char host[AIROHA_NPU_DPI_HOST_LEN];
+    uint8_t hlen = 0;
+    uint16_t n;
+    struct airoha_npu_dpi_pkt_req req;
+    struct airoha_npu_dpi_pkt_rsp rsp;
+    struct airoha_npu_dpi_audit_event ev;
+    struct airoha_npu_dpi_audit_drain_rsp drain;
+    uint32_t i;
+
+    npu_dpi_init(&ctx, 1u);
+    CHECK(ctx.stats.hart_id == 1u);
+    CHECK(ctx.stats.max_rules == AIROHA_NPU_DPI_MAX_RULES);
+
+    /* TLS ClientHello SNI (preceded by another extension, mixed case). */
+    n = build_tls_client_hello(buf, "CDN.Video.Example.COM", 1);
+    CHECK(npu_dpi_parse_tls_sni(buf, n, host, &hlen) == 1);
+    CHECK(hlen == strlen("cdn.video.example.com"));
+    CHECK(strcmp(host, "cdn.video.example.com") == 0);
+
+    /* Truncated TLS record length (sample cut off after SNI) still parses. */
+    put16(buf + 3, (uint16_t)(n + 100));
+    CHECK(npu_dpi_parse_tls_sni(buf, n, host, &hlen) == 1);
+    CHECK(strcmp(host, "cdn.video.example.com") == 0);
+
+    /* Truncated before SNI finishes or invalid record header rejected. */
+    CHECK(npu_dpi_parse_tls_sni(buf, (uint16_t)(n - 3), host, &hlen) == 0);
+    CHECK(npu_dpi_parse_tls_sni(buf, 8, host, &hlen) == 0);
+    buf[0] = 0x17;
+    CHECK(npu_dpi_parse_tls_sni(buf, n, host, &hlen) == 0);
+
+    /* Oversized SNI (> 63 bytes) rejected cleanly. */
+    n = build_tls_client_hello(buf,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com", 0);
+    CHECK(npu_dpi_parse_tls_sni(buf, n, host, &hlen) == 0);
+
+    /* HTTP Host parsing: case-insensitive header, whitespace, :port strip. */
+    {
+        const char *http1 = "GET /index.html HTTP/1.1\r\n"
+                            "User-Agent: test\r\n"
+                            "hOsT: \t Sub.Example.ORG:8080 \r\n\r\n";
+        const char *http2 = "CONNECT Api.Test.IO:443 HTTP/1.1\r\n"
+                            "HOST: Api.Test.IO:443\r\n\r\n";
+        const char *http3 = "PATCH /x HTTP/1.1\nHost: MyHost.Local\n\n";
+        const char *http_nohost = "POST /api HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+        const char *not_http = "FOO /bar HTTP/1.1\r\nHost: bad.example\r\n\r\n";
+
+        CHECK(npu_dpi_parse_http_host((const uint8_t *)http1, (uint16_t)strlen(http1), host, &hlen) == 1);
+        CHECK(strcmp(host, "sub.example.org") == 0 && hlen == 15);
+        CHECK(npu_dpi_parse_http_host((const uint8_t *)http2, (uint16_t)strlen(http2), host, &hlen) == 1);
+        CHECK(strcmp(host, "api.test.io") == 0);
+        CHECK(npu_dpi_parse_http_host((const uint8_t *)http3, (uint16_t)strlen(http3), host, &hlen) == 1);
+        CHECK(strcmp(host, "myhost.local") == 0);
+        CHECK(npu_dpi_parse_http_host((const uint8_t *)http_nohost, (uint16_t)strlen(http_nohost), host, &hlen) == 0);
+        CHECK(npu_dpi_parse_http_host((const uint8_t *)not_http, (uint16_t)strlen(not_http), host, &hlen) == 0);
+    }
+
+    /* P2P / BT / DHT / uTP / STUN detectors. */
+    {
+        const char *bt = "\x13" "BitTorrent protocol\x00\x00\x00\x00";
+        const char *dht_a = "d1:ad2:id20:abcdefghij0123456789e1:q4:pinge";
+        const char *dht_r = "d1:rd2:id20:0123456789abcdefghije1:t2:aae";
+        const char *dht_q = "d1:qd2:id20:xyz123e1:q9:find_nodee";
+        uint8_t utp[20];
+        uint8_t stun[20];
+
+        CHECK(npu_dpi_detect_p2p_stun(6, (const uint8_t *)bt, 24) == AIROHA_NPU_DPI_L7_BT_PEER);
+        CHECK(npu_dpi_detect_p2p_stun(17, (const uint8_t *)bt, 24) == AIROHA_NPU_DPI_L7_UNKNOWN);
+        CHECK(npu_dpi_detect_p2p_stun(6, (const uint8_t *)"\x13" "NotTorrent", 11) == AIROHA_NPU_DPI_L7_UNKNOWN);
+
+        CHECK(npu_dpi_detect_p2p_stun(17, (const uint8_t *)dht_a, (uint16_t)strlen(dht_a)) == AIROHA_NPU_DPI_L7_BT_DHT);
+        CHECK(npu_dpi_detect_p2p_stun(17, (const uint8_t *)dht_r, (uint16_t)strlen(dht_r)) == AIROHA_NPU_DPI_L7_BT_DHT);
+        CHECK(npu_dpi_detect_p2p_stun(17, (const uint8_t *)dht_q, (uint16_t)strlen(dht_q)) == AIROHA_NPU_DPI_L7_BT_DHT);
+
+        memset(utp, 0, sizeof(utp));
+        utp[0] = (4u << 4) | 1u; /* ST_SYN, v1 */
+        utp[1] = 0u;
+        put32(utp + 12, 65536u); /* wnd_size */
+        CHECK(npu_dpi_detect_p2p_stun(17, utp, 20) == AIROHA_NPU_DPI_L7_BT_UTP);
+        put32(utp + 12, 0u);
+        put16(utp + 16, 123u); /* seq_nr only */
+        CHECK(npu_dpi_detect_p2p_stun(17, utp, 20) == AIROHA_NPU_DPI_L7_BT_UTP);
+        put16(utp + 16, 0u);
+        CHECK(npu_dpi_detect_p2p_stun(17, utp, 20) == AIROHA_NPU_DPI_L7_UNKNOWN);
+
+        memset(stun, 0, sizeof(stun));
+        stun[0] = 0x00; stun[1] = 0x01; /* Binding Request */
+        stun[4] = 0x21; stun[5] = 0x12; stun[6] = 0xA4; stun[7] = 0x42;
+        CHECK(npu_dpi_detect_p2p_stun(17, stun, 20) == AIROHA_NPU_DPI_L7_STUN);
+        stun[0] = 0x80; /* invalid top 2 bits */
+        CHECK(npu_dpi_detect_p2p_stun(17, stun, 20) == AIROHA_NPU_DPI_L7_UNKNOWN);
+    }
+
+    /* Domain suffix boundary, longest-match, exact flag, and BT flag. */
+    add_dpi_rule(&ctx, "Example.COM", 1, 2, 0, 0);
+    add_dpi_rule(&ctx, "video.example.com", 2, 5, 0, 0);
+    add_dpi_rule(&ctx, "exact.example.com", 3, 6, AIROHA_NPU_DPI_RULE_F_EXACT, 0);
+    add_dpi_rule(&ctx, "tracker.p2p.test", 4, 1, AIROHA_NPU_DPI_RULE_F_BT, 0);
+    CHECK(ctx.stats.active_rules == 4u);
+
+    {
+        const struct npu_dpi_rule *r;
+
+        r = npu_dpi_match_rule(&ctx, "example.com", 11);
+        CHECK(r && r->grp_id == 1 && r->cos == 2);
+        r = npu_dpi_match_rule(&ctx, "www.example.com", 15);
+        CHECK(r && r->grp_id == 1);
+        r = npu_dpi_match_rule(&ctx, "notexample.com", 14);
+        CHECK(r == NULL);
+        r = npu_dpi_match_rule(&ctx, "cdn.video.example.com", 21);
+        CHECK(r && r->grp_id == 2 && r->cos == 5);
+        r = npu_dpi_match_rule(&ctx, "exact.example.com", 17);
+        CHECK(r && r->grp_id == 3 && r->cos == 6);
+        r = npu_dpi_match_rule(&ctx, "sub.exact.example.com", 21);
+        CHECK(r && r->grp_id == 1); /* exact didn't match; suffix example.com did */
+    }
+
+    /* Classify packet with audit flag folding into audit bucket. */
+    memset(&req, 0, sizeof(req));
+    req.ip_proto = 6;
+    req.flags = AIROHA_NPU_DPI_PKT_F_AUDIT;
+    req.src_mac[0] = 0xAA; req.src_mac[5] = 0x01;
+    req.pkt_bytes = 1200;
+    req.payload_len = build_tls_client_hello(req.payload, "a.tracker.p2p.test", 0);
+    npu_dpi_classify_pkt(&ctx, &req, 100u, &rsp);
+    CHECK(rsp.matched == 1 && rsp.l7_proto == AIROHA_NPU_DPI_L7_TLS_SNI);
+    CHECK(rsp.grp_id == 4 && rsp.cos == 1);
+    CHECK(rsp.flags == ((1u << 0) | (1u << 1) | (1u << 2)));
+    CHECK(ctx.stats.pkts_classified == 1u);
+    CHECK(ctx.stats.tls_sni_hits == 1u);
+    CHECK(ctx.stats.rule_matches == 1u);
+    CHECK(ctx.stats.audit_buckets_active == 1u);
+
+    /* Duplicate/update existing rule & capacity check (64 rules max). */
+    add_dpi_rule(&ctx, "example.com", 9, 3, 0, 0);
+    CHECK(ctx.stats.active_rules == 4u);
+    {
+        const struct npu_dpi_rule *r = npu_dpi_match_rule(&ctx, "example.com", 11);
+        CHECK(r && r->grp_id == 9 && r->cos == 3);
+    }
+    npu_dpi_clear_rules(&ctx);
+    CHECK(ctx.stats.active_rules == 0u);
+    for (i = 0; i < AIROHA_NPU_DPI_MAX_RULES; i++) {
+        char pat[32];
+        snprintf(pat, sizeof(pat), "r%u.test.local", i);
+        add_dpi_rule(&ctx, pat, (uint8_t)i, 1, 0, 0);
+    }
+    CHECK(ctx.stats.active_rules == AIROHA_NPU_DPI_MAX_RULES);
+    add_dpi_rule(&ctx, "overflow.test.local", 1, 1, 0, -2);
+
+    /* Audit aggregation, LRU eviction at 64 buckets, and paginated drain. */
+    npu_dpi_init(&ctx, 1u);
+    for (i = 0; i < AIROHA_NPU_DPI_MAX_BUCKETS; i++) {
+        memset(&ev, 0, sizeof(ev));
+        ev.mac[0] = 0x02;
+        ev.mac[5] = (uint8_t)i;
+        ev.grp_id = (uint8_t)(i & 7u);
+        ev.l7_proto = AIROHA_NPU_DPI_L7_TLS_SNI;
+        ev.rx_bytes = 100u + i;
+        ev.tx_bytes = 200u + i;
+        ev.hits = 1u;
+        ev.ts_sec = 1000u + i; /* bucket 0 has oldest ts (1000) */
+        npu_dpi_audit_ingest(&ctx, &ev);
+    }
+    CHECK(ctx.stats.audit_buckets_active == 64u);
+    CHECK(ctx.stats.audit_bucket_evictions == 0u);
+
+    /* Refresh bucket 0 so bucket 1 becomes LRU (ts=1001). */
+    memset(&ev, 0, sizeof(ev));
+    ev.mac[0] = 0x02; ev.mac[5] = 0; ev.grp_id = 0;
+    ev.l7_proto = AIROHA_NPU_DPI_L7_HTTP_HOST;
+    ev.rx_bytes = 50u; ev.tx_bytes = 60u; ev.hits = 2u; ev.ts_sec = 5000u;
+    npu_dpi_audit_ingest(&ctx, &ev);
+    CHECK(ctx.stats.audit_buckets_active == 64u);
+    CHECK(ctx.stats.audit_bucket_evictions == 0u);
+
+    /* 65th distinct bucket MUST evict bucket 1 (ts=1001). */
+    memset(&ev, 0, sizeof(ev));
+    ev.mac[0] = 0x02; ev.mac[5] = 0xFE; ev.grp_id = 42u;
+    ev.l7_proto = AIROHA_NPU_DPI_L7_BT_DHT;
+    ev.rx_bytes = 777u; ev.tx_bytes = 888u; ev.hits = 5u; ev.ts_sec = 6000u;
+    npu_dpi_audit_ingest(&ctx, &ev);
+    CHECK(ctx.stats.audit_buckets_active == 64u);
+    CHECK(ctx.stats.audit_bucket_evictions == 1u);
+
+    {
+        uint32_t idx = 0u, total = 0u, pages = 0u;
+        int saw_b0 = 0, saw_b1 = 0, saw_b65 = 0;
+
+        while (idx < AIROHA_NPU_DPI_MAX_BUCKETS) {
+            npu_dpi_audit_drain(&ctx, idx, &drain);
+            CHECK(drain.total_active == 64u);
+            CHECK(drain.returned > 0u && drain.returned <= AIROHA_NPU_DPI_AUDIT_DRAIN_MAX);
+            for (i = 0; i < drain.returned; i++) {
+                const struct airoha_npu_dpi_audit_bucket *b = &drain.buckets[i];
+                if (b->mac[5] == 0 && b->grp_id == 0) {
+                    saw_b0 = 1;
+                    CHECK(b->rx_bytes == 150u && b->tx_bytes == 260u && b->hits == 3u);
+                    CHECK(b->last_ts == 5000u && b->l7_proto == AIROHA_NPU_DPI_L7_HTTP_HOST);
+                }
+                if (b->mac[5] == 1 && b->grp_id == 1)
+                    saw_b1 = 1;
+                if (b->mac[5] == 0xFE && b->grp_id == 42u) {
+                    saw_b65 = 1;
+                    CHECK(b->rx_bytes == 777u && b->tx_bytes == 888u && b->hits == 5u);
+                }
+            }
+            total += drain.returned;
+            idx = drain.next_idx;
+            pages++;
+            CHECK(pages <= 12u);
+        }
+        CHECK(total == 64u);
+        CHECK(pages == 11u); /* ceil(64 / 6) */
+        CHECK(saw_b0 == 1);
+        CHECK(saw_b1 == 0);
+        CHECK(saw_b65 == 1);
+        CHECK(ctx.stats.audit_drains == 11u);
+    }
+
+    /* Reset stats clears counters and audit buckets while preserving active_rules & hart_id. */
+    add_dpi_rule(&ctx, "keep.me", 1, 1, 0, 0);
+    npu_dpi_reset_stats(&ctx);
+    CHECK(ctx.stats.audit_drains == 0u);
+    CHECK(ctx.stats.audit_bucket_evictions == 0u);
+    CHECK(ctx.stats.active_rules == 1u);
+    CHECK(ctx.stats.audit_buckets_active == 0u);
+    CHECK(ctx.stats.hart_id == 1u);
+    npu_dpi_audit_drain(&ctx, 0u, &drain);
+    CHECK(drain.total_active == 0u && drain.returned == 0u);
+}
+
 int main(void)
 {
     test_vxlan();
@@ -598,6 +889,7 @@ int main(void)
     test_m2u();
     test_wfo();
     test_dispatch_an7552();
+    test_dpi();
     printf("test_algo: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

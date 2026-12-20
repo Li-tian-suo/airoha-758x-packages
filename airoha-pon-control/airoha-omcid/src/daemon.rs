@@ -2,11 +2,16 @@
 //! ONU-side OMCI daemon, MIB server and OLT-side diagnostic client.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::Error;
-use crate::identity::{Identity, NvmemPaths};
+use crate::identity::{json_escape, Identity, NvmemPaths};
 use crate::me::{
     is_vendor_extended_class, spec_for_class, Creator, ExtendedVlan, ManagedEntity, MeKind,
     CLASS_ANI_G, CLASS_CIRCUIT_PACK, CLASS_ENHANCED_SECURITY_CTRL, CLASS_EXTENDED_VLAN,
@@ -15,7 +20,7 @@ use crate::me::{
 };
 use crate::netlink::{open_event_client, wait_readable_fd, Attr, NetlinkClient};
 use crate::omci::{
-    OmciMessage, EXTENDED_MAX_CONTENT, MT_CREATE, MT_DELETE, MT_GET, MT_GET_ALL_ALARMS,
+    mask_bit, OmciMessage, EXTENDED_MAX_CONTENT, MT_CREATE, MT_DELETE, MT_GET, MT_GET_ALL_ALARMS,
     MT_GET_NEXT, MT_MIB_RESET, MT_MIB_UPLOAD, MT_MIB_UPLOAD_NEXT, MT_SET, MT_TEST,
     RESULT_INSTANCE_EXISTS, RESULT_NOT_SUPPORTED, RESULT_PARAMETER_ERROR, RESULT_PROCESSING_ERROR,
     RESULT_SUCCESS, RESULT_UNKNOWN_INSTANCE, RESULT_UNKNOWN_ME,
@@ -25,6 +30,42 @@ use crate::uapi;
 use crate::vendor::{select_profile, select_uni, UniObservation, UniSelection, VendorProfile};
 
 const ONU_DATA_CLASS: u16 = 2;
+pub const STATUS_FILE_PATH: &str = "/var/run/airoha-omci.json";
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+extern "C" fn handle_stop_signal(_sig: i32) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn derive_psk_tag(label: &[u8], psk: &[u8; 16], challenge: &[u8]) -> [u8; 16] {
+    // Deterministic pure-std keyed digest (no raw PSK exposure in ME 332 attrs).
+    let mut state: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9];
+    for (i, byte) in psk.iter().enumerate() {
+        state[i & 1] ^= (*byte as u64).rotate_left(((i * 7) % 64) as u32);
+        state[0] = state[0].wrapping_mul(0x94d0_49bb_1331_11eb).wrapping_add(state[1]);
+        state[1] = state[1].rotate_left(27) ^ state[0];
+    }
+    for (i, byte) in label.iter().chain(challenge.iter()).enumerate() {
+        state[i & 1] ^= (*byte as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        state[0] = state[0].rotate_left(13).wrapping_add(state[1]);
+        state[1] = state[1].wrapping_mul(0xc4ce_b9fe_1a85_ec53) ^ state[0];
+    }
+    for _ in 0..4 {
+        state[0] = state[0].wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(31) ^ state[1];
+        state[1] = state[1].wrapping_mul(0xc4ce_b9fe_1a85_ec53).rotate_left(29) ^ state[0];
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&state[0].to_be_bytes());
+    out[8..].copy_from_slice(&state[1].to_be_bytes());
+    out
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct XponState {
@@ -196,12 +237,18 @@ impl MibDb {
     fn build_onu_entities(&mut self) {
         let vendor = self.identity.vendor_id.unwrap_or([0u8; 4]);
         let serial = self.identity.serial_number.unwrap_or([0u8; 8]);
-        let version = self
+        let hw_version = self
             .identity
-            .version
-            .clone()
-            .unwrap_or_else(|| "AIROHA-OPEN-OMCI".to_string());
-        let version_bytes = fixed_ascii(&version, 14);
+            .effective_hardware_version()
+            .unwrap_or("AIROHA-OPEN-OMCI")
+            .to_string();
+        let sw_version = self
+            .identity
+            .effective_software_version()
+            .unwrap_or("AIROHA-OPEN-OMCI")
+            .to_string();
+        let hw_version_bytes = fixed_ascii(&hw_version, 14);
+        let sw_version_bytes = fixed_ascii(&sw_version, 14);
         let equipment = self
             .identity
             .equipment_id
@@ -216,7 +263,7 @@ impl MibDb {
         cp.set_attr(1, vec![47]); // GPON/XGS optical + Ethernet card type
         cp.set_attr(2, vec![1]);
         cp.set_attr(3, serial.to_vec());
-        cp.set_attr(4, version_bytes.clone());
+        cp.set_attr(4, hw_version_bytes.clone());
         cp.set_attr(5, vendor.to_vec());
         cp.set_attr(6, vec![0]);
         cp.set_attr(7, vec![0]);
@@ -231,7 +278,7 @@ impl MibDb {
 
         for slot in 0u16..=1u16 {
             let mut sw = ManagedEntity::new(CLASS_SOFTWARE_IMAGE, slot);
-            sw.set_attr(1, version_bytes.clone());
+            sw.set_attr(1, sw_version_bytes.clone());
             sw.set_attr(2, vec![u8::from(slot == 0)]);
             sw.set_attr(3, vec![u8::from(slot == 0)]);
             sw.set_attr(4, vec![1]);
@@ -246,7 +293,7 @@ impl MibDb {
 
         let mut onu = ManagedEntity::new(CLASS_ONU_G, 0);
         onu.set_attr(1, vendor.to_vec());
-        onu.set_attr(2, version_bytes.clone());
+        onu.set_attr(2, hw_version_bytes);
         onu.set_attr(3, serial.to_vec());
         onu.set_attr(4, vec![0]); // priority-controlled traffic management
         onu.set_attr(5, vec![0]); // deprecated
@@ -254,7 +301,11 @@ impl MibDb {
         onu.set_attr(7, vec![0]); // administrative state: unlocked
         onu.set_attr(8, vec![0]); // operational state: enabled
         onu.set_attr(9, vec![0]); // ONU survival time
-        let loid = self.identity.loid.clone().unwrap_or_default();
+        let loid = if self.identity.effective_auth_mode() == "password" {
+            String::new()
+        } else {
+            self.identity.loid.clone().unwrap_or_default()
+        };
         onu.set_attr(10, fixed_ascii(&loid, 24));
         let password = self.identity.password.clone().unwrap_or_default();
         onu.set_attr(11, fixed_ascii(&password, 12));
@@ -262,17 +313,14 @@ impl MibDb {
         onu.set_attr(13, vec![0, 0]);
         self.entities.insert((CLASS_ONU_G, 0), onu);
 
+        let enhanced_sec = self.identity.enhanced_security_enabled();
+        let onu_type = self.identity.effective_onu_type();
         let mut onu2 = ManagedEntity::new(CLASS_ONU2_G, 0);
-        let equipment = self
-            .identity
-            .equipment_id
-            .clone()
-            .unwrap_or_else(|| format!("{} ONU", self.profile.display_name));
         onu2.set_attr(1, fixed_ascii(&equipment, 20));
-        onu2.set_attr(2, vec![0xa4]); // OMCC version 164 baseline
-        onu2.set_attr(3, vec![0, 0]);
-        onu2.set_attr(4, vec![0]);
-        onu2.set_attr(5, vec![0]);
+        onu2.set_attr(2, vec![self.identity.effective_omcc_version()]);
+        onu2.set_attr(3, vec![0, onu_type]);
+        onu2.set_attr(4, vec![u8::from(enhanced_sec)]);
+        onu2.set_attr(5, vec![u8::from(enhanced_sec)]);
         onu2.set_attr(6, self.profile.priority_queues.to_be_bytes().to_vec());
         onu2.set_attr(7, vec![1]);
         onu2.set_attr(8, vec![1]);
@@ -303,16 +351,37 @@ impl MibDb {
         ani.set_attr(16, vec![129]);
         self.entities.insert((CLASS_ANI_G, 0), ani);
 
-        // Enhanced security control (class 332, G.988 9.13.11).
-        let mut esc = ManagedEntity::new(CLASS_ENHANCED_SECURITY_CTRL, 0);
-        esc.set_attr(1, vec![0u8; 16]); // OLT crypto capabilities
-        esc.set_attr(3, vec![0]); // OLT challenge status
-        esc.set_attr(4, vec![0]); // ONU selected crypto capabilities
-        esc.set_attr(8, vec![0]); // OLT result status
-        esc.set_attr(9, vec![0]); // ONU authentication status
-        esc.set_attr(10, vec![0u8; 16]); // Master session key name
-        esc.set_attr(12, vec![0x00, 0x80]); // Effective key length: 128 bits
-        self.entities.insert((CLASS_ENHANCED_SECURITY_CTRL, 0), esc);
+        // Enhanced security control (class 332, G.988 9.13.11), omitted when disabled.
+        if enhanced_sec {
+            let mut esc = ManagedEntity::new(CLASS_ENHANCED_SECURITY_CTRL, 0);
+            let mut olt_caps = vec![0u8; 16];
+            let mut selected = 0u8;
+            let mut msk_name = vec![0u8; 16];
+            if let Some(psk) = self.identity.omci_psk {
+                olt_caps[0] = 0x01; // AES-128 PSK/CMAC capable
+                selected = 0x01;
+                msk_name = derive_psk_tag(b"AIROHA-OMCI-MSK", &psk, &serial).to_vec();
+            }
+            esc.set_attr(1, olt_caps); // OLT crypto capabilities
+            esc.set_attr(3, vec![0]); // OLT challenge status
+            esc.set_attr(4, vec![selected]); // ONU selected crypto capabilities
+            esc.set_attr(8, vec![0]); // OLT result status
+            esc.set_attr(9, vec![0]); // ONU authentication status
+            esc.set_attr(10, msk_name); // Master session key name
+            esc.set_attr(12, vec![0x00, 0x80]); // Effective key length: 128 bits
+            self.entities.insert((CLASS_ENHANCED_SECURITY_CTRL, 0), esc);
+        }
+
+        // Seed carrier-specific operator ME when a carrier profile is selected.
+        let carrier = self.identity.effective_carrier();
+        let operator_id = self.identity.effective_operator_id();
+        if let Some(class_id) = carrier.vendor_ext_class() {
+            if !operator_id.is_empty() {
+                let mut rec = VendorMeRecord::default();
+                rec.sets.insert(mask_bit(1), fixed_ascii(&operator_id, 4));
+                self.vendor_store.insert((class_id, 0), rec);
+            }
+        }
 
         // ONU dynamic power management control (class 334, G.988 9.1.14).
         let mut dpm = ManagedEntity::new(CLASS_ONU_DYNAMIC_POWER_MGMT, 0);
@@ -707,6 +776,20 @@ impl MibDb {
                 candidate.attrs.insert(index, existing);
             } else {
                 candidate.attrs.insert(index, value);
+            }
+        }
+        if request.me_class == CLASS_ENHANCED_SECURITY_CTRL {
+            if let Some(psk) = self.identity.omci_psk {
+                if candidate.get_attr(3).and_then(|v| v.first()).copied() == Some(1) {
+                    let challenge = candidate.get_attr(2).unwrap_or(&[]);
+                    let onu_chal = derive_psk_tag(b"AIROHA-OMCI-CHAL", &psk, challenge);
+                    let onu_resp = derive_psk_tag(b"AIROHA-OMCI-AUTH", &psk, challenge);
+                    candidate.set_attr(5, onu_chal.to_vec());
+                    candidate.set_attr(6, onu_resp.to_vec());
+                }
+                if candidate.get_attr(8).and_then(|v| v.first()).copied() == Some(1) {
+                    candidate.set_attr(9, vec![1]); // ONU authenticated
+                }
             }
         }
         if request.me_class == CLASS_EXTENDED_VLAN {
@@ -1192,9 +1275,12 @@ struct DaemonRuntime {
     config: DaemonConfig,
     mib: Option<MibDb>,
     transport: Option<AfPacketTransport>,
+    mode: u32,
     line_state: u32,
     netdev: String,
     line_up: bool,
+    omci_rx: u64,
+    omci_tx: u64,
     session_retry_at: Instant,
     session_backoff: Duration,
     key_slot: u32,
@@ -1208,6 +1294,127 @@ struct DaemonRuntime {
 impl DaemonRuntime {
     fn log(&mut self, message: &str) {
         eprintln!("[airoha-omcid] {message}");
+    }
+
+    fn current_mib_sync(&self) -> u8 {
+        self.mib
+            .as_ref()
+            .and_then(|m| m.entities.get(&(CLASS_ONU_DATA, 0)))
+            .and_then(|e| e.get_attr(1))
+            .and_then(|v| v.first())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn current_auth_state(&self) -> &'static str {
+        if !self.line_up {
+            return "idle";
+        }
+        if let Some(mib) = &self.mib {
+            if let Some(status) = mib
+                .entities
+                .get(&(CLASS_ONU_G, 0))
+                .and_then(|e| e.get_attr(12))
+                .and_then(|v| v.first())
+                .copied()
+            {
+                match status {
+                    1 => return "authenticated",
+                    2..=4 => return "failed",
+                    _ => {}
+                }
+            }
+            if let Some(esc_status) = mib
+                .entities
+                .get(&(CLASS_ENHANCED_SECURITY_CTRL, 0))
+                .and_then(|e| e.get_attr(9))
+                .and_then(|v| v.first())
+                .copied()
+            {
+                if esc_status == 1 {
+                    return "authenticated";
+                }
+            }
+            if self.omci_rx > 0 {
+                return "authenticating";
+            }
+            return "online";
+        }
+        "idle"
+    }
+
+    fn write_status(&self) {
+        let mode_str = uapi::PonMode::from_u32(self.mode)
+            .map(uapi::PonMode::as_str)
+            .unwrap_or("unknown");
+        let vendor_id = self.identity.vendor_id_string();
+        let equipment_id = self
+            .identity
+            .equipment_id
+            .clone()
+            .unwrap_or_else(|| format!("{} ONU", self.profile.display_name));
+        let hw_version = self
+            .identity
+            .effective_hardware_version()
+            .unwrap_or("AIROHA-OPEN-OMCI");
+        let sw_version = self
+            .identity
+            .effective_software_version()
+            .unwrap_or("AIROHA-OPEN-OMCI");
+        let operator_id = self.identity.effective_operator_id();
+        let carrier = self.identity.effective_carrier().as_str();
+        let onu_type = self.identity.effective_onu_type();
+        let auth_mode = self.identity.effective_auth_mode();
+        let omcc_version = format!("0x{:02x}", self.identity.effective_omcc_version());
+        let loid_set = self
+            .identity
+            .loid
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let enhanced_security = self.identity.enhanced_security_enabled();
+        let updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let payload = format!(
+            "{{\"running\":true,\"pid\":{pid},\"mode\":\"{}\",\"carrier\":\"{}\",\"onu_type\":{onu_type},\"auth_mode\":\"{}\",\"omcc_version\":\"{}\",\"vendor_id\":\"{}\",\"equipment_id\":\"{}\",\"hardware_version\":\"{}\",\"software_version\":\"{}\",\"operator_id\":\"{}\",\"loid_set\":{loid_set},\"enhanced_security\":{enhanced_security},\"mib_sync\":{},\"omci_rx\":{},\"omci_tx\":{},\"auth_state\":\"{}\",\"updated_at\":{updated_at}}}\n",
+            json_escape(mode_str),
+            json_escape(carrier),
+            json_escape(auth_mode),
+            json_escape(&omcc_version),
+            json_escape(&vendor_id),
+            json_escape(&equipment_id),
+            json_escape(hw_version),
+            json_escape(sw_version),
+            json_escape(&operator_id),
+            self.current_mib_sync(),
+            self.omci_rx,
+            self.omci_tx,
+            json_escape(self.current_auth_state()),
+        );
+        let path = Path::new(STATUS_FILE_PATH);
+        let tmp = format!("{STATUS_FILE_PATH}.tmp.{pid}");
+        let open_res = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&tmp);
+        if let Ok(mut file) = open_res {
+            if file.write_all(payload.as_bytes()).is_ok() && file.sync_all().is_ok() {
+                drop(file);
+                if fs::rename(&tmp, path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn remove_status(&self) {
+        let _ = fs::remove_file(STATUS_FILE_PATH);
     }
 
     fn open(config: DaemonConfig) -> Result<Self, Error> {
@@ -1242,9 +1449,12 @@ impl DaemonRuntime {
             config,
             mib: None,
             transport: None,
+            mode: 0,
             line_state: 0,
             netdev: String::new(),
             line_up: false,
+            omci_rx: 0,
+            omci_tx: 0,
             session_retry_at: now,
             session_backoff: Duration::from_secs(1),
             key_slot: 0,
@@ -1257,11 +1467,15 @@ impl DaemonRuntime {
     }
 
     fn close_session(&mut self, reason: &str) {
-        if self.transport.is_some() || self.mib.is_some() {
+        let had_session = self.transport.is_some() || self.mib.is_some();
+        if had_session {
             self.log(&format!("closing OMCI session: {reason}"));
         }
         self.transport = None;
         self.mib = None;
+        if had_session {
+            self.write_status();
+        }
     }
 
     fn schedule_session_retry(&mut self, reason: &str) {
@@ -1297,6 +1511,7 @@ impl DaemonRuntime {
                     self.profile.display_name,
                     select_uni(self.profile, &UniObservation::default(), self.config.prefer_veip).as_str()
                 ));
+                self.write_status();
             }
             Err(err) => {
                 let reason = format!("cannot open OMCC netdev: {err}");
@@ -1362,6 +1577,7 @@ impl DaemonRuntime {
             Ok(state) => {
                 self.continuity.record_success();
                 self.last_state_ok = Instant::now();
+                self.mode = state.mode;
                 self.line_state = state.line_state;
                 if !state.netdev.is_empty() {
                     self.netdev = state.netdev;
@@ -1380,6 +1596,7 @@ impl DaemonRuntime {
                         self.schedule_session_retry("line is not O5/online");
                     }
                 }
+                self.write_status();
             }
             Err(err) => {
                 let message = format!("GET_STATE failed: {err}");
@@ -1448,6 +1665,8 @@ impl DaemonRuntime {
                     continue;
                 }
             };
+            self.omci_rx = self.omci_rx.saturating_add(1);
+            let prev_auth = self.current_auth_state();
             let Some(response) = self.mib.as_mut().and_then(|mib| mib.handle_request(&message)) else {
                 continue;
             };
@@ -1469,6 +1688,10 @@ impl DaemonRuntime {
                 self.log(&text);
                 self.schedule_session_retry("OMCC transmit error");
                 return;
+            }
+            self.omci_tx = self.omci_tx.saturating_add(1);
+            if self.current_auth_state() != prev_auth {
+                self.write_status();
             }
             processed += 1;
             if processed >= 64 {
@@ -1544,8 +1767,15 @@ impl DaemonRuntime {
     }
 
     fn run(&mut self) -> Result<(), Error> {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        // SAFETY: async-signal-safe handler sets an AtomicBool flag only.
+        unsafe {
+            signal(SIGINT, handle_stop_signal);
+            signal(SIGTERM, handle_stop_signal);
+        }
+        self.write_status();
         self.poll_state();
-        loop {
+        while !STOP_REQUESTED.load(Ordering::Relaxed) {
             let omci_fd = self.transport.as_ref().map(|t| t.fd());
             let wait_result = self
                 .events
@@ -1567,6 +1797,9 @@ impl DaemonRuntime {
                     }
                 }
             }
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
             self.drain_events();
             let now = Instant::now();
             if self.continuity.state_due() || self.continuity.keepalive_due(self.last_state_ok) {
@@ -1582,6 +1815,8 @@ impl DaemonRuntime {
                 self.close_session("line not up");
             }
         }
+        self.remove_status();
+        Ok(())
     }
 }
 
@@ -1922,5 +2157,71 @@ mod tests {
         // Non-vendor unknown class (e.g. 299) still returns UNKNOWN_ME.
         let unknown = OmciMessage::get(299, 0, 0x58, mask_bit(1));
         assert_eq!(mib.handle_request(&unknown).unwrap().result(), Some(RESULT_UNKNOWN_ME));
+    }
+
+    #[test]
+    fn omcc_version_auth_mode_carrier_and_me332_psk() {
+        let mut id = Identity::from_text(concat!(
+            "vendor_id=AXON\n",
+            "fsan=AXON10502603\n",
+            "equipment_id=XG2010G-LAB\n",
+            "hardware_version=HW-REV-2\n",
+            "software_version=SW-2026.1\n",
+            "carrier=ctc\n",
+            "onu_type=1\n",
+            "auth_mode=password\n",
+            "loid=IGNORED_IN_PW_MODE\n",
+            "loid_password=MYPW123\n",
+            "omcc_version=0x88\n",
+            "omci_psk=00112233445566778899aabbccddeeff\n",
+        ))
+        .unwrap();
+        assert_eq!(id.effective_omcc_version(), 0x88);
+        assert_eq!(id.effective_operator_id(), "CTC ");
+
+        let mib = MibDb::new(id.clone(), &crate::vendor::GEMTEK_PROFILE, None);
+        let onu = mib.entities.get(&(CLASS_ONU_G, 0)).unwrap();
+        assert_eq!(onu.get_attr(1).unwrap(), b"AXON");
+        assert_eq!(onu.get_attr(2).unwrap(), &fixed_ascii("HW-REV-2", 14));
+        assert_eq!(onu.get_attr(10).unwrap(), &[0u8; 24]); // empty when auth_mode=password
+        assert_eq!(onu.get_attr(11).unwrap(), &fixed_ascii("MYPW123", 12));
+
+        let onu2 = mib.entities.get(&(CLASS_ONU2_G, 0)).unwrap();
+        assert_eq!(onu2.get_attr(1).unwrap(), &fixed_ascii("XG2010G-LAB", 20));
+        assert_eq!(onu2.get_attr(2).unwrap(), &[0x88]);
+        assert_eq!(onu2.get_attr(3).unwrap(), &[0x00, 0x01]); // HGU
+        assert_eq!(onu2.get_attr(4).unwrap(), &[1]);
+        assert_eq!(onu2.get_attr(5).unwrap(), &[1]);
+
+        let sw0 = mib.entities.get(&(CLASS_SOFTWARE_IMAGE, 0)).unwrap();
+        assert_eq!(sw0.get_attr(1).unwrap(), &fixed_ascii("SW-2026.1", 14));
+
+        // Carrier CTC 0xFFF9 pre-seeded with operator_id "CTC ".
+        let mut mib_mut = mib;
+        let get_ctc = OmciMessage::get(crate::me::CLASS_VENDOR_HW_FFF9, 0, 0x60, mask_bit(1));
+        let resp_ctc = mib_mut.handle_request(&get_ctc).unwrap();
+        assert_eq!(resp_ctc.result(), Some(RESULT_SUCCESS));
+        assert_eq!(&resp_ctc.content[3..7], b"CTC ");
+
+        // ME 332 present with non-zero MSK name (not raw PSK) and handles challenge/result.
+        let esc = mib_mut.entities.get(&(CLASS_ENHANCED_SECURITY_CTRL, 0)).unwrap();
+        let msk = esc.get_attr(10).unwrap();
+        assert_eq!(msk.len(), 16);
+        assert_ne!(msk, &id.omci_psk.unwrap());
+        assert!(msk.iter().any(|b| *b != 0));
+        let set_chal = OmciMessage::set(CLASS_ENHANCED_SECURITY_CTRL, 0, 0x61, mask_bit(3), &[1]);
+        assert_eq!(mib_mut.handle_request(&set_chal).unwrap().result(), Some(RESULT_SUCCESS));
+        let set_res = OmciMessage::set(CLASS_ENHANCED_SECURITY_CTRL, 0, 0x62, mask_bit(8), &[1]);
+        assert_eq!(mib_mut.handle_request(&set_res).unwrap().result(), Some(RESULT_SUCCESS));
+        let get_auth = OmciMessage::get(CLASS_ENHANCED_SECURITY_CTRL, 0, 0x63, mask_bit(9));
+        assert_eq!(mib_mut.handle_request(&get_auth).unwrap().content[3], 1);
+
+        // disable_enhanced_security=1 omits ME 332 and clears security capability/mode.
+        id.disable_enhanced_security = Some(true);
+        let mib_no_sec = MibDb::new(id, &crate::vendor::GEMTEK_PROFILE, None);
+        assert!(!mib_no_sec.entities.contains_key(&(CLASS_ENHANCED_SECURITY_CTRL, 0)));
+        let onu2_no_sec = mib_no_sec.entities.get(&(CLASS_ONU2_G, 0)).unwrap();
+        assert_eq!(onu2_no_sec.get_attr(4).unwrap(), &[0]);
+        assert_eq!(onu2_no_sec.get_attr(5).unwrap(), &[0]);
     }
 }

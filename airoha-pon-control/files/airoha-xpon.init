@@ -6,37 +6,52 @@ STOP=11
 USE_PROCD=1
 
 start_service() {
-	local mode tx_disable serial loid password reg_id vendor omci_gem
+	local mode tx_disable serial onu_mac loid password ploam_password reg_id vendor omci_gem
 	local ctl="/usr/sbin/airoha-soc-ctl"
+	local omcid="/usr/sbin/airoha-omcid"
+	local auth_file="/var/run/airoha-xpon.auth"
+	local id_json
 
 	[ -x "$ctl" ] || return 0
 	config_load airoha-xpon
 	config_get mode main mode "0"
 	config_get tx_disable main tx_disable "1"
 	config_get serial main serial ""
+	config_get onu_mac main onu_mac ""
 	config_get loid main loid ""
 	config_get password main password ""
+	config_get ploam_password main ploam_password ""
 	config_get reg_id main reg_id ""
 	config_get vendor main vendor ""
+	config_get omci_gem main omci_gem ""
 
-	# Apply auth before mode activation/TX enable via a 0600 file so
-	# credentials are not exposed in /proc/*/cmdline.
-	if [ -n "$loid$password$serial$reg_id$vendor" ]; then
-		local auth_file="/var/run/airoha-xpon.auth"
-		rm -f "$auth_file"
-		(
-			umask 077
-			: > "$auth_file"
-			[ -n "$loid" ] && printf 'loid=%s\n' "$loid" >> "$auth_file"
-			[ -n "$password" ] && printf 'password=%s\n' "$password" >> "$auth_file"
-			[ -n "$serial" ] && printf 'sn=%s\n' "$serial" >> "$auth_file"
-			[ -n "$reg_id" ] && printf 'reg_id=%s\n' "$reg_id" >> "$auth_file"
-			[ -n "$vendor" ] && printf 'vendor=%s\n' "$vendor" >> "$auth_file"
-		)
-		chmod 0600 "$auth_file" 2>/dev/null || true
-		"$ctl" xpon set-auth --auth-file "$auth_file" >/dev/null 2>&1 || true
-		rm -f "$auth_file"
+	if [ -z "$serial" ] && [ -x "$omcid" ]; then
+		id_json=$("$omcid" identity show --json 2>/dev/null || true)
+		if [ -n "$id_json" ]; then
+			serial=$(printf '%s\n' "$id_json" | sed -n 's/.*"serial_hex":"\([^"]*\)".*/\1/p')
+			[ -n "$serial" ] || serial=$(printf '%s\n' "$id_json" | sed -n 's/.*"fsan":"\([^"]*\)".*/\1/p')
+		fi
 	fi
+	[ -n "$serial" ] || serial="default"
+	[ -n "$onu_mac" ] || onu_mac="default"
+
+	# Apply all auth keys explicitly via a 0600 temp file so cleared overrides
+	# revert to factory defaults and secrets never appear in /proc/*/cmdline.
+	rm -f "$auth_file"
+	(
+		umask 077
+		: > "$auth_file"
+		printf 'loid=%s\n' "$loid" >> "$auth_file"
+		printf 'password=%s\n' "$password" >> "$auth_file"
+		printf 'ploam_password=%s\n' "$ploam_password" >> "$auth_file"
+		printf 'reg_id=%s\n' "$reg_id" >> "$auth_file"
+		printf 'vendor=%s\n' "$vendor" >> "$auth_file"
+		printf 'sn=%s\n' "$serial" >> "$auth_file"
+		printf 'onu_mac=%s\n' "$onu_mac" >> "$auth_file"
+	)
+	chmod 0600 "$auth_file" 2>/dev/null || true
+	"$ctl" xpon set-auth --auth-file "$auth_file" >/dev/null 2>&1 || true
+	rm -f "$auth_file"
 
 	case "$mode" in
 	[0-6])
@@ -44,11 +59,23 @@ start_service() {
 		;;
 	esac
 
-	if [ "$tx_disable" = "1" ]; then
+	case "$mode" in
+	1|2|3)
+		[ -n "$omci_gem" ] && "$ctl" xpon set-omci-gem "$omci_gem" >/dev/null 2>&1 || true
+		;;
+	esac
+
+	if [ "$tx_disable" = "1" ] || [ "$mode" = "0" ]; then
 		"$ctl" xpon set-tx-disable 1 >/dev/null 2>&1 || true
-	elif [ "$mode" != "0" ]; then
+	else
 		"$ctl" xpon set-tx-disable 0 >/dev/null 2>&1 || true
 	fi
+}
+
+reload_service() {
+	start_service
+	[ -x /etc/init.d/airoha-omcid ] && /etc/init.d/airoha-omcid reload >/dev/null 2>&1 || true
+	[ -x /etc/init.d/airoha-oamd ] && /etc/init.d/airoha-oamd reload >/dev/null 2>&1 || true
 }
 
 service_triggers() {

@@ -1,10 +1,21 @@
 {
-	"admin/status/airoha-npu": {
-		"title": "Airoha NPU",
-		"order": 60,
+	"admin/network/airoha-npu": {
+		"title": "NPU Coprocessor",
+		"order": 59,
 		"action": {
 			"type": "view",
 			"path": "airoha-npu/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-npu"
+			]
+		}
+	},
+	"admin/status/airoha-npu": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha-npu"
 		},
 		"depends": {
 			"acl": [

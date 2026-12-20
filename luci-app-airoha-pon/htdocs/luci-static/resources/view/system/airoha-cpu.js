@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Airoha AN7581/AN7583 — System -> CPU Frequency & Thermal Control panel.
-// Manages scaling_available_governors, min/max ceiling lock, or fixed userspace
-// frequency, persisted across reboot via /etc/config/airoha_cpufreq.
+// Airoha AN7581/AN7583 — System -> CPU Frequency & Thermal control.
+// Live 3s poll.add dashboard with Pause/Resume toggle, OPP rail, thermal bars,
+// and persistent governor/ceiling policy stored in /etc/config/airoha_cpufreq.
 
 'use strict';
 'require view';
+'require dom';
 'require poll';
 'require rpc';
+'require airoha-ui.ui as ahui';
 
 var callCpufreq = rpc.declare({
 	object: 'luci.airoha-pon',
@@ -21,112 +23,223 @@ var callSetCpufreq = rpc.declare({
 	params: ['enabled', 'governor', 'min_freq', 'max_freq', 'fixed_freq', 'rate_limit_us']
 });
 
-var CSS = [
-	'.ai-cpu { --ai-card-bg: rgba(127,127,127,0.08); --ai-card-border: rgba(127,127,127,0.28); --ai-ok: #1a7f37; --ai-warn: #9a6700; --ai-bad: #cf222e; --ai-accent: #0969da; --ai-muted: rgba(110,118,129,0.95); color: inherit; line-height: 1.45; max-width: 1100px; }',
-	'@media (prefers-color-scheme: dark) { .ai-cpu { --ai-card-bg: rgba(255,255,255,0.06); --ai-card-border: rgba(255,255,255,0.17); --ai-ok: #56d364; --ai-warn: #e3b341; --ai-bad: #ff7b72; --ai-accent: #79c0ff; --ai-muted: rgba(200,205,212,0.85); } }',
-	'html.dark .ai-cpu, body.dark .ai-cpu, [data-theme="dark"] .ai-cpu, [data-bs-theme="dark"] .ai-cpu { --ai-card-bg: rgba(255,255,255,0.06); --ai-card-border: rgba(255,255,255,0.17); --ai-ok: #56d364; --ai-warn: #e3b341; --ai-bad: #ff7b72; --ai-accent: #79c0ff; --ai-muted: rgba(200,205,212,0.85); }',
-	'.ai-cpu h3.ai-heading { font-size: 1.02em; font-weight: 600; margin: 0 0 8px 0; color: inherit; background: none; border: 0; padding: 0; }',
-	'.ai-cpu .ai-section { margin: 0 0 16px 0; }',
-	'.ai-cpu .ai-card { background: var(--ai-card-bg); border: 1px solid var(--ai-card-border); border-radius: 6px; padding: 10px 12px; box-sizing: border-box; }',
-	'.ai-cpu .ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; }',
-	'.ai-cpu .ai-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 8px 12px; align-items: end; }',
-	'.ai-cpu .ai-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }',
-	'.ai-cpu .ai-field label { font-size: 0.8em; opacity: 0.85; }',
-	'.ai-cpu .ai-input { width: 100%; min-width: 0; box-sizing: border-box; }',
-	'.ai-cpu .ai-metric-label { font-size: 0.78em; opacity: 0.8; margin-bottom: 2px; }',
-	'.ai-cpu .ai-metric-value { font-size: 1.2em; font-weight: 600; font-variant-numeric: tabular-nums; }',
-	'.ai-cpu .ai-opp-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }',
-	'.ai-cpu .ai-opp-pill { padding: 3px 9px; border-radius: 999px; border: 1px solid var(--ai-card-border); font-size: 0.8em; font-variant-numeric: tabular-nums; }',
-	'.ai-cpu .ai-opp-pill.is-active { border-color: var(--ai-accent); color: var(--ai-accent); font-weight: 600; }',
-	'.ai-cpu .ai-ok { color: var(--ai-ok); } .ai-cpu .ai-warn { color: var(--ai-warn); } .ai-cpu .ai-bad { color: var(--ai-bad); } .ai-cpu .ai-muted { color: var(--ai-muted); } .ai-cpu .ai-unavailable { color: var(--ai-muted); font-style: italic; font-weight: 400; }',
-	'.ai-cpu .ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }',
-	'.ai-cpu .ai-msg { font-size: 0.85em; } .ai-cpu .ai-hint { font-size: 0.82em; opacity: 0.78; margin-top: 6px; }'
-].join('\n');
+var DYNAMIC_GOVS = ['schedutil', 'ondemand', 'conservative'];
 
 function isNum(v) { return typeof v === 'number' && isFinite(v); }
-function fmtMhz(khz) { return isNum(khz) ? (khz / 1000).toFixed(0) + ' MHz' : null; }
-function fill(node, children) { node.textContent = ''; for (var i = 0; i < children.length; i++) node.appendChild(children[i]); }
-function field(label, input) { return E('div', { 'class': 'ai-field' }, [E('label', {}, label), input]); }
-function metric(label, val, cls) {
-	return E('div', { 'class': 'ai-card' }, [
-		E('div', { 'class': 'ai-metric-label' }, label),
-		E('div', { 'class': 'ai-metric-value' + (val == null ? ' ai-unavailable' : '') + (cls ? ' ' + cls : '') }, val == null ? _('unavailable') : val)
-	]);
-}
+function fmtMhz(khz) { return isNum(khz) ? (khz / 1000).toFixed(0) : '-'; }
+
 function callSafe(fn) {
 	return Promise.resolve().then(fn).then(null, function(err) {
-		return { '__rpcError': (err && err.message) ? err.message : '' };
+		return { __rpcError: (err && err.message) ? err.message : '' };
 	});
 }
 
 function populateFreqSelect(sel, freqs, emptyLabel, curVal) {
 	sel.textContent = '';
-	sel.appendChild(E('option', { 'value': '' }, emptyLabel));
+	sel.appendChild(E('option', { value: '' }, emptyLabel));
 	for (var i = 0; i < freqs.length; i++) {
 		var f = String(freqs[i]);
-		sel.appendChild(E('option', { 'value': f }, (freqs[i] / 1000) + ' MHz (' + f + ' kHz)'));
+		sel.appendChild(E('option', { value: f }, (freqs[i] / 1000) + ' MHz (' + f + ' kHz)'));
 	}
 	sel.value = curVal || '';
 }
 
 return view.extend({
-	render: function() {
+	load: function() {
+		return callSafe(callCpufreq);
+	},
+
+	render: function(initial) {
+		var lastData = (initial && !initial.__rpcError) ? initial : null;
 		var formLoaded = false;
+		var paused = false;
+		var pending = null;
+		var lastUpdated = lastData ? new Date() : null;
+		var persistEnabled = false;
 
-		var kpiGrid = E('div', { 'class': 'ai-grid' });
-		var oppStrip = E('div', { 'class': 'ai-opp-strip' });
-		var thermalGrid = E('div', { 'class': 'ai-grid' });
-		var formMsg = E('span', { 'class': 'ai-msg' });
+		var headerHost = E('div', {});
+		var liveHost = E('div', {});
+		var formMsg = E('span', { 'class': 'ah-row' });
+		var updatedBadge = E('span', { 'class': 'ah-pill ah-num' }, [_('Waiting')]);
 
-		var inEnabled = E('select', { 'class': 'ai-input cbi-input-select' }, [
-			E('option', { 'value': '0' }, _('Disabled (keep kernel default)')),
-			E('option', { 'value': '1' }, _('Enabled (persist across reboot)'))
-		]);
-		var inGov = E('select', { 'class': 'ai-input cbi-input-select' });
-		var inMin = E('select', { 'class': 'ai-input cbi-input-select' });
-		var inMax = E('select', { 'class': 'ai-input cbi-input-select' });
-		var inFixed = E('select', { 'class': 'ai-input cbi-input-select' });
-		var inRate = E('input', { 'type': 'number', 'class': 'ai-input cbi-input-text', 'min': '1000', 'step': '1000', 'value': '100000' });
-		var saveBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-apply' }, _('Save & apply CPU policy'));
+		var togglePollBtn = ahui.button(_('Pause Refresh'), { small: true });
+		var refreshBtn = ahui.button(_('Refresh Now'), { icon: 'refresh', small: true });
+		var saveBtn = ahui.button(_('Save and apply'), { kind: 'primary', icon: 'check', disabled: !L.hasViewPermission() });
 
-		function setMsg(text, cls) {
-			formMsg.textContent = text || '';
-			formMsg.className = 'ai-msg ' + (cls || 'ai-muted');
+		var inGov = E('select', {});
+		var inMin = E('select', {});
+		var inMax = E('select', {});
+		var inFixed = E('select', {});
+		var inRate = E('input', { type: 'number', min: '1000', step: '1000', value: '100000' });
+
+		var switchHost = E('div', {});
+
+		function renderSwitch() {
+			dom.content(switchHost, [
+				ahui.toggleSwitch(persistEnabled, function(checked) {
+					persistEnabled = checked;
+				}, {
+					label: _('Persist policy on boot (/etc/config/airoha_cpufreq)'),
+					disabled: !L.hasViewPermission()
+				})
+			]);
 		}
 
-		function applyState(res) {
-			if (!res || res.__rpcError)
-				return;
+		function renderHeader(p0, cfg) {
+			var badges = [];
+			if (p0 && p0.governor)
+				badges.push(ahui.pill(p0.governor, 'accent', { dot: false }));
+			if (cfg)
+				badges.push(ahui.pill(cfg.enabled ? _('Persistent') : _('Stock default'), cfg.enabled ? 'ok' : ''));
+
+			updatedBadge.textContent = paused
+				? _('Paused')
+				: (lastUpdated ? _('Updated %s · 3s refresh').format(lastUpdated.toLocaleTimeString()) : _('Awaiting read'));
+
+			dom.content(headerHost, [ahui.header(_('CPU Frequency'), {
+				icon: 'cpu',
+				subtitle: _('Scaling governor, hardware OPP ceiling, and real-time SoC thermal monitoring.'),
+				badges: badges,
+				actions: [updatedBadge, togglePollBtn, refreshBtn]
+			})]);
+		}
+
+		function renderLive() {
+			var res = lastData || {};
 			var policies = Array.isArray(res.policies) ? res.policies : [];
 			var p0 = policies[0] || {};
 			var cfg = res.config || {};
 			var freqs = Array.isArray(p0.available_frequencies) ? p0.available_frequencies : [];
 			var govs = Array.isArray(p0.available_governors) ? p0.available_governors : [];
+			var ths = Array.isArray(res.thermals) ? res.thermals : [];
 
-			fill(kpiGrid, [
-				metric(_('Current frequency'), fmtMhz(p0.cur_khz)),
-				metric(_('Active governor'), p0.governor || null),
-				metric(_('Min limit'), fmtMhz(p0.min_khz)),
-				metric(_('Max limit'), fmtMhz(p0.max_khz)),
-				metric(_('Hardware ceiling'), fmtMhz(p0.hw_max_khz))
+			renderHeader(p0, cfg);
+
+			var peakTemp = null;
+			ths.forEach(function(t) {
+				if (isNum(t.temp_c) && (peakTemp === null || t.temp_c > peakTemp))
+					peakTemp = t.temp_c;
+			});
+
+			var curKhz = isNum(p0.cur_khz) ? p0.cur_khz : null;
+			var hwMax = isNum(p0.hw_max_khz) ? p0.hw_max_khz : (freqs.length ? freqs[freqs.length - 1] : null);
+			var pct = (curKhz != null && hwMax && hwMax > 0) ? Math.max(0, Math.min(100, Math.round((curKhz / hwMax) * 100))) : 0;
+			var freqTone = pct <= 60 ? 'ok' : (pct > 88 ? 'warn' : 'accent');
+			var tempTone = peakTemp == null ? '' : (peakTemp >= 85 ? 'err' : (peakTemp >= 75 ? 'warn' : 'ok'));
+
+			var oppNode = freqs.length
+				? E('div', { 'class': 'ah-state-rail', style: 'grid-template-columns:repeat(' + Math.min(freqs.length, 8) + ',minmax(0,1fr))' }, freqs.map(function(khz) {
+					var isCur = (khz === curKhz);
+					var inRange = (!isNum(p0.min_khz) || khz >= p0.min_khz) && (!isNum(p0.max_khz) || khz <= p0.max_khz);
+					var cls = 'ah-state-step' + (isCur ? ' is-active' : (inRange ? ' is-done' : ''));
+					return E('div', { 'class': cls }, [
+						E('div', { 'class': 'ah-num', style: 'font-weight:600' }, (khz / 1000) + ' MHz'),
+						E('div', { style: 'font-size:11px;opacity:0.8' }, isCur ? _('Active') : (inRange ? _('Allowed') : _('Capped')))
+					]);
+				}))
+				: E('div', { 'class': 'ah-empty' }, _('No scaling_available_frequencies reported.'));
+
+			var heroCard = ahui.card(_('Live CPU Frequency'), [
+				E('div', { 'class': 'ah-between', style: 'align-items:baseline;flex-wrap:wrap;gap:10px' }, [
+					E('div', { 'class': 'ah-kpi-val-row' }, [
+						E('span', { 'class': 'ah-kpi-val' }, fmtMhz(curKhz)),
+						E('span', { 'class': 'ah-kpi-unit' }, curKhz != null ? ('MHz / ' + fmtMhz(hwMax) + ' MHz') : '')
+					]),
+					ahui.pill(curKhz != null ? (pct + '%') : '-', freqTone, { dot: false })
+				]),
+				ahui.capacityBar(pct, 100, { tone: freqTone }),
+				oppNode,
+				E('div', { 'class': 'ah-field-help' },
+					(isNum(p0.min_khz) && isNum(p0.max_khz))
+						? _('Active range: %s – %s MHz · Shared policy domain: %s').format(fmtMhz(p0.min_khz), fmtMhz(p0.max_khz), p0.policy || 'policy0')
+						: _('Shared CPU policy domain'))
+			], { icon: 'zap' });
+
+			var isDyn = DYNAMIC_GOVS.indexOf(p0.governor) >= 0;
+			var cfgStatusText = !cfg.enabled
+				? _('Stock default')
+				: (cfg.governor && p0.governor && cfg.governor !== p0.governor
+					? _('Pending apply')
+					: _('Applied'));
+			var cfgStatusTone = !cfg.enabled ? '' : (cfgStatusText === _('Applied') ? 'ok' : 'warn');
+
+			var perCoreRows = policies.map(function(p) {
+				return {
+					policy: p.policy || '-',
+					gov: p.governor || '-',
+					cur: fmtMhz(p.cur_khz) + (isNum(p.cur_khz) ? ' MHz' : ''),
+					range: (isNum(p.min_khz) && isNum(p.max_khz)) ? (fmtMhz(p.min_khz) + ' – ' + fmtMhz(p.max_khz) + ' MHz') : '-'
+				};
+			});
+
+			var kpiGrid = ahui.kpiGrid([
+				ahui.kpiCard({
+					label: _('Live SoC Temperature'),
+					value: peakTemp != null ? peakTemp.toFixed(1) : '-',
+					unit: peakTemp != null ? '°C' : '',
+					icon: 'thermometer',
+					bar: ahui.capacityBar(peakTemp != null ? Math.min(100, peakTemp) : 0, 100, {
+						label: _('Thermal headroom'),
+						rightText: peakTemp != null ? peakTemp.toFixed(1) + ' / 100 °C' : '-',
+						tone: tempTone
+					}),
+					sub: ths.length + ' ' + _('sensors')
+				}),
+				ahui.kpiCard({
+					label: _('Active Governor'),
+					value: p0.governor || '-',
+					badge: p0.governor ? ahui.pill(isDyn ? _('Dynamic') : _('Static'), isDyn ? 'ok' : '', { dot: false }) : '',
+					icon: 'sliders',
+					sub: _('%d OPP steps · %d governors').format(freqs.length, govs.length)
+				}),
+				ahui.kpiCard({
+					label: _('Policy Status'),
+					value: cfgStatusText,
+					badge: ahui.pill(cfg.enabled ? _('Persistent') : _('Default'), cfgStatusTone),
+					icon: 'activity',
+					sub: cfg.enabled ? (_('Saved governor') + ': ' + (cfg.governor || '-')) : _('Managed by kernel default')
+				})
+			], 3);
+
+			var thermalBars = ths.length
+				? E('div', { 'class': 'ah-stack', style: 'gap:12px' }, ths.map(function(t) {
+					var tc = isNum(t.temp_c) ? t.temp_c : 0;
+					var tn = isNum(t.temp_c) ? (tc >= 85 ? 'err' : (tc >= 75 ? 'warn' : 'ok')) : '';
+					return ahui.capacityBar(Math.min(100, tc), 100, {
+						label: t.type || t.zone,
+						rightText: isNum(t.temp_c) ? t.temp_c.toFixed(1) + ' °C' : '-',
+						tone: tn
+					});
+				}))
+				: E('div', { 'class': 'ah-empty' }, _('No thermal zones reported.'));
+
+			var policyTbl = perCoreRows.length > 1
+				? ahui.table([
+					{ key: 'policy', label: _('Policy'), mono: true },
+					{ key: 'gov', label: _('Governor'), mono: true },
+					{ key: 'cur', label: _('Current'), numeric: true },
+					{ key: 'range', label: _('Min – Max'), numeric: true }
+				], perCoreRows)
+				: null;
+
+			dom.content(liveHost, [
+				E('div', { 'class': 'ah-stack', style: 'gap:16px' }, [
+					heroCard,
+					kpiGrid,
+					ahui.card(_('Thermal Zones'), [
+						thermalBars,
+						policyTbl || ''
+					], { icon: 'thermometer' })
+				])
 			]);
 
-			fill(oppStrip, freqs.map(function(khz) {
-				return E('span', { 'class': 'ai-opp-pill' + (khz === p0.cur_khz ? ' is-active' : '') }, (khz / 1000) + ' MHz');
-			}));
-
-			var ths = Array.isArray(res.thermals) ? res.thermals : [];
-			fill(thermalGrid, ths.length ? ths.map(function(t) {
-				var cls = isNum(t.temp_c) ? (t.temp_c >= 85 ? 'ai-bad' : (t.temp_c >= 75 ? 'ai-warn' : 'ai-ok')) : null;
-				return metric(t.type || t.zone, isNum(t.temp_c) ? t.temp_c.toFixed(1) + ' °C' : null, cls);
-			}) : [metric(_('Thermal sensors'), null)]);
-
-			if (!formLoaded) {
-				inEnabled.value = cfg.enabled ? '1' : '0';
+			if (!formLoaded && lastData) {
+				persistEnabled = !!cfg.enabled;
+				renderSwitch();
 				inGov.textContent = '';
 				var govList = govs.length ? govs : ['schedutil', 'ondemand', 'performance', 'powersave', 'userspace'];
 				govList.forEach(function(g) {
-					inGov.appendChild(E('option', { 'value': g }, g));
+					inGov.appendChild(E('option', { value: g }, g));
 				});
 				inGov.value = cfg.governor || p0.governor || govList[0];
 				populateFreqSelect(inMin, freqs, _('Hardware minimum'), cfg.min_freq);
@@ -138,15 +251,38 @@ return view.extend({
 		}
 
 		function refresh() {
-			return callSafe(callCpufreq).then(applyState);
+			if (pending) return pending;
+			refreshBtn.disabled = true;
+			pending = callSafe(callCpufreq).then(function(res) {
+				if (res && !res.__rpcError) {
+					lastData = res;
+					lastUpdated = new Date();
+				}
+				renderLive();
+			}).finally(function() {
+				pending = null;
+				refreshBtn.disabled = false;
+			});
+			return pending;
 		}
+
+		togglePollBtn.addEventListener('click', function() {
+			paused = !paused;
+			togglePollBtn.textContent = paused ? _('Resume Refresh') : _('Pause Refresh');
+			var p0 = (lastData && Array.isArray(lastData.policies) && lastData.policies[0]) || {};
+			var cfg = (lastData && lastData.config) || {};
+			renderHeader(p0, cfg);
+			if (!paused) refresh();
+		});
+
+		refreshBtn.addEventListener('click', refresh);
 
 		saveBtn.addEventListener('click', function() {
 			saveBtn.disabled = true;
-			setMsg(_('Applying…'), 'ai-muted');
+			dom.content(formMsg, [ahui.pill(_('Applying'), '')]);
 			callSafe(function() {
 				return callSetCpufreq(
-					parseInt(inEnabled.value, 10),
+					persistEnabled ? 1 : 0,
 					inGov.value,
 					inMin.value,
 					inMax.value,
@@ -156,45 +292,38 @@ return view.extend({
 			}).then(function(res) {
 				saveBtn.disabled = false;
 				if (res && res.ok) {
-					setMsg(_('CPU frequency policy saved and applied'), 'ai-ok');
+					dom.content(formMsg, [ahui.pill(_('Policy saved and applied'), 'ok')]);
 					formLoaded = false;
 					refresh();
 				}
 				else {
-					setMsg(_('Failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
+					dom.content(formMsg, [ahui.pill(_('Failed') + ': ' + (res && res.error ? res.error : _('no response')), 'err')]);
 				}
 			});
 		});
 
-		var content = E('div', { 'class': 'ai-cpu' }, [
-			E('style', {}, CSS),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Live CPU Frequency & OPPs')),
-				kpiGrid,
-				oppStrip
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Live SoC Thermal Sensors')),
-				thermalGrid
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Frequency Governor & Thermal Ceiling Lock')),
-				E('div', { 'class': 'ai-form-grid' }, [
-					field(_('Boot persistence'), inEnabled),
-					field(_('Governor'), inGov),
-					field(_('Min frequency'), inMin),
-					field(_('Max frequency ceiling'), inMax),
-					field(_('Fixed speed (userspace)'), inFixed),
-					field(_('schedutil rate limit (µs)'), inRate)
-				]),
-				E('div', { 'class': 'ai-row' }, [saveBtn, formMsg]),
-				E('div', { 'class': 'ai-hint' }, _('For fanless 10G XG2010G builds, schedutil or a capped max frequency keeps idle/sustained SoC temperatures comfortably below 75 °C without sacrificing burst responsiveness.'))
-			])
-		]);
+		renderSwitch();
+		renderLive();
+		poll.add(function() {
+			if (!paused) return refresh();
+		}, 3);
 
-		refresh();
-		poll.add(refresh, 5);
-		return content;
+		return ahui.page([
+			headerHost,
+			liveHost,
+			ahui.card(_('Governor and Ceiling Policy'), [
+				switchHost,
+				E('div', { 'class': 'ah-form-grid ah-form-grid-3' }, [
+					ahui.field(_('Governor'), inGov),
+					ahui.field(_('Min frequency'), inMin),
+					ahui.field(_('Max frequency ceiling'), inMax),
+					ahui.field(_('Fixed speed (userspace)'), inFixed),
+					ahui.field(_('schedutil rate limit (µs)'), inRate)
+				]),
+				E('div', { 'class': 'ah-row' }, [saveBtn, formMsg]),
+				E('div', { 'class': 'ah-field-help' }, _('On fanless 10G builds, schedutil or a capped max frequency keeps sustained SoC temperatures below 75 °C.'))
+			], { icon: 'sliders' })
+		]);
 	},
 
 	handleSaveApply: null,

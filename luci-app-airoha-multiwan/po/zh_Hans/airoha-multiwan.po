@@ -2,8 +2,8 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-airoha-multiwan\n"
-"POT-Creation-Date: 2026-12-17 21:00+0800\n"
-"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"POT-Creation-Date: 2026-12-20 00:00+0800\n"
+"PO-Revision-Date: 2026-12-20 00:00+0800\n"
 "Last-Translator: Airoha Open SoC Enablement Stack\n"
 "Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
@@ -12,43 +12,52 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "1 to 15 alphanumeric characters"
+msgstr "1 到 15 位字母、数字或下划线"
+
+msgid "1D-TCN Binary"
+msgstr "1D-TCN 程序"
+
+msgid "1D-TCN Forecast"
+msgstr "1D-TCN 预测调度"
+
 msgid "802.1Q base device"
 msgstr "802.1Q 基础设备"
 
 msgid "Action"
 msgstr "操作"
 
-msgid "Add a dial"
-msgstr "添加拨号"
+msgid "Active"
+msgstr "已激活"
 
-msgid "Add binding"
+msgid "Active Bindings"
+msgstr "生效绑定规则"
+
+msgid "Active WANs"
+msgstr "在线 WAN"
+
+msgid "Add Binding"
 msgstr "添加绑定"
 
-msgid "Add dial"
+msgid "Add Dial"
 msgstr "添加拨号"
 
-msgid "Adding the dial failed"
+msgid "Adding dial failed"
 msgstr "添加拨号失败"
 
-msgid "Airoha Multi-WAN"
-msgstr "Airoha 多 WAN 驾驶舱"
+msgid "Apply Policy"
+msgstr "应用策略"
 
-msgid "Applying…"
-msgstr "正在应用…"
+msgid "Applying changes"
+msgstr "正在应用变更"
 
-msgid "Attach a VLAN to a bridge"
-msgstr "将 VLAN 接入网桥"
-
-msgid "Attach an optical or 10G VLAN device to a bridge for pure L2 bridging, or dial it directly for routed service; combining both on different VLANs gives hybrid operation."
-msgstr "将光口或 10G 的 VLAN 设备接入网桥可实现纯二层桥接，也可直接在其上拨号实现路由业务；在不同 VLAN 上同时使用两种方式即为混合模式。"
+msgid "Attach Port"
+msgstr "接入端口"
 
 msgid "Attach the selected device to bridge %s?"
 msgstr "将所选设备接入网桥 %s 吗？"
 
-msgid "Attach to bridge"
-msgstr "接入网桥"
-
-msgid "Attaching the port failed"
+msgid "Attaching port failed"
 msgstr "接入端口失败"
 
 msgid "Binding added"
@@ -57,26 +66,56 @@ msgstr "绑定已添加"
 msgid "Binding deleted"
 msgstr "绑定已删除"
 
-msgid "Binding rules are stored in /etc/config/airoha_multiwan under section type binding (mac, wan, enabled). The current SoC control contract has no CLI command to program the hardware source-MAC table, so this panel manages the table configuration only."
-msgstr "绑定规则保存在 /etc/config/airoha_multiwan 中类型为 binding 的节（mac、wan、enabled）。当前 SoC 控制契约未提供配置硬件源 MAC 表的 CLI 命令，因此本面板仅管理该配置表。"
-
 msgid "Binding updated"
 msgstr "绑定已更新"
 
 msgid "Bridge"
 msgstr "网桥"
 
-msgid "Bridge and hybrid control"
-msgstr "桥接与混合模式控制"
+msgid "Bridge Device"
+msgstr "网桥设备"
 
-msgid "Chip family"
+msgid "Bridge Interface"
+msgstr "网桥接口"
+
+msgid "Bridge Port Attachment"
+msgstr "网桥端口接入"
+
+msgid "Bridges"
+msgstr "网桥"
+
+msgid "CBF Safety Guard"
+msgstr "CBF 安全防护"
+
+msgid "Chip Family"
 msgstr "芯片系列"
+
+msgid "Clamped"
+msgstr "已限幅"
+
+msgid "Client MAC addresses pinned to specific WAN uplinks"
+msgstr "将客户端源 MAC 固定到指定 WAN 上联"
+
+msgid "Cockpit"
+msgstr "总览"
+
+msgid "Confidence"
+msgstr "置信度"
+
+msgid "Congestion Predictor"
+msgstr "拥塞预测引擎"
 
 msgid "DHCPv4"
 msgstr "DHCPv4 客户端"
 
 msgid "DHCPv6"
 msgstr "DHCPv6 客户端"
+
+msgid "Daemon Enabled"
+msgstr "守护进程已启用"
+
+msgid "Daemon Stopped"
+msgstr "守护进程已停止"
 
 msgid "Delete"
 msgstr "删除"
@@ -87,10 +126,10 @@ msgstr "删除接口 %s 并重载网络吗？"
 msgid "Delete the binding for %s?"
 msgstr "删除 %s 的绑定吗？"
 
-msgid "Deleting the binding failed"
+msgid "Deleting binding failed"
 msgstr "删除绑定失败"
 
-msgid "Deleting the interface failed"
+msgid "Deleting interface failed"
 msgstr "删除接口失败"
 
 msgid "Detach %s from bridge %s?"
@@ -99,68 +138,137 @@ msgstr "将 %s 从网桥 %s 中移除吗？"
 msgid "Detach port"
 msgstr "移除端口"
 
-msgid "Detaching the port failed"
+msgid "Detaching port failed"
 msgstr "移除端口失败"
 
 msgid "Device"
 msgstr "设备"
 
+msgid "Dial & Ports"
+msgstr "拨号与端口"
+
 msgid "Dial added on %s"
 msgstr "已在 %s 上添加拨号"
 
-msgid "Dial added, but the network reload reported a warning"
+msgid "Dial added with reload warning"
 msgstr "拨号已添加，但网络重载报告了警告"
 
-msgid "Dial interfaces are standard netifd interfaces on the optical or 10G copper parent device. A VLAN above 0 creates an 802.1Q device and dials on it."
-msgstr "拨号接口是承载在光口或 10G 铜口父设备上的标准 netifd 接口。VLAN 大于 0 时会先创建 802.1Q 设备并在其上拨号。"
+msgid "Dial-Up Instances"
+msgstr "拨号实例"
+
+msgid "Dials"
+msgstr "拨号"
+
+msgid "Disabled"
+msgstr "已禁用"
 
 msgid "Down"
 msgstr "断开"
 
+msgid "Enable probe to measure"
+msgstr "启用探测以测量延迟"
+
 msgid "Enabled"
 msgstr "已启用"
 
+msgid "Engine Mode"
+msgstr "引擎模式"
+
 msgid "Enter a MAC address in the form aa:bb:cc:dd:ee:ff."
-msgstr "请按 aa:bb:cc:dd:ee:ff 的格式输入 MAC 地址。"
+msgstr "请按 aa:bb:cc:dd:ee:ff 格式输入 MAC 地址。"
 
-msgid "Global digital resets"
-msgstr "全局数字复位次数"
+msgid "Existing MAC entries are updated in place"
+msgstr "已存在的 MAC 条目将原地更新"
 
-msgid "IPv4 address"
+msgid "Format: aa:bb:cc:dd:ee:ff"
+msgstr "格式：aa:bb:cc:dd:ee:ff"
+
+msgid "Forwarding ready"
+msgstr "转发就绪"
+
+msgid "Guard Active"
+msgstr "防护运行中"
+
+msgid "Hardware Sync"
+msgstr "硬件同步"
+
+msgid "Health Probe"
+msgstr "健康探测"
+
+msgid "Health Probe Only"
+msgstr "仅健康探测"
+
+msgid "Health Tracking"
+msgstr "健康追踪"
+
+msgid "IPv4"
 msgstr "IPv4 地址"
+
+msgid "IPv4 endpoint for TCP/ICMP checks"
+msgstr "用于 TCP/ICMP 探测的 IPv4 目标"
+
+msgid "IPv6"
+msgstr "IPv6 地址"
+
+msgid "Installed"
+msgstr "已安装"
 
 msgid "Interface"
 msgstr "接口"
 
+msgid "Interface Name"
+msgstr "接口名称"
+
 msgid "Interface deleted"
 msgstr "接口已删除"
 
-msgid "Interface deleted, but the network reload reported a warning"
-msgstr "接口已删除，但网络重载报告了警告"
+msgid "Interface deleted with warning"
+msgstr "接口已删除，但重载时有警告"
 
-msgid "Interface name"
-msgstr "接口名称"
+msgid "Interface name must be 1 to 15 letters, digits, or underscores."
+msgstr "接口名称必须为 1 到 15 位字母、数字或下划线。"
 
-msgid "Interface name must be 1 to 15 letters, digits or underscores."
-msgstr "接口名称必须为 1 到 15 个字母、数字或下划线。"
+msgid "Interval"
+msgstr "探测间隔"
+
+msgid "Last Decision"
+msgstr "最近决策"
+
+msgid "Last Runtime Snapshot"
+msgstr "最近运行快照"
+
+msgid "Last Sample"
+msgstr "最近采样"
 
 msgid "Link"
 msgstr "链路"
 
+msgid "Link health, policy steering, and congestion forecasting"
+msgstr "链路健康监控、策略分流与拥塞预测"
+
+msgid "Missing"
+msgstr "缺失"
+
 msgid "Mode"
 msgstr "模式"
 
-msgid "Multi-dial interfaces"
-msgstr "多拨接口"
+msgid "Multi-WAN"
+msgstr "多 WAN"
+
+msgid "Multi-WAN Cockpit"
+msgstr "多 WAN 总览"
+
+msgid "Multi-dial netifd interfaces and L2 bridge port attachments"
+msgstr "netifd 多拨接口与二层网桥端口接入"
 
 msgid "Network configuration is unavailable"
 msgstr "网络配置不可用"
 
-msgid "Network device"
-msgstr "网络设备"
+msgid "No active uplink"
+msgstr "无在线上联"
 
-msgid "No PCS ports were reported."
-msgstr "未报告任何 PCS 端口。"
+msgid "No active uplink weight to distribute"
+msgstr "当前无在线上联可分配权重"
 
 msgid "No bridge configured"
 msgstr "未配置网桥"
@@ -171,47 +279,80 @@ msgstr "/etc/config/network 中未配置网桥。"
 msgid "No dial interface is configured yet."
 msgstr "尚未配置任何拨号接口。"
 
+msgid "No dial interface is configured yet. Add one under Dial & Ports."
+msgstr "尚未配置拨号接口，可在“拨号与端口”页面添加。"
+
 msgid "No interface configured"
 msgstr "未配置接口"
 
 msgid "No parent device available"
 msgstr "没有可用的父设备"
 
+msgid "No probe samples recorded yet."
+msgstr "暂未记录到探测样本。"
+
 msgid "No source-MAC binding rule is configured."
 msgstr "尚未配置任何源 MAC 绑定规则。"
+
+msgid "None"
+msgstr "无"
+
+msgid "Not Installed"
+msgstr "未安装"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "On"
+msgstr "开启"
+
+msgid "Online"
+msgstr "在线"
 
 msgid "Online (O5)"
 msgstr "在线（O5）"
 
-msgid "Optical and 10G copper links"
-msgstr "光口与 10G 铜口链路"
+msgid "Online WANs"
+msgstr "在线 WAN"
 
-msgid "Optical line"
+msgid "Optical & PCS Links"
+msgstr "光口与 PCS 链路"
+
+msgid "Optical Line"
 msgstr "光口线路"
 
-msgid "Optical line state is unavailable"
-msgstr "光口线路状态不可用"
+msgid "Optical line telemetry is unavailable"
+msgstr "光口线路遥测不可用"
 
-msgid "Optical line telemetry is unavailable because the SoC control CLI is not installed."
-msgstr "未安装 SoC 控制 CLI，光口线路遥测不可用。"
+msgid "PPE Synced"
+msgstr "PPE 已同步"
 
-msgid "PCS port status is unavailable"
-msgstr "PCS 端口状态不可用"
+msgid "PPE Table Active"
+msgstr "PPE 策略表已激活"
 
 msgid "PPPoE"
 msgstr "PPPoE 拨号"
 
-msgid "PPPoE password"
+msgid "PPPoE Password"
 msgstr "PPPoE 密码"
 
-msgid "PPPoE requires a username of 1 to 64 characters."
-msgstr "PPPoE 需要 1 到 64 个字符的用户名。"
-
-msgid "PPPoE username"
+msgid "PPPoE Username"
 msgstr "PPPoE 用户名"
 
-msgid "Parent device"
+msgid "PPPoE requires a username of 1 to 64 characters."
+msgstr "PPPoE 用户名需为 1 到 64 个字符。"
+
+msgid "Parent Device"
 msgstr "父设备"
+
+msgid "Pending Sync"
+msgstr "待同步"
+
+msgid "Policy Steering"
+msgstr "策略分流"
 
 msgid "Port"
 msgstr "端口"
@@ -219,17 +360,50 @@ msgstr "端口"
 msgid "Port %s attached to bridge %s"
 msgstr "端口 %s 已接入网桥 %s"
 
-msgid "Port attached, but the network reload reported a warning"
+msgid "Port attached with reload warning"
 msgstr "端口已接入，但网络重载报告了警告"
 
 msgid "Port detached"
 msgstr "端口已移除"
 
-msgid "Port detached, but the network reload reported a warning"
+msgid "Port detached with warning"
 msgstr "端口已移除，但网络重载报告了警告"
 
 msgid "Ports"
 msgstr "端口"
+
+msgid "Prediction Mode"
+msgstr "预测模式"
+
+msgid "Probe"
+msgstr "探测"
+
+msgid "Probe Configuration"
+msgstr "探测配置"
+
+msgid "Probe Daemon"
+msgstr "探测守护进程"
+
+msgid "Probe Interval"
+msgstr "探测间隔"
+
+msgid "Probe Interval (s)"
+msgstr "探测间隔（秒）"
+
+msgid "Probe Target"
+msgstr "探测目标"
+
+msgid "Probe Target IP"
+msgstr "探测目标 IP"
+
+msgid "Probe interval must be between 2 and 60 seconds."
+msgstr "探测间隔须在 2 到 60 秒之间。"
+
+msgid "Probe target must be a valid IPv4 address."
+msgstr "探测目标须为有效的 IPv4 地址。"
+
+msgid "Proportional egress share across online WAN uplinks"
+msgstr "各在线 WAN 上联的出向权重占比"
 
 msgid "Protocol"
 msgstr "协议"
@@ -237,13 +411,61 @@ msgstr "协议"
 msgid "RPC request failed"
 msgstr "RPC 请求失败"
 
-msgid "Rate adaptation"
+msgid "RTT"
+msgstr "RTT 延迟"
+
+msgid "RTT / Loss"
+msgstr "延迟 / 丢包"
+
+msgid "RTT History"
+msgstr "延迟趋势"
+
+msgid "RX"
+msgstr "下行"
+
+msgid "RX / TX"
+msgstr "下行 / 上行"
+
+msgid "Range: 2 to 60 seconds"
+msgstr "范围：2 至 60 秒"
+
+msgid "Rate Adapt"
 msgstr "速率适配"
+
+msgid "Refresh"
+msgstr "刷新"
 
 msgid "Registering"
 msgstr "注册中"
 
-msgid "Saving the binding failed"
+msgid "Requires /usr/sbin/airoha-mwan-tcn"
+msgstr "需要 /usr/sbin/airoha-mwan-tcn"
+
+msgid "Resets"
+msgstr "复位次数"
+
+msgid "Rule State"
+msgstr "规则状态"
+
+msgid "Rules"
+msgstr "规则"
+
+msgid "Run airoha-multiwan-trackd background daemon"
+msgstr "运行 airoha-multiwan-trackd 后台守护进程"
+
+msgid "Runtime Diagnostics"
+msgstr "运行诊断"
+
+msgid "Safe"
+msgstr "安全"
+
+msgid "Samples from "
+msgstr "采样自 "
+
+msgid "Save Binding"
+msgstr "保存绑定"
+
+msgid "Saving binding failed"
 msgstr "保存绑定失败"
 
 msgid "Select a WAN interface first."
@@ -255,68 +477,122 @@ msgstr "请先选择网桥。"
 msgid "Select a parent device first."
 msgstr "请先选择父设备。"
 
+msgid "SoC control CLI (airoha-soc-ctl) is not installed. Optical and PCS telemetry is unavailable; netifd and steering configuration remain active."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），光口与 PCS 遥测不可用；netifd 与分流配置仍可使用。"
+
 msgid "Source MAC"
 msgstr "源 MAC"
 
-msgid "Source-MAC binding"
-msgstr "源 MAC 绑定"
+msgid "Source-MAC egress steering via ctmark 0x00ff0000 and PPE policy table"
+msgstr "基于 ctmark 0x00ff0000 与 PPE 策略表的源 MAC 出向分流"
 
-msgid "Speed (Mbps)"
-msgstr "速率（Mbps）"
+msgid "Source-MAC steering rules"
+msgstr "源 MAC 分流规则"
+
+msgid "Speed"
+msgstr "速率"
+
+msgid "Standard netifd PPPoE, DHCPv4, and DHCPv6 interfaces"
+msgstr "标准 netifd PPPoE、DHCPv4 与 DHCPv6 接口"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "Static"
+msgstr "静态"
 
 msgid "Status"
 msgstr "状态"
 
-msgid "The Airoha control backend did not answer."
-msgstr "Airoha 控制后端未响应。"
+msgid "TCN Binary Missing"
+msgstr "缺少 TCN 程序"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed. Optical and PCS telemetry is unavailable; netifd configuration and the source-MAC binding table remain available."
-msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），光口与 PCS 遥测不可用；netifd 配置与源 MAC 绑定表仍可使用。"
+msgid "TCN Scheduler"
+msgstr "TCN 调度器"
 
-msgid "The source-MAC binding table is unavailable"
-msgstr "源 MAC 绑定表不可用"
+msgid "TX"
+msgstr "上行"
+
+msgid "Target Bridge"
+msgstr "目标网桥"
+
+msgid "Target WAN"
+msgstr "目标 WAN"
+
+msgid "Trackd Active"
+msgstr "探测运行中"
+
+msgid "Trackd Standby"
+msgstr "探测待机"
+
+msgid "Tracking Status"
+msgstr "追踪状态"
+
+msgid "Tracking policy updated"
+msgstr "追踪策略已更新"
 
 msgid "Type"
 msgstr "类型"
 
+msgid "UCI / nftables"
+msgstr "UCI / nftables"
+
+msgid "Unavailable"
+msgstr "不可用"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Up"
+msgstr "已连接"
+
+msgid "Updating tracking failed"
+msgstr "更新追踪策略失败"
+
 msgid "Uptime"
 msgstr "在线时长"
 
-msgid "VLAN (0 for untagged)"
-msgstr "VLAN（0 表示不打标签）"
+msgid "VLAN ID"
+msgstr "VLAN ID"
 
 msgid "VLAN must be an integer between 0 and 4094."
 msgstr "VLAN 必须为 0 到 4094 之间的整数。"
 
-msgid "WAN interface"
+msgid "WAN"
+msgstr "WAN"
+
+msgid "WAN Interface"
 msgstr "WAN 接口"
 
-msgid "bridge device"
-msgstr "网桥设备"
+msgid "WAN Uplinks"
+msgstr "WAN 上联"
 
-msgid "bridge interface"
-msgstr "网桥接口"
+msgid "Weight Distribution"
+msgstr "权重分布"
 
-msgid "disabled"
-msgstr "已禁用"
+msgid "link(s)"
+msgstr "条链路"
 
-msgid "down"
-msgstr "未连接"
+msgid "mwan-tcn Active"
+msgstr "mwan-tcn 运行中"
 
-msgid "enabled"
-msgstr "已启用"
+msgid "mwan-tcn Binary"
+msgstr "mwan-tcn 程序"
 
-msgid "interface device"
-msgstr "接口设备"
+msgid "mwan-tcn Missing"
+msgstr "缺少 mwan-tcn"
 
-msgid "link down"
-msgstr "链路断开"
+msgid "mwan-tcn Ready"
+msgstr "mwan-tcn 就绪"
 
-msgid "link up"
-msgstr "链路正常"
+msgid "mwan-tcn Safety Telemetry"
+msgstr "mwan-tcn 安全遥测"
 
 msgid "network device"
 msgstr "网络设备"
+
+msgid "nftables Mode"
+msgstr "nftables 模式"
 
 msgid "no data"
 msgstr "无数据"
@@ -324,17 +600,263 @@ msgstr "无数据"
 msgid "no response"
 msgstr "无响应"
 
-msgid "none"
-msgstr "无"
-
 msgid "unavailable"
 msgstr "不可用"
 
-msgid "up"
-msgstr "已连接"
+msgid "xPON Netdev"
+msgstr "xPON 网络设备"
 
 msgid "xPON netdev"
 msgstr "xPON 网络设备"
 
-msgid "×"
+msgid "0 for untagged"
+msgstr "0 表示不打标签"
+
+msgid "Attach tagged or untagged optical and copper ports to bridges"
+msgstr "将带标签或不带标签的光口/铜口接入网桥"
+
+msgid "/proc/net/airoha_ppe_srcmac is active. Rules are programmed into both nftables ctmark 0x00ff0000 and the hardware PPE source-MAC table."
+msgstr "/proc/net/airoha_ppe_srcmac 已就绪，规则同时写入 nftables ctmark 0x00ff0000 与 PPE 硬件源 MAC 表。"
+
+msgid "/proc/net/airoha_ppe_srcmac is not exposed by the active kernel module. Rules are enforced via nftables ctmark 0x00ff0000 and per-WAN routing tables 201+."
+msgstr "当前内核模块未暴露 /proc/net/airoha_ppe_srcmac，规则通过 nftables ctmark 0x00ff0000 与独立路由表 201+ 生效。"
+
+msgid "Mean RTT"
+msgstr "平均延迟"
+
+msgid " link(s)"
+msgstr " 条链路"
+
+msgid "Active Policy Bindings"
+msgstr "生效策略绑定"
+
+msgid "Add Dial-Up WAN"
+msgstr "添加拨号 WAN"
+
+msgid "Add Steering Rule"
+msgstr "添加分流规则"
+
+msgid "Aggregate RX"
+msgstr "聚合下行"
+
+msgid "Aggregate TX"
+msgstr "聚合上行"
+
+msgid "Aggregate Throughput"
+msgstr "聚合吞吐量"
+
+msgid "Assigned WAN"
+msgstr "分配的 WAN"
+
+msgid "Attach Bridge Port"
+msgstr "接入网桥端口"
+
+msgid "Balanced (5s)"
+msgstr "均衡（5s）"
+
+msgid "Baseline"
+msgstr "基线"
+
+msgid "Bindings"
+msgstr "绑定"
+
+msgid "Bridge Port Attachments"
+msgstr "网桥端口接入"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Client"
+msgstr "客户端"
+
+msgid "Client Label"
+msgstr "客户端标识"
+
+msgid "Clients"
+msgstr "客户端"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Computed from interface byte deltas across polling intervals"
+msgstr "根据轮询间隔内的接口字节增量实时计算"
+
+msgid "Conservative (10s)"
+msgstr "稳健（10s）"
+
+msgid "Creates a persistent source-MAC steering rule synced to UCI, nftables ctmark 0x00ff0000, and the PPE table."
+msgstr "创建持久化源 MAC 分流规则，并同步至 UCI、nftables ctmark 0x00ff0000 与 PPE 策略表。"
+
+msgid "Delete Dial-Up WAN"
+msgstr "删除拨号 WAN"
+
+msgid "Delete Steering Rule"
+msgstr "删除分流规则"
+
+msgid "Delete the source-MAC steering rule for %s?"
+msgstr "删除 %s 的源 MAC 分流规则吗？"
+
+msgid "Detach"
 msgstr "移除"
+
+msgid "Detach Bridge Port"
+msgstr "移除网桥端口"
+
+msgid "Diagnostic Snapshot JSON"
+msgstr "诊断快照 JSON"
+
+msgid "Diagnostic snapshot downloaded"
+msgstr "诊断快照已下载"
+
+msgid "Dial-Up WANs"
+msgstr "拨号 WAN"
+
+msgid "Download Snapshot"
+msgstr "下载快照"
+
+msgid "Dynamic"
+msgstr "动态"
+
+msgid "Enables 1D-TCN congestion forecasting with CBF safety clamping."
+msgstr "启用带 CBF 安全限幅的 1D-TCN 拥塞预测调度。"
+
+msgid "Enter a valid static IPv4 address."
+msgstr "请输入有效的静态 IPv4 地址。"
+
+msgid "Failover & Policy Steering"
+msgstr "故障切换与策略分流"
+
+msgid "Fast (3s)"
+msgstr "快速（3s）"
+
+msgid "Filter by client, MAC, or WAN"
+msgstr "按客户端、MAC 或 WAN 筛选"
+
+msgid "Filter by hostname, IP, MAC, or WAN"
+msgstr "按主机名、IP、MAC 或 WAN 筛选"
+
+msgid "Gateway"
+msgstr "网关"
+
+msgid "Health Tracking (trackd)"
+msgstr "健康追踪（trackd）"
+
+msgid "Kernel Sync"
+msgstr "内核同步"
+
+msgid "Link health, real-time throughput, policy steering, and congestion forecasting"
+msgstr "链路健康监控、实时吞吐量、策略分流与拥塞预测"
+
+msgid "Live 3s window"
+msgstr "实时 3s 窗口"
+
+msgid "Live RX / TX"
+msgstr "实时下行 / 上行"
+
+msgid "Live link state and speed for Ethernet and optical interfaces"
+msgstr "以太网与光口接口的实时链路状态与速率"
+
+msgid "Manual MAC entry"
+msgstr "手动输入 MAC"
+
+msgid "Netmask"
+msgstr "子网掩码"
+
+msgid "No WAN interface available"
+msgstr "没有可用的 WAN 接口"
+
+msgid "No active source-MAC bindings or DHCP leases matched."
+msgstr "未匹配到活跃的源 MAC 绑定或 DHCP 租约。"
+
+msgid "No physical port telemetry available."
+msgstr "暂无物理端口遥测数据。"
+
+msgid "Parent Interface"
+msgstr "父接口"
+
+msgid "Pending"
+msgstr "待同步"
+
+msgid "Physical Ports"
+msgstr "物理端口"
+
+msgid "Pick an online device to fill its MAC address"
+msgstr "选择在线设备以自动填充其 MAC 地址"
+
+msgid "Pin Rule"
+msgstr "固定规则"
+
+msgid "Pin Source-MAC Rule"
+msgstr "固定源 MAC 规则"
+
+msgid "Pinned source MAC %s to %s"
+msgstr "已将源 MAC %s 固定至 %s"
+
+msgid "Probe & Rollback"
+msgstr "探测与回滚"
+
+msgid "Quick-Select DHCP Client"
+msgstr "快速选择 DHCP 客户端"
+
+msgid "RTT Trend"
+msgstr "延迟趋势"
+
+msgid "Real-Time Traffic & Latency"
+msgstr "实时流量与延迟"
+
+msgid "Requires /usr/sbin/airoha-mwan-tcn to be installed."
+msgstr "需要先安装 /usr/sbin/airoha-mwan-tcn。"
+
+msgid "Runs airoha-multiwan-trackd to monitor WAN reachability and RTT."
+msgstr "运行 airoha-multiwan-trackd 监控各 WAN 可达性与 RTT 延迟。"
+
+msgid "Save"
+msgstr "保存"
+
+msgid "Save & Apply"
+msgstr "保存并应用"
+
+msgid "Save Rule"
+msgstr "保存规则"
+
+msgid "Sensitivity Preset"
+msgstr "灵敏度预设"
+
+msgid "Services & Port Binding"
+msgstr "服务与端口绑定"
+
+msgid "Session Inspector"
+msgstr "会话检视"
+
+msgid "Session Persistence Inspector"
+msgstr "会话持久性检视器"
+
+msgid "Source-MAC Steering Table"
+msgstr "源 MAC 分流表"
+
+msgid "Standard netifd PPPoE, DHCPv4, and Static IPv4 interfaces"
+msgstr "标准 netifd PPPoE、DHCPv4 与静态 IPv4 接口"
+
+msgid "Static IPv4"
+msgstr "静态 IPv4"
+
+msgid "Synced"
+msgstr "已同步"
+
+msgid "TCN Adaptive Scheduler (mwan-tcn)"
+msgstr "TCN 自适应调度器（mwan-tcn）"
+
+msgid "Throughput RX / TX"
+msgstr "吞吐量 RX / TX"
+
+msgid "Unnamed"
+msgstr "未命名"
+
+msgid "Weight"
+msgstr "权重"
+
+msgid "interface device"
+msgstr "接口设备"
+
+msgid "trackd probe interval, target endpoint, 1D-TCN scheduler, and diagnostic export"
+msgstr "trackd 探测间隔、目标地址、1D-TCN 调度器与诊断快照导出"

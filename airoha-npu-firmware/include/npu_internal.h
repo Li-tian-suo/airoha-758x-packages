@@ -14,7 +14,7 @@
 #include "npu_shared.h"
 
 #define NPU_HOT __attribute__((section(".text.hot")))
-#define NPU_CACHE_LINE 64u
+#define NPU_CACHE_LINE 32u
 #define NPU_DEFAULT_CPU_MHZ 800u
 /* Host DMA buffer address translation; identity on the documented map. */
 #ifndef NPU_HOST_DMA_XLAT
@@ -80,7 +80,7 @@ static inline void npu_fence_rw_rw(void)
 }
 
 /*
- * D-cache line maintenance (64-byte lines; rs1 = t0 / x5):
+ * D-cache line maintenance (32-byte stride; rs1 = t0 / x5):
  *   0xFC028073  clean+writeback then invalidate
  *   0xFC228073  invalidate (dirty data discarded)
  * NOTE: custom CSR opcodes are unverified on silicon; bind addr directly to t0.
@@ -131,6 +131,8 @@ int npu_uart_muted(void);
 /* npu_core.c */
 extern struct npu_shared npu_sh;
 uint32_t npu_active_harts(void);
+void npu_rebind_hart_role(uint32_t hart, uint32_t role);
+void npu_hart_mark_busy(uint32_t hart_id);
 
 /* app_notify.c: MFUNC_NOTIFY handler reachable from every hart. */
 int npu_notify_handle(uint32_t hart_id, void *payload, uint16_t len);

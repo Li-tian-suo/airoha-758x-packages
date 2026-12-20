@@ -25,10 +25,10 @@ msgstr ""
 msgid "Tagged VLAN port %s is assigned to multiple bridges."
 msgstr ""
 
-msgid "Bridge %s uses VLAN %s which is managed by active IPTV v2."
+msgid "Bridge %s uses VLAN %s which is managed by active Airoha IPTV."
 msgstr ""
 
-msgid "LAN port %s is already used by active IPTV v2."
+msgid "LAN port %s is already used by active Airoha IPTV."
 msgstr ""
 
 msgid "Device %s is already enslaved in unmanaged bridge %s. Remove it in Network -> Interfaces -> Devices first."

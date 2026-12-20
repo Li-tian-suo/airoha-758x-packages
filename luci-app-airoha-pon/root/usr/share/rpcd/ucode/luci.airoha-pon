@@ -6,7 +6,7 @@
 
 'use strict';
 
-import { popen, access, open, unlink, glob, readfile, rename } from 'fs';
+import { popen, access, open, unlink, glob, readfile, readlink, rename, stat } from 'fs';
 import { cursor } from 'uci';
 
 const CLI_PATHS = [
@@ -231,10 +231,28 @@ function norm_state(data) {
 	};
 }
 
+function normalize_mac(raw) {
+	if (type(raw) != 'string') return null;
+	const s = lc(trim(raw));
+	if (match(s, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)) {
+		if (s == '00:00:00:00:00:00' || s == 'ff:ff:ff:ff:ff:ff')
+			return null;
+		return s;
+	}
+	if (match(s, /^[0-9a-f]{12}$/)) {
+		if (s == '000000000000' || s == 'ffffffffffff')
+			return null;
+		return sprintf('%s:%s:%s:%s:%s:%s',
+			substr(s, 0, 2), substr(s, 2, 2), substr(s, 4, 2),
+			substr(s, 6, 2), substr(s, 8, 2), substr(s, 10, 2));
+	}
+	return null;
+}
+
 function norm_auth(data) {
 	if (type(data) != 'object' || data == null) return null;
 
-	const pw = pick(data, ['password', 'password_set', 'password_configured']);
+	const pw = pick(data, ['password_set', 'password_configured', 'password']);
 	let pw_set = null;
 
 	if (pw != null) {
@@ -246,9 +264,18 @@ function norm_auth(data) {
 	return {
 		loid: as_string(pick(data, ['loid', 'lo_id'])),
 		password_set: pw_set,
+		password_len: as_int(pick(data, ['password_len'])),
+		ploam_password_set: as_bool(pick(data, ['ploam_password_set'])),
+		ploam_password_len: as_int(pick(data, ['ploam_password_len'])),
+		reg_id_set: as_bool(pick(data, ['reg_id_set'])),
+		reg_id_len: as_int(pick(data, ['reg_id_len'])),
 		sn: serial_to_hex(pick(data, ['serial_number', 'serial_hex', 'serial', 'sn'])),
+		serial_ascii: as_string(pick(data, ['serial_ascii'])),
 		reg_id: as_int(pick(data, ['reg_id', 'regid', 'registration_id'])),
 		vendor: as_string(pick(data, ['vendor', 'vendor_id', 'vendor_name'])),
+		onu_mac: normalize_mac(as_string(pick(data, ['onu_mac']))),
+		factory_mac: normalize_mac(as_string(pick(data, ['factory_mac']))),
+		onu_mac_override: as_bool(pick(data, ['onu_mac_override'])),
 		auth_valid: as_bool(pick(data, ['auth_valid', 'valid', 'authenticated']))
 	};
 }
@@ -260,13 +287,13 @@ function temp_to_c(data) {
 	v = pick(data, ['temperature_mc', 'temp_mc', 'temperature_millidegree']);
 	if (v != null) {
 		const n = as_number(v);
-		return n == null ? null : n / 1000;
+		return n == null ? null : n / 1000.0;
 	}
 
 	v = pick(data, ['temperature', 'temp']);
 	const n = as_number(v);
 	if (n == null) return null;
-	return (n > 200 || n < -100) ? n / 1000 : n;
+	return (n > 200 || n < -100) ? n / 1000.0 : n;
 }
 
 function voltage_to_v(data) {
@@ -275,7 +302,7 @@ function voltage_to_v(data) {
 
 	v = pick(data, ['voltage_mv', 'voltage']);
 	const n = as_number(v);
-	return n == null ? null : n / 1000;
+	return n == null ? null : n / 1000.0;
 }
 
 function bias_to_ma(data) {
@@ -284,7 +311,34 @@ function bias_to_ma(data) {
 
 	v = pick(data, ['bias_ua', 'bias']);
 	const n = as_number(v);
-	return n == null ? null : n / 1000;
+	return n == null ? null : n / 1000.0;
+}
+
+function approx_log10(x) {
+	if (x == null || x <= 0 || x > 1e12) return null;
+	let k = 0;
+	let m = x * 1.0;
+	let guard = 0;
+	while (m >= 10.0 && guard++ < 32) { m /= 10.0; k++; }
+	while (m < 1.0 && guard++ < 64) { m *= 10.0; k--; }
+	if (m > 3.1622776601683795) { m /= 10.0; k++; }
+	const t = (m - 1.0) / (m + 1.0);
+	const t2 = t * t;
+	let term = t;
+	let sum = t;
+	for (let i = 3; i <= 25; i += 2) {
+		term *= t2;
+		sum += term / i;
+	}
+	return k + (2.0 * sum) / 2.302585092994046;
+}
+
+function uw_to_dbm(uw) {
+	if (uw == null || uw <= 0) return null;
+	const l = approx_log10(uw / 1000.0);
+	if (l == null) return null;
+	const v = l * 10.0;
+	return (v >= 0 ? int(v * 100.0 + 0.5) : int(v * 100.0 - 0.5)) / 100.0;
 }
 
 function power_pair(data, prefix) {
@@ -298,6 +352,9 @@ function power_pair(data, prefix) {
 			else dbm = raw;
 		}
 	}
+
+	if (dbm == null && uw != null && uw > 0)
+		dbm = uw_to_dbm(uw);
 
 	return { dbm: dbm, uw: uw };
 }
@@ -314,8 +371,10 @@ function norm_bosa(data) {
 		voltage_v: voltage_to_v(data),
 		bias_ma: bias_to_ma(data),
 		tx_dbm: tx.dbm,
+		tx_power_dbm: tx.dbm,
 		tx_uw: tx.uw,
 		rx_dbm: rx.dbm,
+		rx_power_dbm: rx.dbm,
 		rx_uw: rx.uw,
 		tx_disable: as_bool(pick(data, ['tx_disable', 'tx_disabled', 'tx_off']))
 	};
@@ -502,10 +561,1040 @@ function read_omci_info() {
 	return { ok: true, data: info };
 }
 
+const VENDOR_PROFILES = ['auto', 'huawei', 'zte', 'nokia', 'bell', 'generic'];
+const EIP93_SYS_DIR = '/sys/bus/platform/devices/1fb70000.crypto';
+
+function read_trimmed(path) {
+	try {
+		const raw = readfile(path);
+		return raw == null ? null : trim(raw);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function read_board_factory() {
+	const out = { model: null, board_name: null, macs: {} };
+	try {
+		const raw = readfile('/etc/board.json');
+		if (!raw)
+			return { ok: false, error: '/etc/board.json unavailable' };
+		const b = json(raw);
+		if (type(b) != 'object' || b == null)
+			return { ok: false, error: 'invalid /etc/board.json' };
+		if (type(b.model) == 'object' && b.model != null) {
+			out.model = as_string(b.model.name);
+			out.board_name = as_string(b.model.id);
+		}
+		if (type(b.network) == 'object' && b.network != null) {
+			for (let k, v in b.network) {
+				if (type(v) == 'object' && v != null && v.macaddr)
+					out.macs[k] = as_string(v.macaddr);
+			}
+		}
+		return { ok: true, data: out };
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to read /etc/board.json' };
+	}
+}
+
+function read_thermals() {
+	const out = [];
+	const zones = glob('/sys/class/thermal/thermal_zone*') ?? [];
+	for (let z in zones) {
+		const parts = split(z, '/');
+		const name = parts[length(parts) - 1];
+		const ty = read_trimmed(z + '/type');
+		const raw_t = read_trimmed(z + '/temp');
+		const t_num = as_number(raw_t);
+		push(out, {
+			zone: name,
+			type: ty,
+			temp_c: t_num != null ? t_num / 1000 : null
+		});
+	}
+	return out;
+}
+
+function read_hwmon() {
+	const out = [];
+	const dirs = glob('/sys/class/hwmon/hwmon*') ?? [];
+	for (let d in dirs) {
+		const chip = read_trimmed(d + '/name') ?? 'hwmon';
+		for (let pat in ['/temp*_input', '/in*_input', '/curr*_input']) {
+			const files = glob(d + pat) ?? [];
+			for (let f in files) {
+				const parts = split(f, '/');
+				const fname = parts[length(parts) - 1];
+				const prefix = replace(fname, /_input$/, '');
+				const label = read_trimmed(d + '/' + prefix + '_label') ?? prefix;
+				const raw_v = as_number(read_trimmed(f));
+				if (raw_v == null)
+					continue;
+				let val = raw_v, unit = '';
+				if (substr(prefix, 0, 4) == 'temp') { val = raw_v / 1000; unit = '°C'; }
+				else if (substr(prefix, 0, 2) == 'in') { val = raw_v / 1000; unit = 'V'; }
+				else if (substr(prefix, 0, 4) == 'curr') { val = raw_v; unit = 'mA'; }
+				push(out, { chip: chip, label: label, value: val, unit: unit });
+			}
+		}
+	}
+	return out;
+}
+
+function read_eip93() {
+	if (!access(EIP93_SYS_DIR, 'r'))
+		return { ok: false, error: 'EIP-93 sysfs node not present' };
+	const kat_raw = read_trimmed(EIP93_SYS_DIR + '/kat_passed');
+	return {
+		ok: true,
+		data: {
+			path: EIP93_SYS_DIR,
+			kat_passed: kat_raw != null ? as_bool(kat_raw) : null,
+			ops_enc: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_enc')),
+			ops_dec: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_dec')),
+			timeouts: as_number(read_trimmed(EIP93_SYS_DIR + '/timeouts'))
+		}
+	};
+}
+
+function read_release_desc() {
+	const raw = readfile('/etc/openwrt_release');
+	if (!raw) return null;
+	for (let rline in split(raw, /\r?\n/)) {
+		const m = match(trim(rline), /^DISTRIB_DESCRIPTION=['"]?([^'"]+)['"]?$/);
+		if (m && length(m[1]))
+			return m[1];
+	}
+	return null;
+}
+
+function read_net_ports() {
+	const candidates = [];
+	const seen = {};
+	const lan_dirs = glob('/sys/class/net/lan*') ?? [];
+	for (let d in lan_dirs) {
+		const parts = split(d, '/');
+		const name = parts[length(parts) - 1];
+		if (!(name in seen)) {
+			seen[name] = true;
+			push(candidates, name);
+		}
+	}
+	for (let fixed in ['pon0', 'eth0']) {
+		if (access('/sys/class/net/' + fixed, 'r') && !(fixed in seen)) {
+			seen[fixed] = true;
+			push(candidates, fixed);
+		}
+	}
+
+	const out = [];
+	for (let dev in candidates) {
+		const base = '/sys/class/net/' + dev;
+		if (!access(base, 'r'))
+			continue;
+		const speed = as_int(read_trimmed(base + '/speed'));
+		const operstate = read_trimmed(base + '/operstate');
+		const carrier_raw = read_trimmed(base + '/carrier');
+		const carrier = (carrier_raw != null) ? carrier_raw : ((operstate == 'down') ? '0' : null);
+		push(out, {
+			device: dev,
+			present: true,
+			operstate: operstate,
+			carrier: carrier,
+			speed: (speed != null && speed > 0) ? speed : null,
+			duplex: read_trimmed(base + '/duplex'),
+			mtu: as_int(read_trimmed(base + '/mtu')),
+			address: read_trimmed(base + '/address'),
+			statistics: {
+				rx_bytes: as_number(read_trimmed(base + '/statistics/rx_bytes')),
+				tx_bytes: as_number(read_trimmed(base + '/statistics/tx_bytes')),
+				rx_dropped: as_number(read_trimmed(base + '/statistics/rx_dropped')),
+				tx_dropped: as_number(read_trimmed(base + '/statistics/tx_dropped'))
+			}
+		});
+	}
+	return out;
+}
+
+function read_service_networks() {
+	const by_name = {};
+	const order = [];
+
+	try {
+		const u = cursor();
+		if (u && u.load('network')) {
+			u.foreach('network', 'interface', function(s) {
+				const name = as_string(s['.name']);
+				if (!name || name == 'loopback')
+					return;
+				by_name[name] = {
+					name: name,
+					proto: as_string(s.proto) ?? 'none',
+					device: as_string(s.device) ?? as_string(s.ifname),
+					up: false,
+					ipv4: [],
+					ipv6: []
+				};
+				push(order, name);
+			});
+		}
+	}
+	catch (e) {}
+
+	for (let name in order) {
+		try {
+			const fd = popen('ubus call network.interface.' + shq(name) + ' status 2>/dev/null', 'r');
+			if (!fd) continue;
+			const raw = fd.read('all') ?? '';
+			const rc = fd.close();
+			if (rc != 0 || !length(trim(raw)))
+				continue;
+			const st = json(raw);
+			if (type(st) != 'object' || st == null)
+				continue;
+			const entry = by_name[name];
+			entry.up = st.up === true;
+			if (as_string(st.proto)) entry.proto = as_string(st.proto);
+			if (as_string(st.l3_device)) entry.device = as_string(st.l3_device);
+			else if (as_string(st.device)) entry.device = as_string(st.device);
+			if (type(st['ipv4-address']) == 'array') {
+				for (let a in st['ipv4-address'])
+					if (a && a.address && a.mask != null)
+						push(entry.ipv4, a.address + '/' + a.mask);
+			}
+			if (type(st['ipv6-address']) == 'array') {
+				for (let a in st['ipv6-address'])
+					if (a && a.address && a.mask != null)
+						push(entry.ipv6, a.address + '/' + a.mask);
+			}
+			if (type(st['ipv6-prefix-assignment']) == 'array') {
+				for (let p in st['ipv6-prefix-assignment']) {
+					const la = p && p['local-address'];
+					if (la && la.address && la.mask != null)
+						push(entry.ipv6, la.address + '/' + la.mask);
+				}
+			}
+		}
+		catch (e) {}
+	}
+
+	const list = [];
+	for (let name in order)
+		push(list, by_name[name]);
+	return list;
+}
+
+function read_offload_flags() {
+	const out = { flow_offloading: false, flow_offloading_hw: false, fullcone: false };
+	try {
+		const u = cursor();
+		if (u && u.load('firewall')) {
+			u.foreach('firewall', 'defaults', function(s) {
+				out.flow_offloading = (s.flow_offloading ?? '0') == '1';
+				out.flow_offloading_hw = (s.flow_offloading_hw ?? '0') == '1';
+				out.fullcone = (s.fullcone ?? '0') == '1';
+				return false;
+			});
+		}
+	}
+	catch (e) {}
+	return out;
+}
+
+const PPE_BIND_PATH = '/sys/kernel/debug/ppe/bind';
+const PPE_ENTRIES_PATH = '/sys/kernel/debug/ppe/entries';
+const PPE_SRAM_DEFAULT = 8192;
+const PPE_SRAM_DUAL_DEFAULT = 16384;
+const PPE_DRAM_DEFAULT = 16384;
+const PPE_ENTRIES_SCAN_CAP = 65536;
+
+const NPU_ROLE_NAMES = [
+	'off', 'supervisor', 'wfo_rx', 'wfo_tx', 'dba', 'tunnel',
+	'm2u', 'sqm', 'tr471', 'dpi', 'sqm_dl', 'tunnel_decap'
+];
+
+const PPE_PORT_NAMES = {
+	'0': 'CDM1 (CPU)',
+	'1': 'GDM1 (LAN)',
+	'2': 'GDM2 (PON)',
+	'3': 'GDM3',
+	'4': 'PPE1',
+	'5': 'CDM2 (CPU)',
+	'6': 'CDM3 (CPU)',
+	'7': 'CDM4 (CPU)',
+	'8': 'PPE2',
+	'9': 'GDM4',
+	'10': 'CDM5 (CPU)',
+	'15': 'DROP'
+};
+
+function parse_hex_int(s) {
+	if (type(s) != 'string') return null;
+	const clean = lc(trim(s));
+	if (!match(clean, /^(0x)?[0-9a-f]+$/)) return null;
+	const digits = replace(clean, /^0x/, '');
+	let val = 0;
+	for (let i = 0; i < length(digits); i++) {
+		const c = ord(digits, i);
+		let d = 0;
+		if (c >= 48 && c <= 57) d = c - 48;
+		else if (c >= 97 && c <= 102) d = c - 87;
+		else return null;
+		val = val * 16 + d;
+	}
+	return val;
+}
+
+function read_uptime_ms() {
+	const raw = read_trimmed('/proc/uptime');
+	if (!raw) return null;
+	const parts = split(raw, /\s+/);
+	if (!length(parts)) return null;
+	const sec = as_number(parts[0]);
+	return (sec != null && sec >= 0) ? int(sec * 1000.0) : null;
+}
+
+function norm_fe(data) {
+	if (type(data) != 'object' || data == null) return null;
+	return {
+		p2_iq_pcnt: as_int(pick(data, ['p2_iq_pcnt'])),
+		total_iq_pcnt: as_int(pick(data, ['total_iq_pcnt'])),
+		gdma2_rx_ok: as_number(pick(data, ['gdma2_rx_ok'])),
+		gdma2_rx_drop: as_number(pick(data, ['gdma2_rx_drop'])),
+		qdma0_free_dscp: as_int(pick(data, ['qdma0_free_dscp'])),
+		qdma1_free_dscp: as_int(pick(data, ['qdma1_free_dscp']))
+	};
+}
+
+function read_ifc_summary() {
+	const r = run_cli(['ifc', 'counters']);
+	if (!r.ok || type(r.data) != 'object' || r.data == null)
+		return { ok: false, error: r.error ?? 'IFC counters unavailable' };
+	const arr = array_of(r.data, ['counters', 'slots', 'records', 'items', 'entries']);
+	if (!arr)
+		return { ok: false, error: 'unexpected IFC counters response' };
+	let active_slots = 0;
+	let total_hits = 0;
+	let total_packets = 0;
+	let total_bytes = 0;
+	for (let c in arr) {
+		if (type(c) != 'object' || c == null) continue;
+		const hits = as_number(pick(c, ['hits'])) ?? 0;
+		const pkts = as_number(pick(c, ['packets', 'pkts'])) ?? 0;
+		const bytes = as_number(pick(c, ['bytes'])) ?? 0;
+		if (hits > 0 || pkts > 0)
+			active_slots++;
+		total_hits += hits;
+		total_packets += pkts;
+		total_bytes += bytes;
+	}
+	return {
+		ok: true,
+		active_slots: active_slots,
+		total_slots: 64,
+		vip_slots: 8,
+		user_slots: 56,
+		total_hits: total_hits,
+		total_packets: total_packets,
+		total_bytes: total_bytes
+	};
+}
+
+function read_npu_state() {
+	const r = run_cli(['npu', 'status']);
+	if (!r.ok || type(r.data) != 'object' || r.data == null)
+		return { summary: null, detail: { ok: false, error: r.error ?? 'NPU status unavailable' } };
+	const arr = array_of(r.data, ['harts', 'npu', 'records', 'items', 'entries']);
+	if (!arr)
+		return { summary: null, detail: { ok: false, error: 'unexpected NPU status response' } };
+
+	let total = 0, online = 0, dba_hart = null, dba_online = false;
+	let total_util = 0.0;
+	const harts = [];
+	for (let h in arr) {
+		if (type(h) != 'object' || h == null) continue;
+		total++;
+		const hart_id = as_int(pick(h, ['hart', 'id', 'index']));
+		const is_on = as_bool(pick(h, ['online', 'up', 'ready'])) === true;
+		const role = as_int(pick(h, ['role']));
+		const role_name = (role != null && role >= 0 && role < length(NPU_ROLE_NAMES))
+			? NPU_ROLE_NAMES[role] : 'unknown';
+		let util_pct = as_number(pick(h, ['util_pct']));
+		if (util_pct == null) {
+			const busy_x10 = as_number(pick(h, ['busy_pct_x10']));
+			util_pct = busy_x10 != null ? (busy_x10 / 10.0) : 0.0;
+		}
+		total_util += util_pct;
+		if (is_on)
+			online++;
+		if (role == 4 && dba_hart == null) {
+			dba_hart = hart_id;
+			dba_online = is_on;
+		}
+		push(harts, {
+			hart: hart_id,
+			online: is_on,
+			clock_on: as_bool(pick(h, ['clock_on', 'clk_on'])) === true,
+			role: role,
+			role_name: role_name,
+			app: as_string(pick(h, ['app'])) ?? '',
+			util_pct: util_pct,
+			faults: as_int(pick(h, ['faults'])) ?? 0
+		});
+	}
+
+	const ready_magic = as_int(pick(r.data, ['ready_magic']));
+	const ready = as_bool(pick(r.data, ['ready'])) ?? (ready_magic != null ? ready_magic != 0 : (online > 0));
+	return {
+		summary: { total: total, online: online, dba_hart: dba_hart, dba_online: dba_online },
+		detail: {
+			ok: true,
+			ready: ready,
+			online: online,
+			total: total,
+			wifi_profile: as_int(pick(r.data, ['wifi_profile'])) ?? 0,
+			firmware_bytes: as_int(pick(r.data, ['firmware_bytes'])) ?? 0,
+			mailbox_timeouts: as_int(pick(r.data, ['mailbox_timeouts'])) ?? 0,
+			total_util_pct: int(total_util * 10.0 + 0.5) / 10.0,
+			harts: harts
+		}
+	};
+}
+
+function strip_vlan_suffix(dev) {
+	if (type(dev) != 'string') return null;
+	const dot = index(dev, '.');
+	return dot > 0 ? substr(dev, 0, dot) : dev;
+}
+
+function uci_list_to_map(v, out) {
+	if (type(v) == 'array') {
+		for (let item in v) {
+			const s = as_string(item);
+			if (s != null) out[s] = true;
+		}
+	}
+	else if (type(v) == 'string') {
+		for (let item in split(trim(v), /\s+/)) {
+			if (length(item)) out[item] = true;
+		}
+	}
+}
+
+function iface_default_route_score(iface) {
+	if (type(iface) != 'object' || iface == null || type(iface.route) != 'array')
+		return 0;
+	let score = 0;
+	for (let r in iface.route) {
+		if (type(r) != 'object' || r == null) continue;
+		const t = as_string(r.target);
+		const m = as_int(r.mask);
+		if (t == '0.0.0.0' && m == 0)
+			return 40;
+		if (t == '::' && m == 0)
+			score = 25;
+	}
+	return score;
+}
+
+function extract_tuple_ip(side) {
+	if (type(side) != 'string') return null;
+	const s = lc(trim(side));
+	if (!length(s)) return null;
+	if (substr(s, 0, 1) == '[') {
+		const rb = index(s, ']');
+		return rb > 1 ? substr(s, 1, rb - 1) : null;
+	}
+	const m4 = match(s, /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(:[0-9]+)?$/);
+	if (m4) return m4[1];
+	return s;
+}
+
+function is_lan_tuple_ip(ip) {
+	if (type(ip) != 'string' || !length(ip)) return false;
+	if (match(ip, /^192\.168\./)) return true;
+	if (match(ip, /^10\./)) return true;
+	if (match(ip, /^172\.(1[6-9]|2[0-9]|3[01])\./)) return true;
+	if (match(ip, /^f[cd][0-9a-f]{2}:/)) return true;
+	return false;
+}
+
+function orig_is_lan_to_nonlan(orig) {
+	if (type(orig) != 'string') return false;
+	const arrow = index(orig, '->');
+	if (arrow <= 0) return false;
+	const src = extract_tuple_ip(substr(orig, 0, arrow));
+	const dst = extract_tuple_ip(substr(orig, arrow + 2));
+	if (!src || !dst) return false;
+	return is_lan_tuple_ip(src) && !is_lan_tuple_ip(dst);
+}
+
+function is_snat_rewrite(orig, new_tuple) {
+	if (!orig || !new_tuple || orig == new_tuple) return false;
+	const oa = index(orig, '->');
+	const na = index(new_tuple, '->');
+	if (oa <= 0 || na <= 0) return false;
+	const o_src = extract_tuple_ip(substr(orig, 0, oa));
+	const n_src = extract_tuple_ip(substr(new_tuple, 0, na));
+	if (!o_src || !n_src) return false;
+	return n_src != o_src;
+}
+
+function orig_is_router_outbound(orig, wan_ip) {
+	if (!orig || !wan_ip) return false;
+	const arrow = index(orig, '->');
+	if (arrow <= 0) return false;
+	const src = extract_tuple_ip(substr(orig, 0, arrow));
+	const dst = extract_tuple_ip(substr(orig, arrow + 2));
+	if (!src || !dst) return false;
+	const wip = lc(wan_ip);
+	return src == wip && dst != wip;
+}
+
+function detect_port_gdm_map() {
+	const map = {};
+	const idx_to_dev = {};
+	const dirs = glob('/sys/class/net/*') ?? [];
+	const all_devs = [];
+
+	for (let base in dirs) {
+		const parts = split(base, '/');
+		const dev = parts[length(parts) - 1];
+		if (!length(dev) || dev == 'lo') continue;
+		push(all_devs, dev);
+		const idx = as_int(read_trimmed(base + '/ifindex'));
+		if (idx != null) idx_to_dev['' + idx] = dev;
+
+		const of_link = readlink(base + '/of_node') ?? readlink(base + '/device/of_node') ?? '';
+		const dev_link = readlink(base) ?? '';
+		const target = lc(of_link + ' ' + dev_link);
+
+		if (dev == 'pon0' || index(target, '1fb60000') >= 0) {
+			map[dev] = { pse_port: 2, gdm: 'GDM2' };
+		}
+		else if (match(target, /ethernet@4([^0-9]|$)/)) {
+			map[dev] = { pse_port: 9, gdm: 'GDM4' };
+		}
+		else if (match(target, /ethernet@3([^0-9]|$)/)) {
+			map[dev] = { pse_port: 3, gdm: 'GDM3' };
+		}
+		else if (match(target, /ethernet@1([^0-9]|$)/) || index(target, 'switch@') >= 0 || dev == 'eth0') {
+			map[dev] = { pse_port: 1, gdm: 'GDM1' };
+		}
+	}
+
+	/* Second pass: resolve DSA / VLAN netdevs via iflink -> parent interface. */
+	for (let pass = 0; pass < 2; pass++) {
+		for (let dev in all_devs) {
+			if (dev in map) continue;
+			const base = '/sys/class/net/' + dev;
+			const iflink = as_int(read_trimmed(base + '/iflink'));
+			const ifindex = as_int(read_trimmed(base + '/ifindex'));
+			if (iflink != null && iflink != ifindex) {
+				const parent = idx_to_dev['' + iflink];
+				if (parent && (parent in map))
+					map[dev] = { pse_port: map[parent].pse_port, gdm: map[parent].gdm };
+				else if (parent == 'eth0')
+					map[dev] = { pse_port: 1, gdm: 'GDM1' };
+			}
+		}
+	}
+
+	return map;
+}
+
+function detect_active_wan_and_lan(gdm_map) {
+	const wan_zone_nets = {};
+	try {
+		const fw = cursor();
+		if (fw && fw.load('firewall')) {
+			fw.foreach('firewall', 'zone', function(s) {
+				if (as_string(s.name) == 'wan')
+					uci_list_to_map(s.network, wan_zone_nets);
+			});
+		}
+	}
+	catch (e) {}
+
+	const uci_iface_dev = {};
+	const uci_iface_proto = {};
+	try {
+		const nw = cursor();
+		if (nw && nw.load('network')) {
+			nw.foreach('network', 'interface', function(s) {
+				const name = as_string(s['.name']);
+				if (!name || name == 'loopback') return;
+				const dev = as_string(s.device) ?? as_string(s.ifname);
+				if (dev != null) uci_iface_dev[name] = dev;
+				const pr = as_string(s.proto);
+				if (pr != null) uci_iface_proto[name] = pr;
+			});
+		}
+	}
+	catch (e) {}
+
+	const ft_devs = {};
+	try {
+		const nft_bin = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : 'nft';
+		const ft_fd = popen(nft_bin + ' list flowtable inet fw4 ft 2>/dev/null', 'r');
+		if (ft_fd) {
+			const ft_txt = ft_fd.read('all') ?? '';
+			ft_fd.close();
+			const dm = match(ft_txt, /devices\s*=\s*\{([^}]*)\}/);
+			if (dm) {
+				for (let tok in split(dm[1], /[,\s]+/)) {
+					const d = replace(trim(tok), /^["']|["']$/g, '');
+					if (length(d)) ft_devs[d] = true;
+				}
+			}
+		}
+	}
+	catch (e) {}
+
+	let best = null;
+	let best_name = null;
+	let best_score = -1000;
+	try {
+		const fd = popen('ubus call network.interface dump 2>/dev/null', 'r');
+		if (fd) {
+			const raw = fd.read('all') ?? '';
+			const rc = fd.close();
+			if (rc == 0 && length(trim(raw))) {
+				const parsed = json(raw);
+				const ifaces = (type(parsed) == 'object' && parsed != null && type(parsed.interface) == 'array')
+					? parsed.interface : [];
+				for (let it in ifaces) {
+					if (type(it) != 'object' || it == null) continue;
+					const name = as_string(it.interface);
+					if (!name || name == 'loopback') continue;
+					const in_wz = (name in wan_zone_nets);
+					const def_score = iface_default_route_score(it);
+					const is_wan_name = (name == 'wan' || name == 'wan6' || index(name, 'wan') == 0);
+					if (!is_wan_name && !in_wz && def_score == 0) continue;
+
+					let score = def_score;
+					if (it.up === true) score += 100;
+					if (in_wz) score += 30;
+					if (name == 'wan') score += 20;
+					else if (name == 'wan6') score += 10;
+					else if (is_wan_name) score += 5;
+
+					const pdev = as_string(it.device) ?? as_string(it.l3_device) ?? uci_iface_dev[name];
+					const pbase = strip_vlan_suffix(pdev);
+					if (pdev != null && ((pdev in gdm_map) || (pbase != null && (pbase in gdm_map))))
+						score += 2;
+					if (pdev == 'br-lan')
+						score -= 20;
+
+					if (score > best_score) {
+						best_score = score;
+						best = it;
+						best_name = name;
+					}
+				}
+			}
+		}
+	}
+	catch (e) {}
+
+	let active_wan = null;
+	if (best != null && best_name != null) {
+		const l3_dev = as_string(best.l3_device) ?? as_string(best.device) ?? uci_iface_dev[best_name];
+		const phys_dev = as_string(best.device) ?? l3_dev;
+		const base_dev = strip_vlan_suffix(phys_dev) ?? phys_dev;
+		const ginfo = (phys_dev != null && (phys_dev in gdm_map)) ? gdm_map[phys_dev]
+			: ((base_dev != null && (base_dev in gdm_map)) ? gdm_map[base_dev] : null);
+
+		let ip = null;
+		if (type(best['ipv4-address']) == 'array' && length(best['ipv4-address']) > 0 &&
+		    type(best['ipv4-address'][0]) == 'object' && best['ipv4-address'][0] != null) {
+			ip = as_string(best['ipv4-address'][0].address);
+		}
+		else if (type(best['ipv6-address']) == 'array' && length(best['ipv6-address']) > 0 &&
+		         type(best['ipv6-address'][0]) == 'object' && best['ipv6-address'][0] != null) {
+			ip = as_string(best['ipv6-address'][0].address);
+		}
+
+		const speed_raw = base_dev ? as_int(read_trimmed('/sys/class/net/' + base_dev + '/speed')) : null;
+		const is_pon = (base_dev == 'pon0') || (ginfo != null && ginfo.pse_port == 2);
+		const in_ft = ((l3_dev != null && (l3_dev in ft_devs)) ||
+		               (phys_dev != null && (phys_dev in ft_devs)) ||
+		               (base_dev != null && (base_dev in ft_devs)));
+
+		active_wan = {
+			interface: best_name,
+			device: phys_dev,
+			l3_device: l3_dev,
+			proto: as_string(best.proto) ?? uci_iface_proto[best_name],
+			up: best.up === true,
+			ip: ip,
+			speed: (speed_raw != null && speed_raw > 0) ? speed_raw : null,
+			is_pon: is_pon,
+			pse_port: ginfo ? ginfo.pse_port : null,
+			gdm: ginfo ? ginfo.gdm : null,
+			in_flowtable: in_ft,
+			in_wan_zone: (best_name in wan_zone_nets),
+			wan_pse_shared: false
+		};
+	}
+	else if ('wan' in uci_iface_dev) {
+		const phys_dev = uci_iface_dev.wan;
+		const base_dev = strip_vlan_suffix(phys_dev) ?? phys_dev;
+		const ginfo = (phys_dev != null && (phys_dev in gdm_map)) ? gdm_map[phys_dev]
+			: ((base_dev != null && (base_dev in gdm_map)) ? gdm_map[base_dev] : null);
+		const speed_raw = base_dev ? as_int(read_trimmed('/sys/class/net/' + base_dev + '/speed')) : null;
+		const is_pon = (base_dev == 'pon0') || (ginfo != null && ginfo.pse_port == 2);
+		const in_ft = ((phys_dev != null && (phys_dev in ft_devs)) ||
+		               (base_dev != null && (base_dev in ft_devs)));
+
+		active_wan = {
+			interface: 'wan',
+			device: phys_dev,
+			l3_device: phys_dev,
+			proto: uci_iface_proto.wan ?? null,
+			up: false,
+			ip: null,
+			speed: (speed_raw != null && speed_raw > 0) ? speed_raw : null,
+			is_pon: is_pon,
+			pse_port: ginfo ? ginfo.pse_port : null,
+			gdm: ginfo ? ginfo.gdm : null,
+			in_flowtable: in_ft,
+			in_wan_zone: ('wan' in wan_zone_nets),
+			wan_pse_shared: false
+		};
+	}
+
+	const wan_base = active_wan ? strip_vlan_suffix(active_wan.device) : null;
+	const lan_devices = [];
+	const brifs = glob('/sys/class/net/br-lan/brif/*') ?? [];
+	for (let bp in brifs) {
+		const parts = split(bp, '/');
+		const dev = parts[length(parts) - 1];
+		if (!length(dev)) continue;
+		if (active_wan && (dev == active_wan.device || dev == active_wan.l3_device || dev == wan_base))
+			continue;
+		push(lan_devices, dev);
+	}
+	sort(lan_devices);
+
+	const lan_pse_set = {};
+	let wan_pse_shared = false;
+	for (let ldev in lan_devices) {
+		const lbase = strip_vlan_suffix(ldev);
+		const linfo = (ldev in gdm_map) ? gdm_map[ldev] : ((lbase != null && (lbase in gdm_map)) ? gdm_map[lbase] : null);
+		if (!linfo) continue;
+		lan_pse_set['' + linfo.pse_port] = linfo.gdm;
+		if (active_wan && active_wan.pse_port != null && linfo.pse_port == active_wan.pse_port) {
+			const l_op = read_trimmed('/sys/class/net/' + ldev + '/operstate');
+			const l_car = read_trimmed('/sys/class/net/' + ldev + '/carrier');
+			if (l_car == '1' || l_op == 'up')
+				wan_pse_shared = true;
+		}
+	}
+	if (active_wan)
+		active_wan.wan_pse_shared = wan_pse_shared;
+
+	return {
+		active_wan: active_wan,
+		lan_devices: lan_devices,
+		lan_pse_set: lan_pse_set
+	};
+}
+
+function parse_ppe_line(line, sram_cap, topo) {
+	const s = trim(line ?? '');
+	if (!length(s)) return null;
+	const hm = match(s, /^([0-9a-fA-F]+)\s+(\S+)\s+(.+)$/);
+	if (!hm) return null;
+	const slot_hex = lc(hm[1]);
+	const slot_num = parse_hex_int(slot_hex);
+	if (slot_num == null) return null;
+	const state = uc(hm[2]);
+
+	const type_parts = [];
+	const kv = {};
+	let seen_kv = false;
+	for (let tok in split(hm[3], /\s+/)) {
+		if (!length(tok)) continue;
+		const eq = index(tok, '=');
+		if (!seen_kv && eq <= 0) {
+			push(type_parts, tok);
+		}
+		else if (eq > 0) {
+			seen_kv = true;
+			kv[substr(tok, 0, eq)] = substr(tok, eq + 1);
+		}
+	}
+
+	const eff_sram_cap = (sram_cap != null && sram_cap > 0) ? sram_cap : PPE_SRAM_DEFAULT;
+	const type_str = length(type_parts) ? join(' ', type_parts) : 'UNKNOWN';
+	const tier = (slot_num < eff_sram_cap) ? 'SRAM' : 'DRAM';
+	const orig = kv.orig ?? null;
+	const is_bound = (state == 'BND');
+
+	let l4 = null;
+	let tunnel_decap = false;
+	let pppoe = false;
+	let vlan_layer = null;
+	let dscp = null;
+	let pse_qos = false;
+	let pse_port = null;
+	let pse_port_name = 'Learning (CPU)';
+	let dir = 'learn';
+	let shaper_id = 0;
+	let channel = null;
+	let qid = null;
+	let dpi = false;
+	let tunnel = false;
+	let new_tuple = null;
+	let nat = false;
+	let etype_out = null;
+	let vlan_out = null;
+
+	if (is_bound) {
+		const ib1 = parse_hex_int(kv.ib1) ?? 0;
+		const ib2 = parse_hex_int(kv.ib2) ?? 0;
+		const data_val = parse_hex_int(kv.data) ?? 0;
+
+		if (type_str == 'IPv4 5T' || type_str == 'IPv6 5T' || type_str == 'DS-LITE')
+			l4 = ((ib1 & 0x40000000) != 0) ? 'UDP' : 'TCP';
+		tunnel_decap = (ib1 & 0x00800000) != 0;
+		pppoe = (ib1 & 0x00400000) != 0;
+		vlan_layer = (ib1 >> 16) & 0xf;
+
+		dscp = (ib2 >> 24) & 0xff;
+		pse_qos = (ib2 & 0x00000200) != 0;
+		pse_port = (ib2 >> 5) & 0xf;
+		const pk = '' + pse_port;
+
+		shaper_id = (data_val >> 16) & 0xff;
+		channel = (data_val >> 11) & 0x1f;
+		qid = (data_val >> 8) & 0x07;
+		dpi = (data_val & 0x00000080) != 0;
+		tunnel = (data_val & 0x00000040) != 0;
+
+		const raw_new = kv.new ?? null;
+		if (raw_new != null && raw_new != '0.0.0.0:0->0.0.0.0:0')
+			new_tuple = raw_new;
+		nat = (new_tuple != null && orig != null && new_tuple != orig);
+		etype_out = kv.etype ?? null;
+		vlan_out = kv.vlan ?? null;
+
+		const wan = (topo && topo.active_wan) ? topo.active_wan : null;
+		const wan_pse = (wan && wan.pse_port != null) ? wan.pse_port : null;
+		const wan_pse_shared = (wan && wan.wan_pse_shared === true);
+		const lan_pse_set = (topo && topo.lan_pse_set) ? topo.lan_pse_set : { '1': 'GDM1' };
+		const is_snat = is_snat_rewrite(orig, new_tuple);
+		const is_lan_out = orig_is_lan_to_nonlan(orig);
+		const is_router_out = orig_is_router_outbound(orig, wan ? wan.ip : null);
+
+		if (wan_pse != null && pse_port == wan_pse) {
+			const wgdm = wan.gdm ?? (PPE_PORT_NAMES[pk] ?? ('PORT ' + pse_port));
+			if (!wan_pse_shared || is_snat || is_lan_out || is_router_out) {
+				dir = 'up';
+				pse_port_name = wgdm + ' (WAN · ' + wan.device + ')';
+			}
+			else if (pk in lan_pse_set) {
+				dir = 'down';
+				pse_port_name = lan_pse_set[pk] + ' (LAN)';
+			}
+			else {
+				dir = 'up';
+				pse_port_name = wgdm + ' (WAN · ' + wan.device + ')';
+			}
+		}
+		else if (pk in lan_pse_set) {
+			dir = 'down';
+			pse_port_name = lan_pse_set[pk] + ' (LAN)';
+		}
+		else if (pse_port == 2) {
+			dir = 'up';
+			pse_port_name = 'GDM2 (PON)';
+		}
+		else {
+			dir = 'other';
+			pse_port_name = PPE_PORT_NAMES[pk] ?? ('PORT ' + pse_port);
+		}
+	}
+
+	return {
+		slot: slot_hex,
+		slot_num: slot_num,
+		tier: tier,
+		state: state,
+		type: type_str,
+		l4: l4,
+		orig: orig,
+		new_tuple: new_tuple,
+		nat: nat,
+		eth: kv.eth ?? null,
+		etype: etype_out,
+		vlan: vlan_out,
+		packets: as_number(kv.packets) ?? 0,
+		bytes: as_number(kv.bytes) ?? 0,
+		dir: dir,
+		pse_port: pse_port,
+		pse_port_name: pse_port_name,
+		pse_qos: pse_qos,
+		dscp: dscp,
+		shaper_id: shaper_id,
+		channel: channel,
+		qid: qid,
+		pppoe: pppoe,
+		dpi: dpi,
+		tunnel: tunnel,
+		tunnel_decap: tunnel_decap,
+		vlan_layer: vlan_layer
+	};
+}
+
+function new_ppe_dir_bucket() {
+	return { flows: 0, packets: 0, bytes: 0, ipv4: 0, ipv6: 0, l2b: 0, other: 0 };
+}
+
+function read_ppe_paths(ppe_data, topo, ppe2_hint) {
+	const is_dual_ppe = (ppe_data && ppe_data.ppe2_present != null)
+		? (ppe_data.ppe2_present === true)
+		: (ppe2_hint === true);
+	const default_sram = is_dual_ppe ? PPE_SRAM_DUAL_DEFAULT : PPE_SRAM_DEFAULT;
+	const sram_cap = (ppe_data && ppe_data.sram_entries != null && ppe_data.sram_entries > 0)
+		? int(ppe_data.sram_entries) : default_sram;
+	const dram_cap = (ppe_data && ppe_data.dram_entries != null && ppe_data.dram_entries >= 0)
+		? int(ppe_data.dram_entries) : PPE_DRAM_DEFAULT;
+	const total_cap = (ppe_data && ppe_data.total_entries != null && ppe_data.total_entries > 0)
+		? int(ppe_data.total_entries) : (sram_cap + dram_cap);
+
+	const out = {
+		available: false,
+		bind_total: 0,
+		all_total: 0,
+		sram_bound: 0,
+		dram_bound: 0,
+		sram_capacity: sram_cap,
+		dram_capacity: dram_cap,
+		total_capacity: total_cap,
+		upstream: new_ppe_dir_bucket(),
+		downstream: new_ppe_dir_bucket(),
+		other_dir: new_ppe_dir_bucket(),
+		protocols: { ipv4: 0, ipv6: 0, l2b: 0, pppoe: 0, dslite: 0, '6rd': 0, tunnel: 0, dpi: 0, nat: 0 },
+		queues: {}
+	};
+
+	let fp = null;
+	try {
+		fp = open(PPE_BIND_PATH, 'r');
+		if (fp) {
+			out.available = true;
+			let line = null;
+			while ((line = fp.read('line')) != null && length(line) > 0) {
+				const e = parse_ppe_line(line, sram_cap, topo);
+				if (!e || e.state != 'BND') continue;
+				out.bind_total++;
+				if (e.tier == 'SRAM') out.sram_bound++;
+				else out.dram_bound++;
+
+				const bucket = (e.dir == 'up') ? out.upstream
+					: ((e.dir == 'down') ? out.downstream : out.other_dir);
+				bucket.flows++;
+				bucket.packets += e.packets;
+				bucket.bytes += e.bytes;
+
+				if (index(e.type, 'IPv4') == 0) {
+					bucket.ipv4++;
+					out.protocols.ipv4++;
+				}
+				else if (index(e.type, 'IPv6') == 0) {
+					bucket.ipv6++;
+					out.protocols.ipv6++;
+				}
+				else if (e.type == 'L2B') {
+					bucket.l2b++;
+					out.protocols.l2b++;
+				}
+				else if (e.type == 'DS-LITE') {
+					bucket.other++;
+					out.protocols.dslite++;
+				}
+				else if (e.type == '6RD') {
+					bucket.other++;
+					out.protocols['6rd']++;
+				}
+				else {
+					bucket.other++;
+				}
+
+				if (e.pppoe) out.protocols.pppoe++;
+				if (e.tunnel || e.tunnel_decap) out.protocols.tunnel++;
+				if (e.dpi) out.protocols.dpi++;
+				if (e.nat) out.protocols.nat++;
+
+				if (e.qid != null) {
+					const qk = '' + e.qid;
+					if (!(qk in out.queues))
+						out.queues[qk] = { qid: e.qid, flows: 0, packets: 0, bytes: 0 };
+					out.queues[qk].flows++;
+					out.queues[qk].packets += e.packets;
+					out.queues[qk].bytes += e.bytes;
+				}
+			}
+			fp.close();
+			fp = null;
+		}
+	}
+	catch (e) {
+		try { if (fp) fp.close(); } catch (e2) {}
+		fp = null;
+	}
+
+	try {
+		fp = open(PPE_ENTRIES_PATH, 'r');
+		if (fp) {
+			out.available = true;
+			let line = null;
+			let count = 0;
+			while (count < PPE_ENTRIES_SCAN_CAP && (line = fp.read('line')) != null && length(line) > 0) {
+				if (length(trim(line)) > 0)
+					count++;
+			}
+			fp.close();
+			fp = null;
+			out.all_total = count;
+		}
+	}
+	catch (e) {
+		try { if (fp) fp.close(); } catch (e2) {}
+	}
+
+	return out;
+}
+
 function overview() {
+	const gdm_map = detect_port_gdm_map();
+	const topo = detect_active_wan_and_lan(gdm_map);
+	const ports = read_net_ports();
+	for (let p in ports) {
+		const gi = gdm_map[p.device];
+		if (gi) {
+			p.gdm = gi.gdm;
+			p.pse_port = gi.pse_port;
+		}
+	}
+
 	const res = {
 		cli: cli_path(),
-		has_xpon: access('/sys/class/net/pon0', 'r') ? true : false
+		has_xpon: access('/sys/class/net/pon0', 'r') ? true : false,
+		uptime_ms: read_uptime_ms(),
+		ports: ports,
+		active_wan: topo.active_wan,
+		lan_devices: topo.lan_devices,
+		networks: read_service_networks(),
+		eip93: read_eip93(),
+		board: read_board_factory(),
+		release: read_release_desc(),
+		firewall: read_offload_flags()
 	};
 
 	if (!res.cli) {
@@ -518,9 +1607,22 @@ function overview() {
 	res.auth = wrap_run(['xpon', 'auth'], norm_auth);
 	res.tconts = wrap_run(['xpon', 'tconts'], norm_tconts);
 	res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);
+	res.fe_status = wrap_run(['fe', 'status'], norm_fe);
+	res.ifc_summary = read_ifc_summary();
+	const ppe_data = res.ppe.ok ? res.ppe.data : null;
+	const ppe2_hint = (ppe_data && ppe_data.ppe2_present != null)
+		? (ppe_data.ppe2_present === true)
+		: ((res.caps.ok && res.caps.data && res.caps.data.ppe2 != null) ? (res.caps.data.ppe2 === true) : true);
+	res.ppe_paths = read_ppe_paths(ppe_data, topo, ppe2_hint);
 	res.recovery = read_recovery();
 	res.oamd = read_oamd_cfg();
 	res.omci = read_omci_info();
+	if (res.caps.ok && res.caps.data && (res.caps.data.harts ?? 0) > 0) {
+		const npu = read_npu_state();
+		if (npu.summary != null)
+			res.npu_summary = npu.summary;
+		res.npu_detail = npu.detail;
+	}
 
 	return res;
 }
@@ -635,6 +1737,8 @@ function set_oamd(req) {
 	const oui_compact = replace(lc(oui_raw), /[:-]/g, '');
 	const loid_pad = '' + (a.loid_pad ?? 'right');
 	const equipment_id = trim('' + (a.equipment_id ?? ''));
+	const has_enabled = (a.enabled !== undefined && a.enabled !== null && '' + a.enabled !== '');
+	const enabled = has_enabled ? ((as_int(a.enabled) ?? 0) != 0) : null;
 
 	if (!match(oui_compact, /^[0-9a-f]{6}$/))
 		return { ok: false, error: 'OUI must be 6 hex digits (e.g. 111111 or bc:61:4e)' };
@@ -646,118 +1750,671 @@ function set_oamd(req) {
 	try {
 		const u = cursor();
 		u.load('airoha-oamd');
+		if (enabled !== null)
+			u.set('airoha-oamd', 'main', 'enabled', enabled ? '1' : '0');
 		u.set('airoha-oamd', 'main', 'ctc_oui', oui_compact);
 		u.set('airoha-oamd', 'main', 'loid_pad', loid_pad);
 		u.set('airoha-oamd', 'main', 'equipment_id', equipment_id);
 		u.commit('airoha-oamd');
-		return { ok: true, oui: oui_compact, loid_pad: loid_pad, equipment_id: equipment_id };
+		const out = { ok: true, oui: oui_compact, loid_pad: loid_pad, equipment_id: equipment_id };
+		if (enabled !== null)
+			out.enabled = enabled;
+		return out;
 	}
 	catch (e) {
 		return { ok: false, error: 'failed to update airoha-oamd configuration' };
 	}
 }
 
-const VENDOR_PROFILES = ['auto', 'huawei', 'zte', 'nokia', 'bell', 'generic'];
-const EIP93_SYS_DIR = '/sys/bus/platform/devices/1fb70000.crypto';
+const MAX_BACKUP_BYTES = 64 * 1024 * 1024;
+const BACKUP_CHUNK_SIZE = 65536;
+const OMCID_PATHS = [
+	'/usr/sbin/airoha-omcid',
+	'/usr/bin/airoha-omcid',
+	'/sbin/airoha-omcid'
+];
 
-function read_trimmed(path) {
+function read_slice(path, offset, want) {
+	if (!path || offset == null || offset < 0 || want == null || want <= 0)
+		return null;
+	let f = null;
 	try {
-		const raw = readfile(path);
-		return raw == null ? null : trim(raw);
+		f = open(path, 'r');
+		if (!f)
+			return null;
+		if (offset > 0 && !f.seek(offset, 0)) {
+			f.close();
+			return null;
+		}
+		let buf = '';
+		let rem = want;
+		while (rem > 0) {
+			const chunk = f.read(rem);
+			if (chunk == null || length(chunk) == 0)
+				break;
+			buf += chunk;
+			rem -= length(chunk);
+		}
+		f.close();
+		return length(buf) > 0 ? buf : null;
+	}
+	catch (e) {
+		try { if (f) f.close(); } catch (e2) {}
+		return null;
+	}
+}
+
+function is_all_pad(buf) {
+	if (!buf || length(buf) == 0) return true;
+	let all_ff = true, all_00 = true;
+	for (let i = 0; i < length(buf); i++) {
+		const b = ord(buf, i);
+		if (b != 0xff) all_ff = false;
+		if (b != 0x00) all_00 = false;
+		if (!all_ff && !all_00) return false;
+	}
+	return true;
+}
+
+function trim_pad_ascii(buf) {
+	if (!buf) return '';
+	let end = length(buf);
+	for (let i = 0; i < length(buf); i++) {
+		const b = ord(buf, i);
+		if (b == 0x00 || b == 0xff) {
+			end = i;
+			break;
+		}
+	}
+	return trim(substr(buf, 0, end));
+}
+
+function bytes_to_hex(buf) {
+	let s = '';
+	for (let i = 0; i < length(buf); i++)
+		s += sprintf('%02x', ord(buf, i));
+	return s;
+}
+
+function is_printable_alnum(b) {
+	return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+function hex_to_fsan(hex16) {
+	if (type(hex16) != 'string') return null;
+	const clean = lc(trim(hex16));
+	if (!match(clean, /^[0-9a-f]{16}$/)) return null;
+	let vendor = '';
+	for (let i = 0; i < 4; i++) {
+		const b = parse_hex_int(substr(clean, i * 2, 2));
+		if (b == null || b < 0x20 || b > 0x7e)
+			return null;
+		vendor += chr(b);
+	}
+	if (!match(vendor, /^[A-Za-z0-9]{4}$/))
+		return null;
+	return vendor + uc(substr(clean, 8, 8));
+}
+
+function sn_to_hex16(raw) {
+	if (type(raw) != 'string') return null;
+	const s = trim(raw);
+	if (match(s, /^[0-9a-fA-F]{16}$/))
+		return lc(s);
+	if (match(s, /^[A-Za-z0-9]{4}[0-9a-fA-F]{8}$/)) {
+		let prefix = '';
+		for (let i = 0; i < 4; i++)
+			prefix += sprintf('%02x', ord(s, i));
+		return prefix + lc(substr(s, 4, 8));
+	}
+	return null;
+}
+
+function decode_factory_sn(buf, encoding) {
+	if (!buf || is_all_pad(buf)) return null;
+	const enc = lc(trim('' + (encoding ?? '')));
+	if (enc == 'pon-binary8' || (enc == '' && length(buf) == 8)) {
+		if (length(buf) < 8) return null;
+		const hex16 = bytes_to_hex(substr(buf, 0, 8));
+		if (hex16 == '0000000000000000' || hex16 == 'ffffffffffffffff')
+			return null;
+		const fsan = hex_to_fsan(hex16);
+		return {
+			pon_sn: fsan,
+			pon_sn_hex: hex16,
+			vendor_id: fsan ? substr(fsan, 0, 4) : null
+		};
+	}
+	const txt = trim_pad_ascii(buf);
+	if (!length(txt)) return null;
+	const hex16 = sn_to_hex16(txt);
+	if (!hex16 || hex16 == '0000000000000000' || hex16 == 'ffffffffffffffff')
+		return null;
+	const fsan = hex_to_fsan(hex16) ?? (match(txt, /^[A-Za-z0-9]{4}[0-9a-fA-F]{8}$/) ? (substr(txt, 0, 4) + uc(substr(txt, 4, 8))) : null);
+	return {
+		pon_sn: fsan,
+		pon_sn_hex: hex16,
+		vendor_id: fsan ? substr(fsan, 0, 4) : null
+	};
+}
+
+function decode_factory_mac(buf, encoding) {
+	if (!buf || is_all_pad(buf)) return null;
+	const enc = lc(trim('' + (encoding ?? '')));
+	if (enc == 'mac-binary6' || (enc == '' && length(buf) == 6)) {
+		if (length(buf) < 6) return null;
+		return normalize_mac(bytes_to_hex(substr(buf, 0, 6)));
+	}
+	return normalize_mac(trim_pad_ascii(buf));
+}
+
+function read_board_json() {
+	try {
+		const raw = readfile('/etc/board.json');
+		if (!raw) return null;
+		const b = json(raw);
+		return (type(b) == 'object' && b != null) ? b : null;
 	}
 	catch (e) {
 		return null;
 	}
 }
 
-function read_board_factory() {
-	const out = { model: null, board_name: null, macs: {} };
-	try {
-		const raw = readfile('/etc/board.json');
-		if (!raw)
-			return { ok: false, error: '/etc/board.json unavailable' };
-		const b = json(raw);
-		if (type(b) != 'object' || b == null)
-			return { ok: false, error: 'invalid /etc/board.json' };
-		if (type(b.model) == 'object' && b.model != null) {
-			out.model = as_string(b.model.name);
-			out.board_name = as_string(b.model.id);
-		}
-		if (type(b.network) == 'object' && b.network != null) {
-			for (let k, v in b.network) {
-				if (type(v) == 'object' && v != null && v.macaddr)
-					out.macs[k] = as_string(v.macaddr);
+function read_chipset(caps) {
+	const raw = readfile('/proc/device-tree/compatible');
+	if (raw != null && length(raw) > 0) {
+		let cur = '';
+		const parts = [];
+		for (let i = 0; i < length(raw); i++) {
+			const b = ord(raw, i);
+			if (b == 0) {
+				if (length(cur)) push(parts, lc(cur));
+				cur = '';
+			}
+			else {
+				cur += chr(b);
 			}
 		}
-		return { ok: true, data: out };
-	}
-	catch (e) {
-		return { ok: false, error: 'failed to read /etc/board.json' };
-	}
-}
-
-function read_thermals() {
-	const out = [];
-	const zones = glob('/sys/class/thermal/thermal_zone*') ?? [];
-	for (let z in zones) {
-		const parts = split(z, '/');
-		const name = parts[length(parts) - 1];
-		const ty = read_trimmed(z + '/type');
-		const raw_t = read_trimmed(z + '/temp');
-		const t_num = as_number(raw_t);
-		push(out, {
-			zone: name,
-			type: ty,
-			temp_c: t_num != null ? t_num / 1000 : null
-		});
-	}
-	return out;
-}
-
-function read_hwmon() {
-	const out = [];
-	const dirs = glob('/sys/class/hwmon/hwmon*') ?? [];
-	for (let d in dirs) {
-		const chip = read_trimmed(d + '/name') ?? 'hwmon';
-		for (let pat in ['/temp*_input', '/in*_input', '/curr*_input']) {
-			const files = glob(d + pat) ?? [];
-			for (let f in files) {
-				const parts = split(f, '/');
-				const fname = parts[length(parts) - 1];
-				const prefix = replace(fname, /_input$/, '');
-				const label = read_trimmed(d + '/' + prefix + '_label') ?? prefix;
-				const raw_v = as_number(read_trimmed(f));
-				if (raw_v == null)
-					continue;
-				let val = raw_v, unit = '';
-				if (substr(prefix, 0, 4) == 'temp') { val = raw_v / 1000; unit = '°C'; }
-				else if (substr(prefix, 0, 2) == 'in') { val = raw_v / 1000; unit = 'V'; }
-				else if (substr(prefix, 0, 4) == 'curr') { val = raw_v; unit = 'mA'; }
-				push(out, { chip: chip, label: label, value: val, unit: unit });
-			}
+		if (length(cur)) push(parts, lc(cur));
+		for (let p in parts) {
+			if (index(p, 'an7581') >= 0 || index(p, 'en7581') >= 0) return 'Airoha AN7581';
+			if (index(p, 'an7583') >= 0 || index(p, 'en7583') >= 0) return 'Airoha AN7583';
+			if (index(p, 'an7552') >= 0) return 'Airoha AN7552';
+			if (index(p, 'en7523') >= 0) return 'Airoha EN7523';
 		}
 	}
-	return out;
+	if (caps && caps.chip)
+		return caps.chip + (caps.revision != null ? (' rev ' + caps.revision) : '');
+	return 'Airoha AN7581';
 }
 
-function read_eip93() {
-	if (!access(EIP93_SYS_DIR, 'r'))
-		return { ok: false, error: 'EIP-93 sysfs node not present' };
-	const kat_raw = read_trimmed(EIP93_SYS_DIR + '/kat_passed');
+function read_board_meta(board, caps) {
+	const model_obj = (board && type(board.model) == 'object' && board.model != null) ? board.model : null;
 	return {
-		ok: true,
-		data: {
-			path: EIP93_SYS_DIR,
-			kat_passed: kat_raw != null ? as_bool(kat_raw) : null,
-			ops_enc: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_enc')),
-			ops_dec: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_dec')),
-			timeouts: as_number(read_trimmed(EIP93_SYS_DIR + '/timeouts'))
-		}
+		model: as_string(model_obj?.name) ?? read_trimmed('/tmp/sysinfo/model'),
+		id: as_string(model_obj?.id) ?? read_trimmed('/tmp/sysinfo/board_name'),
+		chipset: read_chipset(caps),
+		firmware_version: read_release_desc(),
+		kernel_version: read_trimmed('/proc/sys/kernel/osrelease')
 	};
 }
 
+function match_ubi_factory(target_name) {
+	const want = lc(trim(target_name || 'factory'));
+	const nvdevs = glob('/sys/bus/nvmem/devices/ubi*') ?? [];
+	for (let dir in nvdevs) {
+		const segs = split(dir, '/');
+		const dev = segs[length(segs) - 1];
+		const of_name = lc(read_trimmed(dir + '/of_node/name') ?? '');
+		const ubi_name = lc(read_trimmed('/sys/class/ubi/' + dev + '/name') ?? '');
+		if (of_name == 'ubi-volume-factory' || of_name == 'ubi-volume-' + want || ubi_name == want || ubi_name == 'factory') {
+			const nvmem = dir + '/nvmem';
+			const devnode = '/dev/' + dev;
+			/* Prefer /dev/ubiX_Y over sysfs nvmem so static UBI volumes stop cleanly at data_bytes. */
+			const path = access(devnode, 'r') ? devnode : (access(nvmem, 'r') ? nvmem : null);
+			if (path) {
+				const ubi_bytes = as_int(read_trimmed('/sys/class/ubi/' + dev + '/data_bytes'));
+				return { path: path, label: dev, storage_type: 'ubi', detected_size: ubi_bytes };
+			}
+		}
+	}
+	const ubis = glob('/sys/class/ubi/ubi*_*') ?? [];
+	for (let dir in ubis) {
+		const segs = split(dir, '/');
+		const dev = segs[length(segs) - 1];
+		const ubi_name = lc(read_trimmed(dir + '/name') ?? '');
+		if (ubi_name == want || ubi_name == 'factory') {
+			const devnode = '/dev/' + dev;
+			if (access(devnode, 'r')) {
+				const ubi_bytes = as_int(read_trimmed(dir + '/data_bytes'));
+				return { path: devnode, label: dev, storage_type: 'ubi', detected_size: ubi_bytes };
+			}
+		}
+	}
+	return null;
+}
+
+function match_mtd_factory(target_name) {
+	const want = lc(trim(target_name || 'factory'));
+	const mtd_txt = readfile('/proc/mtd');
+	if (!mtd_txt) return null;
+	let fallback = null;
+	for (let line in split(mtd_txt, /\r?\n/)) {
+		const m = match(trim(line), /^(mtd[0-9]+):\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+"([^"]+)"$/);
+		if (!m) continue;
+		const name = lc(m[4]);
+		if (name == want || name == 'factory') {
+			const mtd = m[1];
+			const ro = '/dev/' + mtd + 'ro';
+			const rw = '/dev/' + mtd;
+			const path = access(ro, 'r') ? ro : (access(rw, 'r') ? rw : null);
+			if (path) {
+				const rec = {
+					path: path,
+					label: access(ro, 'r') ? (mtd + 'ro') : mtd,
+					storage_type: 'mtd',
+					detected_size: parse_hex_int(m[2])
+				};
+				if (name == want) return rec;
+				if (!fallback) fallback = rec;
+			}
+		}
+	}
+	return fallback;
+}
+
+function resolve_factory_source(board) {
+	const pon_fac = (board && type(board.pon_data) == 'object' && board.pon_data != null &&
+		type(board.pon_data.factory) == 'object' && board.pon_data.factory != null)
+		? board.pon_data.factory : null;
+	const id_targets = (board && type(board.identity) == 'object' && board.identity != null &&
+		type(board.identity.targets) == 'object' && board.identity.targets != null)
+		? board.identity.targets : null;
+	const fac_target = (id_targets && type(id_targets.factory) == 'object' && id_targets.factory != null)
+		? id_targets.factory : null;
+	const fields = (fac_target && type(fac_target.fields) == 'object' && fac_target.fields != null)
+		? fac_target.fields : null;
+	const declared_type = lc(as_string(pon_fac?.type) ?? as_string(fac_target?.type) ?? '');
+	const target_name = as_string(pon_fac?.name) ?? as_string(fac_target?.name) ?? as_string(fac_target?.volume) ?? 'factory';
+	const declared_size = as_int(pon_fac?.size);
+
+	let found = null;
+	if (declared_type == 'ubi')
+		found = match_ubi_factory(target_name);
+	else if (declared_type == 'mtd')
+		found = match_mtd_factory(target_name);
+
+	if (!found)
+		found = match_ubi_factory(target_name) ?? match_mtd_factory(target_name);
+
+	if (!found && access('/sys/bus/nvmem/devices/factory/nvmem', 'r')) {
+		found = {
+			path: '/sys/bus/nvmem/devices/factory/nvmem',
+			label: 'nvmem:factory',
+			storage_type: declared_type || 'nvmem',
+			detected_size: null
+		};
+	}
+
+	if (!found) {
+		return {
+			available: false,
+			path: null,
+			label: null,
+			storage_type: length(declared_type) ? declared_type : null,
+			size_bytes: declared_size,
+			fields: fields
+		};
+	}
+
+	let sz = (declared_size != null && declared_size > 0) ? declared_size : found.detected_size;
+	if (sz == null || sz <= 0) {
+		try {
+			const st = stat(found.path);
+			if (st && st.size > 0) sz = st.size;
+		}
+		catch (e) {}
+	}
+
+	return {
+		available: true,
+		path: found.path,
+		label: found.label,
+		storage_type: found.storage_type,
+		size_bytes: sz,
+		fields: fields
+	};
+}
+
+function has_ctrl_char(s) {
+	if (type(s) != 'string') return false;
+	for (let i = 0; i < length(s); i++) {
+		const c = ord(s, i);
+		if (c < 32 || c == 127)
+			return true;
+	}
+	return false;
+}
+
+function parse_factory_kv(buf) {
+	/* Strictly allowlisted safe fields; passwords/PSKs are NEVER parsed or stored. */
+	const SAFE_MAP = {
+		'fsan': 'fsan',
+		'wan_mac': 'wan_mac',
+		'lan_mac': 'lan_mac',
+		'serial_number': 'chassis_serial',
+		'clei_code': 'clei_code',
+		'manufacturer': 'manufacturer'
+	};
+	const out = {};
+	if (!buf || length(buf) == 0)
+		return out;
+
+	let cut = length(buf);
+	for (let i = 0; i < length(buf); i++) {
+		const b = ord(buf, i);
+		if (b == 0x00 || b == 0xff) {
+			cut = i;
+			break;
+		}
+	}
+	if (cut <= 0) return out;
+	const text = substr(buf, 0, cut);
+	for (let raw in split(text, /\r?\n/)) {
+		const line = trim(raw);
+		if (!length(line) || substr(line, 0, 1) == '#')
+			continue;
+		const eq = index(line, '=');
+		if (eq <= 0)
+			continue;
+		const key = lc(trim(substr(line, 0, eq)));
+		if (!(key in SAFE_MAP))
+			continue;
+		const val = trim(substr(line, eq + 1));
+		if (!length(val) || has_ctrl_char(val))
+			continue;
+		out[SAFE_MAP[key]] = val;
+	}
+	return out;
+}
+
+function probe_bosa_header(path, total_size) {
+	const BOSA_OFFSET = 0x12000;
+	const BOSA_LEN = 256;
+	if (!path || (total_size != null && total_size > 0 && total_size < BOSA_OFFSET + 16))
+		return null;
+	const buf = read_slice(path, BOSA_OFFSET, BOSA_LEN);
+	if (!buf || is_all_pad(buf))
+		return null;
+
+	/* Collect clean ASCII tokens (len >= 4) from the calibration header block. */
+	const tokens = [];
+	const seen = {};
+	let cur = '';
+	for (let i = 0; i < length(buf); i++) {
+		const b = ord(buf, i);
+		if (is_printable_alnum(b) || b == 45 || b == 95) {
+			cur += chr(b);
+		}
+		else {
+			if (length(cur) >= 4 && !(cur in seen)) {
+				seen[cur] = true;
+				push(tokens, cur);
+			}
+			cur = '';
+		}
+	}
+	if (length(cur) >= 4 && !(cur in seen)) {
+		seen[cur] = true;
+		push(tokens, cur);
+	}
+
+	const preferred = [];
+	for (let tok in tokens) {
+		const u = uc(tok);
+		if (match(u, /^(ECONET|AIROHA|EN75[0-9][0-9]|AN75[0-9][0-9]|MT75[0-9][0-9]|GN25L[A-Z0-9_]*)$/))
+			push(preferred, u);
+	}
+	if (length(preferred) > 0) {
+		const cap = length(preferred) > 3 ? 3 : length(preferred);
+		const picked = [];
+		for (let i = 0; i < cap; i++)
+			push(picked, preferred[i]);
+		return join(' / ', picked);
+	}
+	if (length(tokens) > 0)
+		return tokens[0];
+	return null;
+}
+
+function run_omcid_identity_crosscheck() {
+	let bin = null;
+	for (let p in OMCID_PATHS) {
+		if (access(p, 'x')) {
+			bin = p;
+			break;
+		}
+	}
+	if (!bin) return null;
+	try {
+		const fd = popen(shq(bin) + ' identity show --json 2>/dev/null', 'r');
+		if (!fd) return null;
+		const out = fd.read('all') ?? '';
+		const rc = fd.close();
+		if (rc != 0 || !length(trim(out)))
+			return null;
+		const data = json(out);
+		if (type(data) != 'object' || data == null)
+			return null;
+		/* Strip any secret keys defensively */
+		const safe = {};
+		for (let k, v in data) {
+			if (!match(lc(k), /(password|passwd|psk|secret|reg_id)/))
+				safe[k] = v;
+		}
+		return safe;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function read_factory_identity(board) {
+	const src = resolve_factory_source(board);
+	const fac = {
+		available: src.available,
+		read_only: true,
+		source: src.available ? 'factory' : 'unavailable',
+		device_path_label: src.label,
+		storage_type: src.storage_type,
+		size_bytes: src.size_bytes,
+		pon_sn: null,
+		pon_sn_hex: null,
+		vendor_id: null,
+		pon_mac: null,
+		lan_base_mac: null,
+		chassis_serial: null,
+		clei_code: null,
+		manufacturer: null,
+		bosa_header: null
+	};
+
+	if (src.available && src.path) {
+		/* 1. Declared offsets from board.identity.targets.factory.fields */
+		if (src.fields) {
+			const sn_f = src.fields.pon_sn;
+			if (type(sn_f) == 'object' && sn_f != null) {
+				const off = as_int(sn_f.offset);
+				const sz = as_int(sn_f.size);
+				if (off != null && sz != null && sz > 0 && sz <= 64) {
+					const raw = read_slice(src.path, off, sz);
+					const dec = decode_factory_sn(raw, sn_f.encoding);
+					if (dec) {
+						fac.pon_sn = dec.pon_sn;
+						fac.pon_sn_hex = dec.pon_sn_hex;
+						fac.vendor_id = dec.vendor_id;
+					}
+				}
+			}
+			const pm_f = src.fields.pon_mac;
+			if (type(pm_f) == 'object' && pm_f != null) {
+				const off = as_int(pm_f.offset);
+				const sz = as_int(pm_f.size);
+				if (off != null && sz != null && sz > 0 && sz <= 64)
+					fac.pon_mac = decode_factory_mac(read_slice(src.path, off, sz), pm_f.encoding);
+			}
+			const lm_f = src.fields.lan_base_mac;
+			if (type(lm_f) == 'object' && lm_f != null) {
+				const off = as_int(lm_f.offset);
+				const sz = as_int(lm_f.size);
+				if (off != null && sz != null && sz > 0 && sz <= 64)
+					fac.lan_base_mac = decode_factory_mac(read_slice(src.path, off, sz), lm_f.encoding);
+			}
+		}
+
+		/* 2. Key=value header in the first 4096 bytes (strict allowlist; no passwords!) */
+		const hdr_len = (src.size_bytes != null && src.size_bytes > 0 && src.size_bytes < 4096) ? src.size_bytes : 4096;
+		const kv = parse_factory_kv(read_slice(src.path, 0, hdr_len));
+		if (kv.fsan && !fac.pon_sn_hex) {
+			const h = sn_to_hex16(kv.fsan);
+			if (h && h != '0000000000000000' && h != 'ffffffffffffffff') {
+				fac.pon_sn_hex = h;
+				fac.pon_sn = hex_to_fsan(h) ?? (match(kv.fsan, /^[A-Za-z0-9]{4}[0-9a-fA-F]{8}$/) ? (substr(kv.fsan, 0, 4) + uc(substr(kv.fsan, 4, 8))) : null);
+				if (fac.pon_sn) fac.vendor_id = substr(fac.pon_sn, 0, 4);
+			}
+		}
+		if (kv.wan_mac && !fac.pon_mac)
+			fac.pon_mac = normalize_mac(kv.wan_mac);
+		if (kv.lan_mac && !fac.lan_base_mac)
+			fac.lan_base_mac = normalize_mac(kv.lan_mac);
+		if (kv.chassis_serial)
+			fac.chassis_serial = kv.chassis_serial;
+		if (kv.clei_code)
+			fac.clei_code = kv.clei_code;
+		if (kv.manufacturer)
+			fac.manufacturer = kv.manufacturer;
+
+		/* 3. BOSA calibration header signature at offset 0x12000 */
+		fac.bosa_header = probe_bosa_header(src.path, src.size_bytes);
+	}
+
+	/* 4. Secondary cross-check via airoha-omcid identity show --json (never fatal) */
+	const cross = run_omcid_identity_crosscheck();
+	if (cross) {
+		if (!fac.pon_sn_hex && as_string(cross.serial_hex)) {
+			const h = sn_to_hex16(as_string(cross.serial_hex));
+			if (h && h != '0000000000000000') {
+				fac.pon_sn_hex = h;
+				fac.pon_sn = hex_to_fsan(h);
+				if (fac.pon_sn && !fac.vendor_id) fac.vendor_id = substr(fac.pon_sn, 0, 4);
+			}
+		}
+		if (!fac.vendor_id && as_string(cross.vendor_id) && match(as_string(cross.vendor_id), /^[A-Za-z0-9]{4}$/))
+			fac.vendor_id = as_string(cross.vendor_id);
+		if (!fac.pon_mac && as_string(cross.mac))
+			fac.pon_mac = normalize_mac(as_string(cross.mac));
+		if (!fac.bosa_header && as_string(cross.bosa_vendor))
+			fac.bosa_header = as_string(cross.bosa_vendor);
+	}
+
+	/* 5. Fallback board.json network.lan.macaddr if factory offset didn't provide lan_base_mac */
+	if (!fac.lan_base_mac && board && type(board.network) == 'object' && board.network != null &&
+	    type(board.network.lan) == 'object' && board.network.lan != null) {
+		fac.lan_base_mac = normalize_mac(as_string(board.network.lan.macaddr));
+	}
+
+	return fac;
+}
+
+function read_daemon_status(path) {
+	try {
+		const raw = readfile(path);
+		if (!raw || !length(trim(raw)))
+			return { running: false };
+		const d = json(raw);
+		if (type(d) != 'object' || d == null)
+			return { running: false };
+		const pid = as_int(d.pid);
+		if (pid == null || pid <= 0 || !access('/proc/' + pid, 'r'))
+			return { running: false };
+		const safe = { running: d.running !== false };
+		for (let k, v in d) {
+			if (k == 'running') continue;
+			if (!match(lc(k), /(password|passwd|psk|secret|reg_id)/))
+				safe[k] = v;
+		}
+		return safe;
+	}
+	catch (e) {
+		return { running: false };
+	}
+}
+
+function read_identity_ports() {
+	const entries = glob('/sys/class/net/*') ?? [];
+	const pon = [], lan = [], eth = [], br = [];
+
+	function port_num(name, prefix) {
+		const rest = substr(name, length(prefix));
+		const n = as_int(rest);
+		return n != null ? n : 999;
+	}
+
+	for (let p in entries) {
+		const segs = split(p, '/');
+		const name = segs[length(segs) - 1];
+		let role = null;
+		let bucket = null;
+		if (name == 'pon0') { role = 'pon'; bucket = pon; }
+		else if (match(name, /^lan[0-9]+$/)) { role = 'lan'; bucket = lan; }
+		else if (match(name, /^eth[0-9]+$/)) { role = 'cpu'; bucket = eth; }
+		else if (name == 'br-lan') { role = 'bridge'; bucket = br; }
+		if (!bucket) continue;
+		const speed = as_int(read_trimmed(p + '/speed'));
+		push(bucket, {
+			name: name,
+			mac: read_trimmed(p + '/address'),
+			operstate: read_trimmed(p + '/operstate') ?? 'unknown',
+			speed: (speed != null && speed > 0) ? speed : null,
+			role: role
+		});
+	}
+
+	sort(lan, function(a, b) { return port_num(a.name, 'lan') - port_num(b.name, 'lan'); });
+	sort(eth, function(a, b) { return port_num(a.name, 'eth') - port_num(b.name, 'eth'); });
+
+	const out = [];
+	for (let grp in [pon, lan, eth, br])
+		for (let item in grp)
+			push(out, item);
+	return out;
+}
+
+function read_xpon_uci_main() {
+	let out = {};
+	try {
+		const u = cursor();
+		if (u && u.load('airoha-xpon')) {
+			const all = u.get_all('airoha-xpon', 'main');
+			if (type(all) == 'object' && all != null)
+				out = all;
+		}
+	}
+	catch (e) {}
+	return out;
+}
+
 function identity() {
+	const board_obj = read_board_json();
+	const cli = cli_path();
+	const caps_res = cli ? wrap_run(['caps'], norm_caps) : { ok: false };
+	const st_res = cli ? wrap_run(['xpon', 'state'], norm_state) : { ok: false };
+	const auth_res = cli ? wrap_run(['xpon', 'auth'], norm_auth) : { ok: false, error: 'airoha-soc-ctl is not installed' };
+	const bosa_res = cli ? wrap_run(['xpon', 'bosa'], norm_bosa) : { ok: false };
 	const omci = read_omci_info();
+	const xpon_uci = read_xpon_uci_main();
+
+	/* Legacy OMCI override metadata (secrets never returned) */
 	const extra = {};
 	const ov_path = (omci.ok && omci.data.identity_override) ? omci.data.identity_override : '/etc/airoha/omci-identity.conf';
 	let password_in_file = false;
@@ -781,19 +2438,193 @@ function identity() {
 		}
 	}
 	catch (e) {}
-
 	if (omci.ok && omci.data.identity) {
 		for (let k, v in extra)
 			omci.data.identity[k] = v;
 		omci.data.password_present = password_in_file;
 	}
 
+	const board = read_board_meta(board_obj, caps_res.ok ? caps_res.data : null);
+	const factory = read_factory_identity(board_obj);
+	const st = st_res.ok ? st_res.data : null;
+	const auth = auth_res.ok ? auth_res.data : null;
+	const bosa = bosa_res.ok ? bosa_res.data : null;
+
+	const netdev = (st && st.netdev) ? st.netdev : 'pon0';
+	const pon_mac_live = normalize_mac(read_trimmed('/sys/class/net/' + netdev + '/address')) ??
+		normalize_mac(read_trimmed('/sys/class/net/pon0/address')) ??
+		(auth ? auth.onu_mac : null);
+	const factory_pon_mac = factory.pon_mac ?? (auth ? auth.factory_mac : null);
+
+	let supported_mask = null;
+	let supported_list = null;
+	if (st && type(st.supported_modes) == 'array') {
+		supported_list = st.supported_modes;
+		supported_mask = 0;
+		for (let m in st.supported_modes)
+			if (m >= 0 && m <= 31)
+				supported_mask |= (1 << m);
+	}
+
+	const mode_id = (st && st.mode != null) ? st.mode : norm_mode(xpon_uci.mode);
+	const auth_sn_hex = (auth && auth.sn && match(lc(auth.sn), /^[0-9a-f]{16}$/) && lc(auth.sn) != '0000000000000000')
+		? lc(auth.sn) : null;
+	const uci_sn_hex = sn_to_hex16(as_string(xpon_uci.serial));
+	const eff_sn_hex = auth_sn_hex ?? uci_sn_hex ?? factory.pon_sn_hex;
+	const eff_sn_ascii = eff_sn_hex ? hex_to_fsan(eff_sn_hex) : null;
+	const eff_vendor = as_string(auth?.vendor) ?? as_string(xpon_uci.vendor) ??
+		(eff_sn_ascii ? substr(eff_sn_ascii, 0, 4) : factory.vendor_id);
+
+	const tx_disable = (bosa && bosa.tx_disable != null)
+		? bosa.tx_disable
+		: (as_bool(xpon_uci.tx_disable) ?? true);
+
+	const pon_sn_override = (factory.pon_sn_hex != null && eff_sn_hex != null)
+		? (lc(eff_sn_hex) != lc(factory.pon_sn_hex))
+		: (uci_sn_hex != null);
+	const onu_mac_override = (auth && auth.onu_mac_override != null)
+		? auth.onu_mac_override
+		: ((factory_pon_mac != null && pon_mac_live != null)
+			? (lc(pon_mac_live) != lc(factory_pon_mac))
+			: (normalize_mac(as_string(xpon_uci.onu_mac)) != null));
+	const vendor_override = (factory.vendor_id != null && eff_vendor != null)
+		? (uc(eff_vendor) != uc(factory.vendor_id))
+		: (as_string(xpon_uci.vendor) != null);
+
+	const effective = {
+		mode: mode_id,
+		mode_name: (mode_id != null && mode_id >= 0 && mode_id <= 6) ? PON_MODES[mode_id] : null,
+		supported_modes: supported_mask,
+		supported_modes_list: supported_list,
+		tx_disable: tx_disable,
+		line_state: st ? st.line_state : null,
+		line_state_raw: st ? st.line_state_raw : null,
+		ploam_state: st ? st.ploam_state : null,
+		netdev: netdev,
+		pon_sn_hex: eff_sn_hex,
+		pon_sn_ascii: eff_sn_ascii,
+		pon_sn_override: pon_sn_override,
+		onu_mac: pon_mac_live,
+		factory_mac: factory_pon_mac,
+		onu_mac_override: onu_mac_override,
+		vendor_id: eff_vendor,
+		vendor_override: vendor_override,
+		auth_mode: as_string(xpon_uci.auth_mode) ?? 'loid',
+		carrier: as_string(xpon_uci.carrier) ?? 'auto',
+		onu_type: as_int(xpon_uci.onu_type) ?? 0,
+		loid: as_string(auth?.loid) ?? as_string(xpon_uci.loid),
+		password_set: (auth?.password_set === true) || (as_string(xpon_uci.password) != null),
+		ploam_password_set: (auth?.ploam_password_set === true) || (as_string(xpon_uci.ploam_password) != null),
+		reg_id_set: (auth?.reg_id_set === true) || (auth?.reg_id != null && auth.reg_id > 0) || (as_string(xpon_uci.reg_id) != null),
+		omci_psk_set: as_string(xpon_uci.omci_psk) != null,
+		equipment_id: as_string(xpon_uci.equipment_id),
+		hardware_version: as_string(xpon_uci.hardware_version),
+		software_version: as_string(xpon_uci.software_version),
+		operator_id: as_string(xpon_uci.operator_id),
+		omcc_version: as_string(xpon_uci.omcc_version)
+	};
+
+	const daemons = {
+		omci: read_daemon_status('/var/run/airoha-omci.json'),
+		oam: read_daemon_status('/var/run/airoha-oam.json')
+	};
+
 	return {
-		cli: cli_path(),
-		factory: read_board_factory(),
-		auth: cli_path() ? wrap_run(['xpon', 'auth'], norm_auth) : { ok: false, error: 'airoha-soc-ctl is not installed' },
+		cli: cli,
+		board: board,
+		factory: factory,
+		effective: effective,
+		ports: read_identity_ports(),
+		bosa: bosa,
+		daemons: daemons,
+		auth: auth_res,
 		omci: omci,
 		available_profiles: VENDOR_PROFILES
+	};
+}
+
+function compute_sha256_bounded(path, size_bytes) {
+	if (!path || size_bytes == null || size_bytes <= 0 || size_bytes > MAX_BACKUP_BYTES)
+		return null;
+	let cmd = null;
+	if ((size_bytes % BACKUP_CHUNK_SIZE) == 0) {
+		const blocks = int(size_bytes / BACKUP_CHUNK_SIZE);
+		cmd = 'dd if=' + shq(path) + ' bs=' + BACKUP_CHUNK_SIZE + ' count=' + blocks + ' 2>/dev/null | sha256sum';
+	}
+	else {
+		cmd = 'head -c ' + size_bytes + ' ' + shq(path) + ' 2>/dev/null | sha256sum';
+	}
+	try {
+		const fd = popen(cmd, 'r');
+		if (!fd) return null;
+		const out = fd.read('all') ?? '';
+		const rc = fd.close();
+		if (rc != 0) return null;
+		const m = match(lc(trim(out)), /^([0-9a-f]{64})($|\s)/);
+		return m ? m[1] : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function backup_factory() {
+	const board_obj = read_board_json();
+	const src = resolve_factory_source(board_obj);
+	if (!src.available || !src.path)
+		return { ok: false, error: 'Factory partition is not available' };
+	if (src.size_bytes == null || src.size_bytes <= 0 || src.size_bytes > MAX_BACKUP_BYTES)
+		return { ok: false, error: 'Factory partition size is unavailable or exceeds safety limit' };
+
+	const sha = compute_sha256_bounded(src.path, src.size_bytes);
+	if (!sha)
+		return { ok: false, error: 'Failed to compute SHA-256 checksum of factory partition' };
+
+	const raw_id = (board_obj && type(board_obj.model) == 'object' && board_obj.model != null && as_string(board_obj.model.id))
+		? as_string(board_obj.model.id)
+		: (read_trimmed('/tmp/sysinfo/board_name') ?? 'airoha');
+	const safe_id = replace(lc(raw_id), /[^a-z0-9._-]+/g, '-');
+	const filename = safe_id + '-factory-' + substr(sha, 0, 8) + '.bin';
+	const chunk_count = int((src.size_bytes + BACKUP_CHUNK_SIZE - 1) / BACKUP_CHUNK_SIZE);
+
+	return {
+		ok: true,
+		filename: filename,
+		size_bytes: src.size_bytes,
+		sha256: sha,
+		chunk_size: BACKUP_CHUNK_SIZE,
+		chunk_count: chunk_count
+	};
+}
+
+function backup_factory_chunk(req) {
+	const a = req.args ?? {};
+	const offset = as_int(a.offset);
+	const req_len = as_int(a.length);
+
+	const board_obj = read_board_json();
+	const src = resolve_factory_source(board_obj);
+	if (!src.available || !src.path)
+		return { ok: false, error: 'Factory partition is not available' };
+	if (src.size_bytes == null || src.size_bytes <= 0 || src.size_bytes > MAX_BACKUP_BYTES)
+		return { ok: false, error: 'Factory partition size is unavailable or exceeds safety limit' };
+
+	if (offset == null || offset < 0 || offset >= src.size_bytes)
+		return { ok: false, error: 'offset out of range' };
+	if (req_len == null || req_len < 1 || req_len > BACKUP_CHUNK_SIZE)
+		return { ok: false, error: 'length must be between 1 and ' + BACKUP_CHUNK_SIZE };
+
+	const remain = src.size_bytes - offset;
+	const want = (req_len < remain) ? req_len : remain;
+	const buf = read_slice(src.path, offset, want);
+	if (buf == null)
+		return { ok: false, error: 'Failed to read factory partition chunk' };
+
+	return {
+		ok: true,
+		offset: offset,
+		length: length(buf),
+		data_b64: b64enc(buf)
 	};
 }
 
@@ -819,21 +2650,21 @@ function set_identity(req) {
 	}
 	if (vendor_id != '' && !match(vendor_id, /^[A-Za-z0-9]{4}$/))
 		return { ok: false, error: 'vendor_id must be 4 alphanumeric characters (e.g. HWTC)' };
-	if (vendor_name != '' && (length(vendor_name) > 64 || match(vendor_name, /[\x00-\x1f\x7f]/)))
+	if (vendor_name != '' && (length(vendor_name) > 64 || has_ctrl_char(vendor_name)))
 		return { ok: false, error: 'invalid vendor_name' };
 	if (serial_hex != '' && !match(serial_hex, /^[0-9a-f]{16}$/))
 		return { ok: false, error: 'serial_hex must be 16 hexadecimal digits' };
-	if (equipment_id != '' && (length(equipment_id) > 20 || match(equipment_id, /[\x00-\x1f\x7f]/)))
+	if (equipment_id != '' && (length(equipment_id) > 20 || has_ctrl_char(equipment_id)))
 		return { ok: false, error: 'equipment_id must be at most 20 printable characters' };
-	if (version != '' && (length(version) > 32 || match(version, /[\x00-\x1f\x7f]/)))
+	if (version != '' && (length(version) > 32 || has_ctrl_char(version)))
 		return { ok: false, error: 'invalid version' };
-	if (loid != '' && (length(loid) > 64 || match(loid, /[\x00-\x1f\x7f]/)))
+	if (loid != '' && (length(loid) > 64 || has_ctrl_char(loid)))
 		return { ok: false, error: 'invalid loid' };
 	if (reg_id != '' && (!match(reg_id, /^[0-9]+$/) || as_int(reg_id) < 0 || as_int(reg_id) > 4294967295))
 		return { ok: false, error: 'reg_id must be an integer between 0 and 4294967295' };
 	if (mac != '' && !match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
 		return { ok: false, error: 'mac must be aa:bb:cc:dd:ee:ff' };
-	if (bosa_vendor != '' && (length(bosa_vendor) > 32 || match(bosa_vendor, /[\x00-\x1f\x7f]/)))
+	if (bosa_vendor != '' && (length(bosa_vendor) > 32 || has_ctrl_char(bosa_vendor)))
 		return { ok: false, error: 'invalid bosa_vendor' };
 
 	let ov_path = '/etc/airoha/omci-identity.conf';
@@ -1040,16 +2871,145 @@ function set_cpufreq(req) {
 	return { ok: true, enabled: enabled, governor: governor, min_freq: min_freq, max_freq: max_freq, fixed_freq: fixed_freq };
 }
 
+function ppe_entry_matches_proto(e, proto) {
+	if (!length(proto) || proto == 'all') return true;
+	if (proto == 'ipv4') return index(e.type, 'IPv4') == 0;
+	if (proto == 'ipv6') return index(e.type, 'IPv6') == 0;
+	if (proto == 'l2b') return e.type == 'L2B';
+	if (proto == 'pppoe') return e.pppoe === true;
+	if (proto == 'nat') return e.nat === true;
+	if (proto == 'dpi') return e.dpi === true;
+	return false;
+}
+
+function ppe_entry_matches_filter(e, filter) {
+	if (!length(filter)) return true;
+	const fields = [
+		e.slot, e.orig, e.new_tuple, e.type, e.l4,
+		e.pse_port_name, e.eth, e.state, e.tier
+	];
+	for (let val in fields) {
+		if (val != null && index(lc('' + val), filter) >= 0)
+			return true;
+	}
+	return false;
+}
+
+function ppe_flows(req) {
+	const a = req.args ?? {};
+	const raw_mode = lc(trim(as_string(a.mode) ?? 'bind'));
+	const mode = (raw_mode == 'all') ? 'all' : 'bind';
+	let limit = as_int(a.limit);
+	if (limit == null) limit = 200;
+	if (limit < 1) limit = 1;
+	if (limit > 500) limit = 500;
+	const filter = lc(trim(as_string(a.filter) ?? ''));
+	const proto = lc(trim(as_string(a.proto) ?? 'all'));
+	const path = (mode == 'all') ? PPE_ENTRIES_PATH : PPE_BIND_PATH;
+
+	const gdm_map = detect_port_gdm_map();
+	const topo = detect_active_wan_and_lan(gdm_map);
+	const ppe_res = wrap_run(['ppe', 'overview'], norm_ppe);
+	const ppe_data = ppe_res.ok ? ppe_res.data : null;
+	const is_dual = (ppe_data && ppe_data.ppe2_present != null) ? (ppe_data.ppe2_present === true) : true;
+	const sram_cap = (ppe_data && ppe_data.sram_entries != null && ppe_data.sram_entries > 0)
+		? int(ppe_data.sram_entries)
+		: (is_dual ? PPE_SRAM_DUAL_DEFAULT : PPE_SRAM_DEFAULT);
+	const dram_cap = (ppe_data && ppe_data.dram_entries != null && ppe_data.dram_entries >= 0)
+		? int(ppe_data.dram_entries)
+		: PPE_DRAM_DEFAULT;
+	const total_cap = (ppe_data && ppe_data.total_entries != null && ppe_data.total_entries > 0)
+		? int(ppe_data.total_entries)
+		: (sram_cap + dram_cap);
+
+	const entries = [];
+	let total_scanned = 0;
+	let total_matched = 0;
+	let bind_count = 0;
+	let unb_count = 0;
+	let available = false;
+
+	let fp = null;
+	try {
+		fp = open(path, 'r');
+		if (fp) {
+			available = true;
+			let line = null;
+			while ((line = fp.read('line')) != null && length(line) > 0) {
+				const e = parse_ppe_line(line, sram_cap, topo);
+				if (!e) continue;
+				total_scanned++;
+				if (e.state == 'BND') bind_count++;
+				else unb_count++;
+
+				if (!ppe_entry_matches_proto(e, proto)) continue;
+				if (!ppe_entry_matches_filter(e, filter)) continue;
+				total_matched++;
+				if (length(entries) < limit)
+					push(entries, e);
+			}
+			fp.close();
+			fp = null;
+		}
+	}
+	catch (e) {
+		try { if (fp) fp.close(); } catch (e2) {}
+		if (!available)
+			return {
+				ok: true,
+				available: false,
+				mode: mode,
+				total_matched: 0,
+				total_scanned: 0,
+				bind_count: 0,
+				unb_count: 0,
+				sram_capacity: sram_cap,
+				dram_capacity: dram_cap,
+				total_capacity: total_cap,
+				active_wan: topo.active_wan,
+				truncated: false,
+				entries: []
+			};
+	}
+
+	return {
+		ok: true,
+		available: available,
+		mode: mode,
+		total_matched: total_matched,
+		total_scanned: total_scanned,
+		bind_count: bind_count,
+		unb_count: unb_count,
+		sram_capacity: sram_cap,
+		dram_capacity: dram_cap,
+		total_capacity: total_cap,
+		active_wan: topo.active_wan,
+		truncated: total_matched > length(entries),
+		entries: entries
+	};
+}
+
 return {
 	'luci.airoha-pon': {
 		overview: {
 			call: overview
+		},
+		ppeFlows: {
+			args: { mode: 'mode', limit: 200, filter: 'filter', proto: 'proto' },
+			call: ppe_flows
 		},
 		optical: {
 			call: optical
 		},
 		identity: {
 			call: identity
+		},
+		backupFactory: {
+			call: backup_factory
+		},
+		backupFactoryChunk: {
+			args: { offset: 0, length: 65536 },
+			call: backup_factory_chunk
 		},
 		diagnostics: {
 			call: diagnostics
@@ -1062,7 +3022,7 @@ return {
 			call: set_mode
 		},
 		setAuth: {
-			args: { loid: '', password: '', sn: '', regId: 64, vendor: '' },
+			args: { loid: '', password: '', sn: '', regId: 0, vendor: '' },
 			call: set_auth
 		},
 		setTxDisable: {
@@ -1070,7 +3030,7 @@ return {
 			call: set_tx_disable
 		},
 		setOamd: {
-			args: { oui: '111111', loid_pad: 'right', equipment_id: '' },
+			args: { oui: '111111', loid_pad: 'right', equipment_id: '', enabled: '' },
 			call: set_oamd
 		},
 		setIdentity: {

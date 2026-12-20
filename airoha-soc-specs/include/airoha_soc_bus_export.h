@@ -12,11 +12,49 @@
 #include <linux/skbuff.h>
 #include <linux/rcupdate.h>
 #include <linux/errno.h>
+#include <linux/in6.h>
 
 #include "airoha_xpon_contract.h"
 #include "airoha_wfo_contract.h"
 
 #define AIROHA_SOC_BUS_HAS_WFO_STUB 1
+#define AIROHA_SOC_BUS_HAS_ACNT 1
+#define AIROHA_ACNT_DP_ABI_VERSION 0x20261221U
+
+#define AIROHA_ACNT_G0_DISABLED 0x3fU
+#define AIROHA_ACNT_G1_DISABLED 0x1fU
+#define AIROHA_ACNT_G2_DISABLED 0x7fU
+
+struct airoha_acnt_flow_query {
+	u8 family; /* AF_INET or AF_INET6 */
+	u8 proto;  /* IPPROTO_TCP or IPPROTO_UDP */
+	__be16 sport; /* pre-NAT ingress source port */
+	__be16 dport; /* pre-NAT ingress dest port */
+	int ingress_ifindex;
+	int egress_ifindex;
+	union {
+		struct {
+			__be32 saddr;
+			__be32 daddr;
+		} v4;
+		struct {
+			struct in6_addr saddr;
+			struct in6_addr daddr;
+		} v6;
+	};
+};
+
+struct airoha_acnt_target {
+	u8 acnt_g0; /* 0..62 (0..14 on AN7552), or 0x3f disabled */
+	u8 acnt_g1; /* 0..30, or 0x1f disabled */
+	u8 acnt_g2; /* 0..126, or 0x7f disabled */
+};
+
+struct airoha_acnt_dp_ops {
+	u32 abi_version;
+	void (*resolve_flow)(const struct airoha_acnt_flow_query *q,
+			     struct airoha_acnt_target *out);
+};
 
 #define AIROHA_SOC_BUS_ABI_VERSION 0x20261217U
 
@@ -62,6 +100,9 @@ struct airoha_soc_bus_export {
 
 	/* RCU-protected WFO dataplane stub. Read via airoha_get_wfo_dp_ops(). */
 	struct airoha_wfo_dp_ops __rcu *wfo_dp_ops;
+
+	/* RCU-protected QDMA hardware accounting callback. */
+	struct airoha_acnt_dp_ops __rcu *acnt_dp_ops;
 };
 
 #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)
@@ -76,6 +117,17 @@ struct airoha_xpon_dp_ops *airoha_get_xpon_dp_ops(void);
 int airoha_register_wfo_dp_ops(struct airoha_wfo_dp_ops *ops);
 void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops);
 struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void);
+
+int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
+void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
+struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void);
+
+int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots, u32 *g2_slots);
+int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx, u64 *packets,
+			  u64 *bytes);
+int airoha_qdma_acnt_clear(u8 qdma_idx, u8 grp, u16 idx);
+int airoha_qdma_acnt_read_all(u8 grp, u16 idx, u64 *packets, u64 *bytes);
+int airoha_qdma_acnt_clear_all(u8 grp, u16 idx);
 
 #else
 
@@ -119,6 +171,67 @@ static inline void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops)
 static inline struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void)
 {
 	return NULL;
+}
+
+static inline int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
+{
+	(void)ops;
+	return -ENODEV;
+}
+
+static inline void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
+{
+	(void)ops;
+}
+
+static inline struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void)
+{
+	return NULL;
+}
+
+static inline int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots,
+					u32 *g2_slots)
+{
+	(void)g0_slots;
+	(void)g1_slots;
+	(void)g2_slots;
+	return -ENODEV;
+}
+
+static inline int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx,
+					u64 *packets, u64 *bytes)
+{
+	(void)qdma_idx;
+	(void)grp;
+	(void)idx;
+	(void)packets;
+	(void)bytes;
+	return -ENODEV;
+}
+
+static inline int airoha_qdma_acnt_clear(u8 qdma_idx, u8 grp, u16 idx)
+{
+	(void)qdma_idx;
+	(void)grp;
+	(void)idx;
+	return -ENODEV;
+}
+
+static inline int airoha_qdma_acnt_read_all(u8 grp, u16 idx, u64 *packets,
+					    u64 *bytes)
+{
+	(void)grp;
+	(void)idx;
+	(void)packets;
+	(void)bytes;
+	return -ENODEV;
+}
+
+static inline int airoha_qdma_acnt_clear_all(u8 grp, u16 idx)
+{
+	(void)grp;
+	(void)idx;
+	return -ENODEV;
 }
 
 #endif

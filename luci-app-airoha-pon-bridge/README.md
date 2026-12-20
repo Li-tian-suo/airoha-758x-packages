@@ -7,7 +7,7 @@
 
 ---
 
-## ✨ 核心能力
+## 核心能力
 
 1. **全国通用一键场景预设 + VLAN 来源识别**：
    - 自动解析 `/sys/bus/platform/devices/*.pon/data_path` 中局端 OLT 通过 OMCI 下发的业务 VLAN（标注 `OLT OMCI`），同时辅助提取本机已有 `/etc/config/network` 中的 `pon0.<VID>`（标注 `本机 <接口>`）；
@@ -20,17 +20,17 @@
 2. **自动满足 Airoha AN7581/AN7583 硬件桥接门控（零手动改防火墙踩坑）**：
    - 自动创建 `vlan_filtering=0` 托管网桥 `br-pb_<id>` 与 `proto='none'` 接口 `pb_<id>`；
    - 自动将所有 `pb_<id>` 写入防火墙 `wan` 区域，并开启 `flow_offloading='1'` + `flow_offloading_hw='1'`，确保 `firewall4` 把 `pon0` 与桥接 `lanX` 同时加入硬件流表（满足驱动 `airoha_ppe_offload()` 对 `port->bindings > 0` 的双端要求）；
-   - 勾选 IPTV IGMP 侦听时，自动开启 `igmp_snooping='1'` 并通过开机脚本 / 热插拔自动写入驱动参数 `/sys/module/rtl9617c_ni/parameters/IGMP snooping`。
+   - 勾选 IPTV IGMP 侦听时，自动开启 `igmp_snooping='1'` 并通过开机脚本 / 热插拔自动写入驱动参数 `内核 IGMP snooping 参数`。
 3. **防失联 & 防冲突 & 一键回滚**：
    - **防失联保护**：默认禁止移空 `br-lan` 中的全部管理网口；
-   - **生态互斥检查**：检测已启用的 `luci-app-airoha-multiwan`、`luci-app-rtl9617c-iptv-v2` 及手动创建的冲突网桥/VLAN 设备；
+   - **生态互斥检查**：检测已启用的 `luci-app-airoha-multiwan`、`luci-app-airoha-iptv` 及手动创建的冲突网桥/VLAN 设备；
    - **原生 WAN 自动避让与快照回滚**：首次启用前自动将原始 `br-lan` 端口、防火墙设置和冲突的默认 `wan/wan6` 备份至 `/etc/airoha-pon-bridge/snapshot.json`，随时可点「一键恢复原状」无损还原。
 4. **实时硬件卸载诊断面板**：
    - 实时展示 `pon0` / `lan1..lan4` 是否进入硬件流表（`FT` 徽章）、PPE `bindings` / `pon_attached`、`mcast_hw` 状态、每条桥接是「硬件桥接就绪」还是「CPU 软转发回退」（含缺失端口原因），以及实时 PPE 硬件桥接流表（`in → out` / MAC / `DeepQ` / `Mcast MCE`）。
 
 ---
 
-## 📦 安装与位置
+## 安装与位置
 
 - 在 `make menuconfig` 中选择：`LuCI → 3. Applications → luci-app-airoha-pon-bridge`（默认不勾选，可独立热装热卸）。
 - 安装后在 LuCI 菜单访问：**网络 → PON 硬件桥接（Network → PON L2 Bridge）**；若系统安装了 `luci-app-airoha-pon`，也会同步显示在 **ONU → PON 硬件桥接**。
@@ -38,7 +38,7 @@
 
 ---
 
-## ⚠️ 注意事项
+## 注意事项
 
 - 如果你已经安装并启用了 **`luci-app-airoha-multiwan`**，建议直接在多 WAN 插件里管理混合路由/桥接，不要同时启用本插件（本插件也会自动拦截并发冲突）。
 - 当局端 OLT 通过 OMCI 下发了 DSCP 映射 Pbit（`unmarked=1`）时，面板会自动给出提示：上行桥接流会安全回退 CPU 处理，下行仍保持 PPE 硬件卸载。

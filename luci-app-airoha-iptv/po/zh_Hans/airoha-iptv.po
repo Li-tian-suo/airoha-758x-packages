@@ -1,0 +1,1030 @@
+# SPDX-License-Identifier: GPL-2.0-only
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-airoha-iptv\n"
+"POT-Creation-Date: 2026-12-20 13:30+0800\n"
+"PO-Revision-Date: 2026-12-20 13:30+0800\n"
+"Last-Translator: Airoha Open SoC Enablement Stack\n"
+"Language-Team: Simplified Chinese\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid " isolated"
+msgstr "（隔离表）"
+
+msgid " synced to main"
+msgstr "（同步主表）"
+
+msgid "%d ch · %d clients"
+msgstr "%d 频道 · %d 客户端"
+
+msgid "%d groups"
+msgstr "%d 个组"
+
+msgid "%d valid multicast"
+msgstr "%d 条有效组播"
+
+msgid "Access token (optional)"
+msgstr "访问令牌（可选）"
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Active"
+msgstr "活动"
+
+msgid "Active Channels"
+msgstr "活动频道"
+
+msgid "Active Clients"
+msgstr "活动客户端"
+
+msgid "Active Groups"
+msgstr "活动组播组"
+
+msgid "Active Streams"
+msgstr "活动流"
+
+msgid "Active engine"
+msgstr "当前引擎"
+
+msgid "Add"
+msgstr "添加"
+
+msgid "Add Group"
+msgstr "添加组播组"
+
+msgid "Add IPv4 multicast group"
+msgstr "添加 IPv4 组播组"
+
+msgid "Added %s"
+msgstr "已添加 %s"
+
+msgid "Added group (save to apply)"
+msgstr "已添加组播组（保存后生效）"
+
+msgid "Alive"
+msgstr "活跃"
+
+msgid "Anti-MAC-flap protection"
+msgstr "防 MAC 漂移保护"
+
+msgid "App"
+msgstr "应用"
+
+msgid "Apply role"
+msgstr "应用角色"
+
+msgid "Applying"
+msgstr "正在应用"
+
+msgid "Awaiting initial read"
+msgstr "等待首次读取"
+
+msgid "Awaiting read"
+msgstr "等待读取"
+
+msgid "Batch M3U / TXT Studio"
+msgstr "批量 M3U / TXT 转换"
+
+msgid "Binary installed"
+msgstr "程序已安装"
+
+msgid "Binary missing"
+msgstr "程序缺失"
+
+msgid "Bind IP"
+msgstr "绑定 IP"
+
+msgid "Bitrate"
+msgstr "码率"
+
+msgid "Bridge"
+msgstr "桥接"
+
+msgid "Bridge Anti-MAC-Flap Guard"
+msgstr "网桥防 MAC 漂移保护"
+
+msgid "Bridge Guard"
+msgstr "网桥防护"
+
+msgid "Bridge Guard & omcproxy"
+msgstr "网桥防护与 omcproxy"
+
+msgid "Bridge IGMP Snooping"
+msgstr "网桥 IGMP 侦听"
+
+msgid "Bridge configuration unavailable"
+msgstr "网桥配置不可用"
+
+msgid "Broadcast Flood"
+msgstr "广播泛洪"
+
+msgid "Built-in C11 relay with ring buffer, FCC, RTSP replay, and live status.json."
+msgstr "内置 C11 转发器，支持环形缓冲、FCC、RTSP 回放及实时 status.json。"
+
+msgid "Bytes"
+msgstr "字节数"
+
+msgid "Change IGMP snooping on bridge %s?"
+msgstr "更改网桥 %s 的 IGMP 侦听设置吗？"
+
+msgid "Channel"
+msgstr "频道"
+
+msgid "Clean"
+msgstr "正常"
+
+msgid "Client IP"
+msgstr "客户端 IP"
+
+msgid "Clients"
+msgstr "客户端"
+
+msgid "Configured"
+msgstr "已配置"
+
+msgid "Configured IPv4 multicast groups"
+msgstr "已配置的 IPv4 组播组"
+
+msgid "Connected Clients"
+msgstr "已连接客户端"
+
+msgid "Convert"
+msgstr "转换"
+
+msgid "Converted %d channels"
+msgstr "已转换 %d 个频道"
+
+msgid "Converted HTTP playlist"
+msgstr "转换后的 HTTP 播放列表"
+
+msgid "Converted playlist appears here."
+msgstr "转换结果将显示在此处。"
+
+msgid "Copied to clipboard"
+msgstr "已复制到剪贴板"
+
+msgid "Copy FCC Alias"
+msgstr "复制 FCC 别名"
+
+msgid "Copy URL"
+msgstr "复制地址"
+
+msgid "DHCP Lease & Routes"
+msgstr "DHCP 租约与路由"
+
+msgid "DHCP Lease and Option 121 Routes"
+msgstr "DHCP 租约与 Option 121 路由"
+
+msgid "DHCP Option 121"
+msgstr "DHCP Option 121"
+
+msgid "DHCP Option 249"
+msgstr "DHCP Option 249"
+
+msgid "DHCP Option 60 (Vendor)"
+msgstr "DHCP Option 60（厂商标识）"
+
+msgid "DHCP Option 61 (Client ID)"
+msgstr "DHCP Option 61（客户端 ID）"
+
+msgid "Dedicated STB"
+msgstr "专用机顶盒"
+
+msgid "Default FCC (ip:port)"
+msgstr "默认 FCC 地址（ip:port）"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Destination CIDR"
+msgstr "目的网段 CIDR"
+
+msgid "Device"
+msgstr "设备"
+
+msgid "Disable"
+msgstr "禁用"
+
+msgid "Disable IPTV routing, bridge guard, and proxy services."
+msgstr "关闭 IPTV 路由、网桥防护及代理服务。"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Download .m3u"
+msgstr "下载 .m3u"
+
+msgid "Download .txt"
+msgstr "下载 .txt"
+
+msgid "Drop slow clients"
+msgstr "丢弃慢速客户端"
+
+msgid "Drops"
+msgstr "存在丢包"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Enable HTTP proxy"
+msgstr "启用 HTTP 代理"
+
+msgid "Enable IPTV"
+msgstr "启用 IPTV"
+
+msgid "Enable Multicast Group Keeper (airoha-iptv-m2u-joiner)"
+msgstr "启用组播组成员保持器（airoha-iptv-m2u-joiner）"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Enabled (Error-1302 guard)"
+msgstr "已启用（Error-1302 防护）"
+
+msgid "Enabled (dual-VLAN proxy)"
+msgstr "已启用（双 VLAN 代理）"
+
+msgid "Enabling IGMP snooping on %s may disrupt mDNS/HomeKit. Continue?"
+msgstr "在 %s 上开启 IGMP 侦听可能影响 mDNS/HomeKit，确认继续吗？"
+
+msgid "Engine"
+msgstr "引擎"
+
+msgid "Engine Availability"
+msgstr "引擎可用性"
+
+msgid "Enter a valid IPv4 multicast address (224.0.1.0 - 239.255.255.255)"
+msgstr "请输入有效的 IPv4 组播地址（224.0.1.0 - 239.255.255.255）"
+
+msgid "Error-1302 On"
+msgstr "Error-1302 已开启"
+
+msgid "Error-1302 anti-MAC-flap guard"
+msgstr "Error-1302 防 MAC 漂移防护"
+
+msgid "FCC alias URL copied to clipboard"
+msgstr "FCC 别名地址已复制到剪贴板"
+
+msgid "FCC fast switching"
+msgstr "FCC 快速换台"
+
+msgid "FCC server (optional)"
+msgstr "FCC 服务器（可选）"
+
+msgid "FCC timeout (ms)"
+msgstr "FCC 超时（ms）"
+
+msgid "FE Dataplane Health"
+msgstr "FE 数据面健康"
+
+msgid "Failed"
+msgstr "失败"
+
+msgid "Failed to read IPTV status. Retrying automatically."
+msgstr "读取 IPTV 状态失败，正在自动重试。"
+
+msgid "Failed to read M2U status. Retrying automatically."
+msgstr "读取 M2U 状态失败，正在自动重试。"
+
+msgid "Faults"
+msgstr "故障"
+
+msgid "GDMA2 RX Dropped"
+msgstr "GDMA2 接收丢弃"
+
+msgid "GDMA2 RX Good"
+msgstr "GDMA2 接收正常"
+
+msgid "Gateway"
+msgstr "网关"
+
+msgid "Generates an immediate playback URL for VLC, Kodi, PotPlayer, or Smart TV apps."
+msgstr "即时生成可供 VLC、Kodi、PotPlayer 或智能电视播放的单播地址。"
+
+msgid "Group"
+msgstr "组播组"
+
+msgid "Group already in list"
+msgstr "该组播组已在列表中"
+
+msgid "Group keeper disabled"
+msgstr "保持器已关闭"
+
+msgid "Group keeper enabled"
+msgstr "保持器已开启"
+
+msgid "Group keeper settings saved"
+msgstr "保持器设置已保存"
+
+msgid "Guard Off"
+msgstr "防护关闭"
+
+msgid "HTTP Unicast Proxy"
+msgstr "HTTP 单播代理"
+
+msgid "HTTP multicast relay engine selection, live telemetry, and M3U/TXT playlist studio"
+msgstr "HTTP 组播转单播引擎选择、实时遥测与 M3U/TXT 播放列表转换"
+
+msgid "HTTP multicast relay engine selection, live telemetry, single-channel URL generator, and M3U/TXT studio."
+msgstr "HTTP 组播转单播引擎选择、实时遥测、单频道地址生成与 M3U/TXT 批量转换。"
+
+msgid "HTTP multicast relay supporting FCC, RTSP timeshift, /rtp/, and /udp/."
+msgstr "HTTP 组播代理，支持 FCC、RTSP 时移、/rtp/ 与 /udp/。"
+
+msgid "HTTP port"
+msgstr "HTTP 端口"
+
+msgid "HTTP unicast proxy settings saved and reloaded."
+msgstr "HTTP 单播代理设置已保存并重载。"
+
+msgid "Hart"
+msgstr "核心"
+
+msgid "Hart %d role updated."
+msgstr "核心 %d 角色已更新。"
+
+msgid "Hart 6 Role"
+msgstr "核心 6 角色"
+
+msgid "Hart 6 offload and group keeper"
+msgstr "核心 6 卸载与组播保持器"
+
+msgid "Heartbeat"
+msgstr "心跳"
+
+msgid "Heartbeat Delta"
+msgstr "心跳增量"
+
+msgid "Heartbeat delta (5 s)"
+msgstr "心跳增量（5 秒）"
+
+msgid "Hits"
+msgstr "命中数"
+
+msgid "Hybrid L2 + L3 Trunk"
+msgstr "L2 + L3 混合复用"
+
+msgid "Hybrid L2 multicast and L3 service over a single trunk."
+msgstr "单线复用混合 L2 组播与 L3 业务。"
+
+msgid "IFC Classifier Activity"
+msgstr "IFC 分类器活动"
+
+msgid "IGMP Snooping"
+msgstr "IGMP 侦听"
+
+msgid "IGMP control interface"
+msgstr "IGMP 控制接口"
+
+msgid "IGMP group keeper"
+msgstr "IGMP 组成员保持"
+
+msgid "IGMP rejoin (s)"
+msgstr "IGMP 重加间隔（秒）"
+
+msgid "IGMP snooping updated"
+msgstr "IGMP 侦听已更新"
+
+msgid "IGMP/MLD proxy"
+msgstr "IGMP/MLD 代理"
+
+msgid "IPTV"
+msgstr "IPTV"
+
+msgid "IPTV M2U (6)"
+msgstr "IPTV M2U（6）"
+
+msgid "IPTV M2U / FQ-CoDel"
+msgstr "IPTV M2U / FQ-CoDel"
+
+msgid "IPTV topology configuration saved and applied."
+msgstr "IPTV 拓扑配置已保存并应用。"
+
+msgid "IPv4 Multicast Group"
+msgstr "IPv4 组播组"
+
+msgid "ISP Quick Presets"
+msgstr "运营商快捷预设"
+
+msgid "Idle"
+msgstr "空闲"
+
+msgid "Ignore"
+msgstr "忽略"
+
+msgid "Import file"
+msgstr "导入文件"
+
+msgid "Installed"
+msgstr "已安装"
+
+msgid "Interface"
+msgstr "接口"
+
+msgid "Isolated"
+msgstr "已隔离"
+
+msgid "Isolated route table ID"
+msgstr "隔离路由表 ID"
+
+msgid "Joiner Status"
+msgstr "保持器状态"
+
+msgid "Joiner running"
+msgstr "保持器运行中"
+
+msgid "Joiner stopped"
+msgstr "保持器已停止"
+
+msgid "Keep br-lan IGMP snooping disabled (0) so mDNS and HomeKit discovery remain intact. Enable only on dedicated IPTV bridges."
+msgstr "请保持 br-lan 的 IGMP 侦听为关闭（0）以保证 mDNS 与 HomeKit 发现正常，仅在专用 IPTV 网桥上启用。"
+
+msgid "L2 Transparent Passthrough"
+msgstr "L2 透明透传"
+
+msgid "L2 passthrough with Error-1302 anti-MAC-flap port isolation."
+msgstr "L2 透传并启用 Error-1302 防 MAC 漂移端口隔离。"
+
+msgid "L3 DHCP Option 121/249 into isolated table with unicast proxy."
+msgstr "L3 DHCP Option 121/249 写入隔离路由表并配合单播代理。"
+
+msgid "L3 Table %s"
+msgstr "L3 路由表 %s"
+
+msgid "LAN / Proxy Off"
+msgstr "LAN / 代理关闭"
+
+msgid "LAN / Unicast Proxy"
+msgstr "LAN / 单播代理"
+
+msgid "LAN proxy host"
+msgstr "LAN 代理主机"
+
+msgid "Learning"
+msgstr "MAC 学习"
+
+msgid "Lease IP"
+msgstr "租约 IP"
+
+msgid "Lightweight UDP-to-HTTP relay (/udp/<group>:<port>) with low RAM usage."
+msgstr "轻量级 UDP 转 HTTP 转发器（/udp/<group>:<port>），内存占用极低。"
+
+msgid "Live Bridge Port Guard"
+msgstr "实时网桥端口防护"
+
+msgid "Live Data-Plane Topology"
+msgstr "实时数据面拓扑"
+
+msgid "Loaded %s (%d bytes)"
+msgstr "已加载 %s（%d 字节）"
+
+msgid "M2U Offload"
+msgstr "M2U 卸载"
+
+msgid "Mailbox timeouts"
+msgstr "邮箱超时"
+
+msgid "Max"
+msgstr "上限"
+
+msgid "Max clients"
+msgstr "最大客户端"
+
+msgid "Maximum 32 multicast groups reached"
+msgstr "已达到 32 个组播组上限"
+
+msgid "Mcast Router"
+msgstr "组播路由端口"
+
+msgid "Missing"
+msgstr "未安装"
+
+msgid "Mobile VLAN 42"
+msgstr "移动 VLAN 42"
+
+msgid "Mode"
+msgstr "模式"
+
+msgid "Multicast"
+msgstr "组播"
+
+msgid "Multicast Group Keeper"
+msgstr "组播组成员保持器"
+
+msgid "Multicast UDP port"
+msgstr "组播 UDP 端口"
+
+msgid "Multicast VLAN ID"
+msgstr "组播 VLAN ID"
+
+msgid "Multicast bridge port"
+msgstr "组播网桥端口"
+
+msgid "Multicast group IP"
+msgstr "组播组 IP"
+
+msgid "Multicast interface"
+msgstr "组播接口"
+
+msgid "NPU 0-CPU M2U"
+msgstr "NPU 零 CPU M2U"
+
+msgid "NPU Harts"
+msgstr "NPU 核心"
+
+msgid "NPU status unavailable."
+msgstr "NPU 状态不可用。"
+
+msgid "No NPU hart currently has role 6 (IPTV M2U) assigned."
+msgstr "当前没有 NPU 核心分配角色 6（IPTV M2U）。"
+
+msgid "No NPU harts present."
+msgstr "当前无 NPU 核心。"
+
+msgid "No Option 121/249 routes installed."
+msgstr "未安装 Option 121/249 路由。"
+
+msgid "No VLAN assigned"
+msgstr "未指定 VLAN"
+
+msgid "No active DHCP lease recorded in /var/run/airoha-iptv/lease.env."
+msgstr "/var/run/airoha-iptv/lease.env 中暂无活动 DHCP 租约。"
+
+msgid "No active HTTP clients connected."
+msgstr "当前无已连接的 HTTP 客户端。"
+
+msgid "No active IFC classifier slots reported."
+msgstr "未报告活动的 IFC 分类器槽位。"
+
+msgid "No active bridge port guard sysfs nodes detected."
+msgstr "未检测到网桥端口防护 sysfs 节点。"
+
+msgid "No active multicast channels streaming."
+msgstr "当前无正在传输的组播频道。"
+
+msgid "No bridge device configured in /etc/config/network."
+msgstr "/etc/config/network 中未配置网桥设备。"
+
+msgid "No hart data."
+msgstr "暂无核心数据。"
+
+msgid "No heartbeat reading"
+msgstr "无心跳读数"
+
+msgid "No lease"
+msgstr "无租约"
+
+msgid "No multicast groups configured."
+msgstr "尚未配置组播组。"
+
+msgid "No playlist"
+msgstr "无播放列表"
+
+msgid "No published playlist"
+msgstr "尚未发布播放列表"
+
+msgid "No role 6 assigned"
+msgstr "未分配角色 6"
+
+msgid "No status.json"
+msgstr "无 status.json"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "Off (0)"
+msgstr "关闭（0）"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "On"
+msgstr "开启"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "OpenNPU"
+msgstr "OpenNPU"
+
+msgid "OpenNPU Hart 6 M2U"
+msgstr "OpenNPU 核心 6 M2U"
+
+msgid "OpenNPU Hart 6 multicast-to-unicast offload, IGMP group keeper, and FE dataplane health."
+msgstr "OpenNPU 核心 6 组播转单播卸载、IGMP 组成员保持器与 FE 数据面健康状态。"
+
+msgid "OpenNPU Hart 6 multicast-to-unicast offload, IGMP group keeper, and FE health"
+msgstr "OpenNPU 核心 6 组播转单播卸载、IGMP 组成员保持与 FE 健康状态"
+
+msgid "OpenNPU Hart Role Control"
+msgstr "OpenNPU 核心角色控制"
+
+msgid "Operating Mode"
+msgstr "运行模式"
+
+msgid "Operating Mode & Quick Presets"
+msgstr "运行模式与快捷预设"
+
+msgid "Opt121/249"
+msgstr "Opt121/249"
+
+msgid "Optical ingress active"
+msgstr "光口上行就绪"
+
+msgid "Option 121 routes"
+msgstr "Option 121 路由数"
+
+msgid "Optional client ID"
+msgstr "可选客户端 ID"
+
+msgid "Optional token"
+msgstr "可选访问令牌"
+
+msgid "Overview"
+msgstr "概览"
+
+msgid "P2 IQ Count"
+msgstr "P2 IQ 计数"
+
+msgid "PON Uplink"
+msgstr "PON 上行"
+
+msgid "PPE Standalone"
+msgstr "PPE 独立模式"
+
+msgid "PPE standalone"
+msgstr "PPE 独立模式"
+
+msgid "PPE standalone mode"
+msgstr "PPE 独立模式"
+
+msgid "Packets"
+msgstr "报文数"
+
+msgid "Path"
+msgstr "路径"
+
+msgid "Pinned FDB: %s"
+msgstr "已固定 FDB：%s"
+
+msgid "Pins service MAC on the service port to prevent Error-1302 flapping."
+msgstr "在业务端口固定静态 MAC，防止 Error-1302 漂移。"
+
+msgid "Pipeline disabled"
+msgstr "流水线已禁用"
+
+msgid "Playlist ready"
+msgstr "播放列表就绪"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Port isolation ready"
+msgstr "端口隔离就绪"
+
+msgid "Ports"
+msgstr "端口"
+
+msgid "Precache (KiB)"
+msgstr "预缓存（KiB）"
+
+msgid "Preset loaded. Review VLAN IDs and click Save and apply."
+msgstr "预设已载入，请核对 VLAN ID 后点击保存并应用。"
+
+msgid "Preview (first %d of %d channels)"
+msgstr "预览（前 %d / 共 %d 个频道）"
+
+msgid "Proxy Engine"
+msgstr "代理引擎"
+
+msgid "Proxy URL"
+msgstr "代理播放地址"
+
+msgid "Proxy off"
+msgstr "代理已关闭"
+
+msgid "Publish /playlist.m3u"
+msgstr "发布 /playlist.m3u"
+
+msgid "Published /playlist.m3u"
+msgstr "已发布 /playlist.m3u"
+
+msgid "Published playlist files"
+msgstr "已发布播放列表文件"
+
+msgid "Publishing"
+msgstr "正在发布"
+
+msgid "QDMA0 / QDMA1 Free"
+msgstr "QDMA0 / QDMA1 空闲"
+
+msgid "RPC request failed"
+msgstr "RPC 请求失败"
+
+msgid "RTSP User-Agent"
+msgstr "RTSP User-Agent"
+
+msgid "RTSP replay"
+msgstr "RTSP 回放"
+
+msgid "Raw tick"
+msgstr "原始心跳计数"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Rejoin interval (s)"
+msgstr "重加间隔（秒）"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "Removed %s"
+msgstr "已移除 %s"
+
+msgid "Request and install"
+msgstr "请求并安装"
+
+msgid "Ring buffer (KiB)"
+msgstr "环形缓冲（KiB）"
+
+msgid "Role"
+msgstr "角色"
+
+msgid "Role applied"
+msgstr "角色已应用"
+
+msgid "Route table"
+msgstr "路由表"
+
+msgid "Routed"
+msgstr "路由模式"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "SQM"
+msgstr "SQM"
+
+msgid "Save and apply"
+msgstr "保存并应用"
+
+msgid "Save interface & interval"
+msgstr "保存接口与间隔"
+
+msgid "Saved %d groups"
+msgstr "已保存 %d 个组播组"
+
+msgid "Saved and applied"
+msgstr "已保存并应用"
+
+msgid "Saved and reloaded"
+msgstr "已保存并重载"
+
+msgid "Select a valid hart and role (0 or 6)"
+msgstr "请选择有效的核心和角色（0 或 6）"
+
+msgid "Selected"
+msgstr "已选中"
+
+msgid "Sent"
+msgstr "已发送"
+
+msgid "Service"
+msgstr "业务"
+
+msgid "Service & Mcast VLAN"
+msgstr "业务与组播 VLAN"
+
+msgid "Service VLAN"
+msgstr "业务 VLAN"
+
+msgid "Service VLAN ID"
+msgstr "业务 VLAN ID"
+
+msgid "Service bridge port"
+msgstr "业务网桥端口"
+
+msgid "Set Hart %d to role \"%s\"?"
+msgstr "将核心 %d 的角色设置为“%s”吗？"
+
+msgid "Single-Channel URL Generator"
+msgstr "单频道地址生成器"
+
+msgid "Single-Wire"
+msgstr "单线复用"
+
+msgid "Slot"
+msgstr "槽位"
+
+msgid "Source"
+msgstr "源地址"
+
+msgid "Source playlist (rtp:// or udp://)"
+msgstr "源播放列表（rtp:// 或 udp://）"
+
+msgid "Source protocol"
+msgstr "源协议"
+
+msgid "Stalled"
+msgstr "停滞"
+
+msgid "Standard OpenWrt RTP/UDP-to-HTTP relay for legacy IPTV players."
+msgstr "标准 OpenWrt RTP/UDP 转 HTTP 代理，兼容传统 IPTV 播放器。"
+
+msgid "Standard routing"
+msgstr "常规路由"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "State"
+msgstr "状态"
+
+msgid "Static FDB MAC (optional)"
+msgstr "静态 FDB MAC（可选）"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Stream"
+msgstr "流地址"
+
+msgid "Stream URL copied to clipboard"
+msgstr "播放地址已复制到剪贴板"
+
+msgid "Supervisor"
+msgstr "监督控制"
+
+msgid "Sync Option 121 to main"
+msgstr "同步 Option 121 至主表"
+
+msgid "Sync Option 121 to main table"
+msgstr "同步 Option 121 至主表"
+
+msgid "TR-471 / custom"
+msgstr "TR-471 / 自定义"
+
+msgid "Table %s"
+msgstr "路由表 %s"
+
+msgid "Telecom Dual 45+51"
+msgstr "电信双 VLAN 45+51"
+
+msgid "Telecom VLAN 43"
+msgstr "电信 VLAN 43"
+
+msgid "This board operates in PPE standalone mode without NPU harts. The group keeper can still hold IGMP memberships for upstream forwarding."
+msgstr "当前板型运行在 PPE 独立模式（无 NPU 核心），仍可使用组成员保持器维持上游组播转发。"
+
+msgid "This board operates in PPE standalone mode without NPU harts. The group keeper can still hold IGMP memberships."
+msgstr "当前板卡运行在 PPE 独立模式（无 NPU 核心），仍可通过组播保持器维持 IGMP 成员关系。"
+
+msgid "Toggle"
+msgstr "开关"
+
+msgid "Total IQ"
+msgstr "总 IQ"
+
+msgid "Total Throughput"
+msgstr "总吞吐量"
+
+msgid "Transferred"
+msgstr "已传输"
+
+msgid "Tuning Parameters"
+msgstr "调优参数"
+
+msgid "Tunnel / IPv6"
+msgstr "隧道 / IPv6"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "UDP rcvbuf (KiB)"
+msgstr "UDP 接收缓冲（KiB）"
+
+msgid "URL prefix"
+msgstr "URL 前缀"
+
+msgid "Unassigned"
+msgstr "未分配"
+
+msgid "Unicast Flood"
+msgstr "单播泛洪"
+
+msgid "Unicast Proxy"
+msgstr "单播代理"
+
+msgid "Unicast proxy (FCC/RTSP)"
+msgstr "单播代理（FCC/RTSP）"
+
+msgid "Unicast proxy (UDP relay)"
+msgstr "单播代理（UDP 转发）"
+
+msgid "Unicast proxy (built-in)"
+msgstr "单播代理（内置）"
+
+msgid "Unicast proxy (legacy)"
+msgstr "单播代理（传统）"
+
+msgid "Unicast/FCC interface"
+msgstr "单播 / FCC 接口"
+
+msgid "Unicom Dual 3964+4000"
+msgstr "联通双 VLAN 3964+4000"
+
+msgid "Updated"
+msgstr "更新时间"
+
+msgid "Updated %s · 4s refresh"
+msgstr "更新于 %s · 每 4 秒刷新"
+
+msgid "Updated %s · 5s refresh"
+msgstr "更新于 %s · 每 5 秒刷新"
+
+msgid "Updated with warning"
+msgstr "已更新（含警告）"
+
+msgid "Updates immediately as you change mode, VLANs, ports, or toggles below before saving."
+msgstr "在保存前切换模式、VLAN、端口或开关时立即刷新预览。"
+
+msgid "Uplink L3 interface"
+msgstr "上行 L3 接口"
+
+msgid "Uplink interface"
+msgstr "上行接口"
+
+msgid "Uptime"
+msgstr "运行时长"
+
+msgid "VLAN topology, DHCP Option 60/61/121/249, Error-1302 bridge guard, and IGMP snooping"
+msgstr "VLAN 拓扑、DHCP Option 60/61/121/249、Error-1302 网桥防护与 IGMP 侦听"
+
+msgid "VLAN topology, DHCP Option 60/61/121/249, Error-1302 bridge guard, and IGMP snooping."
+msgstr "VLAN 拓扑、DHCP Option 60/61/121/249、Error-1302 网桥防护与 IGMP 侦听。"
+
+msgid "VLANs and DHCP Options"
+msgstr "VLAN 与 DHCP 选项"
+
+msgid "VLANs, DHCP Options & Guard Controls"
+msgstr "VLAN、DHCP 选项与防护控制"
+
+msgid "Waiting"
+msgstr "等待中"
+
+msgid "Wi-Fi RX / WED"
+msgstr "Wi-Fi 接收 / WED"
+
+msgid "Wi-Fi TX + CoDel"
+msgstr "Wi-Fi 发送 + CoDel"
+
+msgid "airoha-soc-ctl is not installed. NPU and FE telemetry is unavailable."
+msgstr "未安装 airoha-soc-ctl，NPU 与 FE 遥测不可用。"
+
+msgid "default"
+msgstr "默认"
+
+msgid "default multicast IF"
+msgstr "默认组播接口"
+
+msgid "groups"
+msgstr "个组"
+
+msgid "no data"
+msgstr "无数据"
+
+msgid "no response"
+msgstr "无响应"
+
+msgid "omcproxy IGMP proxy"
+msgstr "omcproxy IGMP 代理"
+
+msgid "routes"
+msgstr "条路由"
+
+msgid "xPON DBA / OAM"
+msgstr "xPON DBA / OAM"
+
+msgid "Configure OpenNPU ↗"
+msgstr "前往 OpenNPU 配置 ↗"
+
+msgid "OpenNPU multicast-to-unicast offload, IGMP group keeper, and FE dataplane health."
+msgstr "OpenNPU 组播转单播卸载、IGMP 组播守护及 FE 数据面健康状态。"
+
+msgid "M2U Offload Hart"
+msgstr "M2U 承载核心"
+
+msgid "Not Assigned"
+msgstr "未分配"
+
+msgid "Assign IPTV M2U (role 6) in OpenNPU"
+msgstr "请在 OpenNPU 协处理器中分配 IPTV M2U（角色 6）"

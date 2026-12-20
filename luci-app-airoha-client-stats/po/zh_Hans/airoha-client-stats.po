@@ -1,17 +1,58 @@
 # SPDX-License-Identifier: GPL-2.0-only
 msgid ""
 msgstr ""
-"Content-Type: text/plain; charset=UTF-8\n"
+"Project-Id-Version: luci-app-airoha-client-stats\n"
+"POT-Creation-Date: 2026-12-20 00:00+0800\n"
+"PO-Revision-Date: 2026-12-20 00:00+0800\n"
+"Last-Translator: Airoha Open SoC Enablement Stack\n"
+"Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "IPv6 address"
-msgstr "IPv6 地址"
+msgid "Active Clients"
+msgstr "在线客户端"
 
-msgid "Upload rate"
-msgstr "上传速率"
+msgid "Client"
+msgstr "客户端"
 
-msgid "Download rate"
+msgid "Conntrack Unavailable"
+msgstr "连接追踪不可用"
+
+msgid "DL"
+msgstr "下行"
+
+msgid "Download"
 msgstr "下载速率"
 
-msgid "Total traffic (up / down)"
-msgstr "累计流量 (上传 / 下载)"
+msgid "IPv4"
+msgstr "IPv4 地址"
+
+msgid "IPv4 / IPv6"
+msgstr "IPv4 / IPv6 地址"
+
+msgid "MAC"
+msgstr "MAC 地址"
+
+msgid "No active clients recorded."
+msgstr "暂无在线客户端记录。"
+
+msgid "Online Clients"
+msgstr "在线终端"
+
+msgid "Total"
+msgstr "总计"
+
+msgid "Total Traffic"
+msgstr "累计流量"
+
+msgid "UL"
+msgstr "上行"
+
+msgid "Unnamed"
+msgstr "未命名"
+
+msgid "Upload"
+msgstr "上传速率"

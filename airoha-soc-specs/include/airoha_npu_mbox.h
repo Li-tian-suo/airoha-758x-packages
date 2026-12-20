@@ -42,7 +42,181 @@ enum airoha_npu_func_id {
     AIROHA_MFUNC_DBA    = 3, /* xPON T-CONT DBA queue monitor */
     AIROHA_MFUNC_TR471  = 4, /* Wire-speed UDP TR-471 speedtest */
     AIROHA_MFUNC_M2U    = 5, /* Clean-room 0-CPU IPTV Multicast-to-Unicast */
-    AIROHA_MFUNC_SQM    = 6, /* Clean-room RV32 FQ-CoDel shaper */
+    AIROHA_MFUNC_SQM    = 6, /* Clean-room RV32 FQ-CoDel shaper (UL/DL) */
+    AIROHA_MFUNC_DPI    = 7, /* Clean-room RV32 L7 DPI & Audit Aggregator */
+};
+
+/* -------------------------------------------------------------------------
+ * Shared Micro-App Mailbox Opcodes & Payloads (must fit within 240B slot)
+ * ------------------------------------------------------------------------- */
+
+/* AIROHA_MFUNC_SQM opcodes (independent per-hart UL / DL instances) */
+#define AIROHA_NPU_SQM_CMD_GET_STATS      0U
+#define AIROHA_NPU_SQM_CMD_RESET_STATS    1U
+#define AIROHA_NPU_SQM_CMD_SET_CONFIG     2U
+#define AIROHA_NPU_SQM_CMD_ENQUEUE_PROBE  3U
+
+struct airoha_npu_sqm_probe_req {
+    uint32_t proto;
+    uint8_t  src_ip[4];
+    uint8_t  dst_ip[4];
+    uint16_t sport;
+    uint16_t dport;
+    uint16_t pkt_len;
+    uint8_t  qid;
+    uint8_t  count;          /* 1..16 synthetic frames to enqueue+drain */
+};
+
+struct airoha_npu_sqm_stats {
+    uint32_t enqueued;
+    uint32_t dequeued;
+    uint32_t emitted;
+    uint32_t drop_limit;
+    uint32_t drop_flowlim;
+    uint32_t drop_aqm;
+    uint32_t drop_cookie;
+    uint32_t drop_ring;
+    uint32_t queue_len;
+    uint32_t total_drops;
+    uint32_t aqm_drops;
+    uint32_t queue_cap;
+    uint32_t flow_queues;
+    uint32_t disabled_pass;
+    uint32_t direction;      /* 0 = Uplink (WAN), 1 = Downlink (LAN) */
+    uint32_t hart_id;
+};
+
+/* AIROHA_MFUNC_TUNNEL opcodes (independent per-hart Encap / Decap instances) */
+#define AIROHA_NPU_TUN_CMD_SET_VXLAN      0U
+#define AIROHA_NPU_TUN_CMD_SET_SRV6       1U
+#define AIROHA_NPU_TUN_CMD_SET_MAPT       2U
+#define AIROHA_NPU_TUN_CMD_SET_MTU        3U
+#define AIROHA_NPU_TUN_CMD_GET_STATS      4U
+#define AIROHA_NPU_TUN_CMD_SELF_TEST      5U
+
+struct airoha_npu_tunnel_stats {
+    uint32_t encap_ok;
+    uint32_t decap_ok;
+    uint32_t mtu_errors;
+    uint32_t fmt_errors;
+    uint32_t room_errors;
+    uint32_t direction;      /* 0 = Encap, 1 = Decap */
+    uint32_t hart_id;
+    uint32_t reserved;
+};
+
+/* AIROHA_MFUNC_DPI opcodes (RV32 L7 DPI & Audit Stream Aggregator) */
+#define AIROHA_NPU_DPI_CMD_GET_STATS      0U
+#define AIROHA_NPU_DPI_CMD_RESET_STATS    1U
+#define AIROHA_NPU_DPI_CMD_CLEAR_RULES    2U
+#define AIROHA_NPU_DPI_CMD_ADD_RULE       3U
+#define AIROHA_NPU_DPI_CMD_CLASSIFY_PKT   4U
+#define AIROHA_NPU_DPI_CMD_AUDIT_INGEST   5U
+#define AIROHA_NPU_DPI_CMD_AUDIT_DRAIN    6U
+
+#define AIROHA_NPU_DPI_MAX_RULES          64U
+#define AIROHA_NPU_DPI_MAX_BUCKETS        64U
+#define AIROHA_NPU_DPI_RULE_LEN           48U
+#define AIROHA_NPU_DPI_HOST_LEN           64U
+#define AIROHA_NPU_DPI_PKT_SAMPLE_MAX     192U
+#define AIROHA_NPU_DPI_AUDIT_BATCH_MAX    8U
+#define AIROHA_NPU_DPI_AUDIT_DRAIN_MAX    6U
+
+enum airoha_npu_dpi_l7_proto {
+    AIROHA_NPU_DPI_L7_UNKNOWN   = 0,
+    AIROHA_NPU_DPI_L7_TLS_SNI   = 1,
+    AIROHA_NPU_DPI_L7_HTTP_HOST = 2,
+    AIROHA_NPU_DPI_L7_BT_PEER   = 3,
+    AIROHA_NPU_DPI_L7_BT_DHT    = 4,
+    AIROHA_NPU_DPI_L7_BT_UTP    = 5,
+    AIROHA_NPU_DPI_L7_STUN      = 6,
+};
+
+#define AIROHA_NPU_DPI_PKT_F_AUDIT        (1U << 0) /* Also fold hit into audit bucket */
+#define AIROHA_NPU_DPI_RULE_F_EXACT       (1U << 0) /* Exact host match (else suffix) */
+#define AIROHA_NPU_DPI_RULE_F_BT          (1U << 1) /* Tag match as P2P/BT */
+
+struct airoha_npu_dpi_rule_req {
+    uint8_t  grp_id;
+    uint8_t  cos;
+    uint8_t  flags;
+    uint8_t  pattern_len;
+    char     pattern[AIROHA_NPU_DPI_RULE_LEN];
+};
+
+struct airoha_npu_dpi_pkt_req {
+    uint8_t  ip_proto;       /* 6 = TCP, 17 = UDP */
+    uint8_t  flags;          /* AIROHA_NPU_DPI_PKT_F_* */
+    uint16_t sport;          /* host byte order */
+    uint16_t dport;          /* host byte order */
+    uint16_t payload_len;    /* <= AIROHA_NPU_DPI_PKT_SAMPLE_MAX */
+    uint8_t  src_mac[6];
+    uint16_t pkt_bytes;      /* original full packet size for audit accounting */
+    uint8_t  payload[AIROHA_NPU_DPI_PKT_SAMPLE_MAX];
+};
+
+struct airoha_npu_dpi_pkt_rsp {
+    uint8_t  matched;        /* 1 if rule or P2P/STUN matched */
+    uint8_t  l7_proto;       /* enum airoha_npu_dpi_l7_proto */
+    uint8_t  grp_id;
+    uint8_t  cos;
+    uint8_t  flags;          /* bit0=bt_p2p, bit1=rule_hit, bit2=host_extracted */
+    uint8_t  host_len;
+    uint16_t reserved;
+    char     host[AIROHA_NPU_DPI_HOST_LEN];
+};
+
+struct airoha_npu_dpi_audit_event {
+    uint8_t  mac[6];
+    uint8_t  grp_id;
+    uint8_t  l7_proto;
+    uint32_t rx_bytes;
+    uint32_t tx_bytes;
+    uint32_t hits;
+    uint32_t ts_sec;
+};
+
+struct airoha_npu_dpi_audit_batch {
+    uint32_t count;          /* 1..AIROHA_NPU_DPI_AUDIT_BATCH_MAX */
+    uint32_t reserved;
+    struct airoha_npu_dpi_audit_event events[AIROHA_NPU_DPI_AUDIT_BATCH_MAX];
+};
+
+struct airoha_npu_dpi_audit_bucket {
+    uint8_t  mac[6];
+    uint8_t  grp_id;
+    uint8_t  l7_proto;
+    uint32_t hits;
+    uint32_t last_ts;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+};
+
+struct airoha_npu_dpi_audit_drain_rsp {
+    uint32_t total_active;
+    uint32_t returned;
+    uint32_t next_idx;
+    uint32_t reserved;
+    struct airoha_npu_dpi_audit_bucket buckets[AIROHA_NPU_DPI_AUDIT_DRAIN_MAX];
+};
+
+struct airoha_npu_dpi_stats {
+    uint32_t pkts_classified;
+    uint32_t tls_sni_hits;
+    uint32_t http_host_hits;
+    uint32_t p2p_bt_hits;
+    uint32_t stun_hits;
+    uint32_t rule_matches;
+    uint32_t active_rules;
+    uint32_t max_rules;
+    uint32_t audit_events_in;
+    uint32_t audit_batches_in;
+    uint32_t audit_buckets_active;
+    uint32_t audit_bucket_evictions;
+    uint32_t audit_drains;
+    uint32_t parse_errors;
+    uint32_t hart_id;
+    uint32_t reserved;
 };
 
 union airoha_npu_mbox_arg {
@@ -66,7 +240,16 @@ struct airoha_npu_mbox_slot {
     uint8_t  payload[240];
 } __attribute__((aligned(256)));
 
-_Static_assert(sizeof(union airoha_npu_mbox_arg)   == 2,   "mbox_arg must be 16-bit");
-_Static_assert(sizeof(struct airoha_npu_mbox_slot) == 256, "mbox_slot must be 256B aligned");
+_Static_assert(sizeof(union airoha_npu_mbox_arg)               == 2,   "mbox_arg must be 16-bit");
+_Static_assert(sizeof(struct airoha_npu_mbox_slot)             == 256, "mbox_slot must be 256B aligned");
+_Static_assert(sizeof(struct airoha_npu_sqm_probe_req)         <= 240, "sqm_probe_req fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_sqm_stats)             == 64,  "sqm_stats must be 64B");
+_Static_assert(sizeof(struct airoha_npu_tunnel_stats)          == 32,  "tunnel_stats must be 32B");
+_Static_assert(sizeof(struct airoha_npu_dpi_rule_req)          <= 240, "dpi_rule_req fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_dpi_pkt_req)           <= 240, "dpi_pkt_req fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_dpi_pkt_rsp)           <= 240, "dpi_pkt_rsp fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_dpi_audit_batch)       <= 240, "dpi_audit_batch fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_dpi_audit_drain_rsp)   <= 240, "dpi_audit_drain_rsp fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_dpi_stats)             == 64,  "dpi_stats must be 64B");
 
 #endif /* AIROHA_NPU_MBOX_H */

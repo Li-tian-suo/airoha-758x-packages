@@ -13,7 +13,8 @@
 				"luci.airoha-npu": [
 					"setRole",
 					"resetHart",
-					"setPower"
+					"setPower",
+					"dpiSelftest"
 				]
 			}
 		}

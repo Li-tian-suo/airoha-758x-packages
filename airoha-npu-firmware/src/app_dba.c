@@ -137,15 +137,16 @@ static int dba_on_mbox(uint32_t hart_id, void *payload, uint16_t len)
 
 static void dba_poll(uint32_t hart_id)
 {
-    (void)hart_id;
     g_dba_poll++;
-    if ((g_dba_poll % NPU_DBA_SAMPLE_PERIOD) == 0u)
+    if ((g_dba_poll % NPU_DBA_SAMPLE_PERIOD) == 0u) {
+        npu_hart_mark_busy(hart_id);
         dba_sample();
+    }
 }
 
 static const struct npu_hart_app dba_app = {
     .name = "dba",
-    .preferred_hart = 3,
+    .preferred_hart = 4,
     .mbox_func_id = AIROHA_MFUNC_DBA,
     .init = dba_init,
     .on_mbox = dba_on_mbox,

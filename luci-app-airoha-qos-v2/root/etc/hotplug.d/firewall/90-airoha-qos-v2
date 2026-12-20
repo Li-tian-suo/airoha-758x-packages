@@ -1,5 +1,0 @@
-#!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
-# Keep kmod-airoha-dpi (0xff000000) DSCP & offload gate active after fw4 reloads.
-
-[ -x /usr/libexec/airoha-qos-v2-dpi-apply ] && /usr/libexec/airoha-qos-v2-dpi-apply gate-only >/dev/null 2>&1 || true

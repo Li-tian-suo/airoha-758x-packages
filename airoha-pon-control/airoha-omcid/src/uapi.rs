@@ -18,6 +18,9 @@ pub const MAX_VENDOR_LEN: usize = 64;
 pub const MAX_APP_NAME_LEN: usize = 32;
 pub const MAX_NETDEV_LEN: usize = 16;
 pub const SERIAL_NUMBER_LEN: usize = 8;
+pub const PLOAM_PASSWORD_LEN: usize = 10;
+pub const REG_ID_LEN: usize = 36;
+pub const MAC_LEN: usize = 6;
 
 // Common attributes.
 pub const A_VERSION: u16 = 1;
@@ -68,6 +71,12 @@ pub const XPON_A_KEY_SLOT: u16 = 26;
 pub const XPON_A_EVENT: u16 = 27;
 pub const XPON_A_ALLOC_ID: u16 = 28;
 pub const XPON_A_OMCI_GEM: u16 = 29;
+pub const XPON_A_SUPPORTED_MODES: u16 = 30;
+pub const XPON_A_PLOAM_PASSWORD: u16 = 31;
+pub const XPON_A_REG_ID_BYTES: u16 = 32;
+pub const XPON_A_ONU_MAC: u16 = 33;
+pub const XPON_A_FACTORY_MAC: u16 = 34;
+pub const XPON_A_ONU_MAC_OVERRIDE: u16 = 35;
 
 // xPON events.
 pub const XPON_EVENT_LINE_UP: u32 = 1;

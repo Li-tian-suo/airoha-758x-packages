@@ -1,0 +1,49 @@
+{
+	"admin/onu/iptv": {
+		"title": "IPTV",
+		"order": 50,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-iptv"
+			]
+		}
+	},
+	"admin/onu/iptv/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "airoha-iptv/overview"
+		}
+	},
+	"admin/onu/iptv/proxy": {
+		"title": "Unicast Proxy",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "airoha-iptv/proxy"
+		}
+	},
+	"admin/onu/iptv/m2u": {
+		"title": "M2U Offload",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "airoha-iptv/m2u"
+		}
+	},
+	"admin/network/airoha-iptv": {
+		"action": {
+			"type": "alias",
+			"path": "admin/onu/iptv"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-iptv"
+			]
+		}
+	}
+}

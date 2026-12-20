@@ -33,7 +33,7 @@ function run_cli_json(args) {
 	for (let a in args)
 		push(quoted, "'" + replace('' + a, "'", "'\\''") + "'");
 
-	const fd = popen(join(' ', quoted) + ' 2>&1', 'r');
+	const fd = popen(join(' ', quoted) + ' 2>/dev/null', 'r');
 	if (!fd)
 		return null;
 
@@ -67,6 +67,8 @@ function read_thermals() {
 			max_mc = mc;
 	}
 
+	let bosa_mc = null;
+
 	const hw_dirs = glob('/sys/class/hwmon/hwmon*') || [];
 	for (let dir in sort(hw_dirs)) {
 		const chip = read_trim(dir + '/name') || replace(dir, /^.*\//, '');
@@ -82,17 +84,48 @@ function read_thermals() {
 			const lbl_path = replace(inp, /_input$/, '_label');
 			const lbl = read_trim(lbl_path) || chip;
 			push(zones, { name: lbl, chip: chip, source: 'hwmon', temp_mC: mc });
+			if (bosa_mc == null && match(lc(lbl + ' ' + chip), /bosa|sfp|en7572|opt/) && mc > -50000 && mc < 150000)
+				bosa_mc = mc;
 			if (max_mc == null && mc > -50000 && mc < 150000)
 				max_mc = mc;
 		}
 	}
 
-	let bosa_mc = null;
-	const bosa = run_cli_json(['xpon', 'bosa']);
-	if (bosa != null && bosa.temperature_c != null) {
-		const bt = +bosa.temperature_c;
-		if (bt > -50 && bt < 150)
-			bosa_mc = int(bt * 1000);
+	if (bosa_mc == null) {
+		const bosa = run_cli_json(['xpon', 'bosa']);
+		if (bosa != null) {
+			const raw_bt = bosa.temperature_mc ?? bosa.temperature_mC ?? bosa.temp_mc ??
+				bosa.temp_mC ?? bosa.temperature_c ?? bosa.temp_c;
+			if (raw_bt != null) {
+				let bt = +raw_bt;
+				if (bt != null && bt == bt) {
+					/* Normalize degree C values (< 200) into milli-Celsius */
+					if (bt > -200 && bt < 200)
+						bt = bt * 1000;
+					const cand = int(bt);
+					if (cand > -50000 && cand < 150000)
+						bosa_mc = cand;
+				}
+			}
+		}
+	}
+
+	if (bosa_mc == null) {
+		let i2c_inputs = glob('/sys/bus/i2c/devices/0-0050/temp*_input') || [];
+		if (length(i2c_inputs) == 0)
+			i2c_inputs = glob('/sys/bus/i2c/devices/0-0050/hwmon/hwmon*/temp*_input') || [];
+		for (let inp in sort(i2c_inputs)) {
+			const raw_t = read_trim(inp);
+			if (raw_t == null || !match(raw_t, /^-?[0-9]+$/))
+				continue;
+			let mc = int(raw_t);
+			if (mc > 0 && mc < 200)
+				mc = mc * 1000;
+			if (mc > -50000 && mc < 150000) {
+				bosa_mc = mc;
+				break;
+			}
+		}
 	}
 
 	return {

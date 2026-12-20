@@ -108,12 +108,21 @@ struct airoha_xpon_dev {
 	unsigned long xg_mbi_last_reset;
 	u32 xg_mbi_resets;
 	bool los_active;
+	u8 factory_serial[AIROHA_NL_SERIAL_NUMBER_LEN];
+	u8 factory_mac[ETH_ALEN];
+	bool factory_mac_valid;
 	struct {
 		char loid[AIROHA_NL_MAX_LOID_LEN + 1];
 		char password[AIROHA_NL_MAX_PASSWORD_LEN + 1];
+		u8 ploam_password[AIROHA_NL_PLOAM_PASSWORD_LEN];
+		u8 ploam_password_len;
+		u8 reg_id_bytes[AIROHA_NL_REG_ID_LEN];
+		u8 reg_id_len;
 		u8 serial[AIROHA_NL_SERIAL_NUMBER_LEN];
 		u32 reg_id;
 		char vendor[AIROHA_NL_MAX_VENDOR_LEN + 1];
+		u8 onu_mac[ETH_ALEN];
+		bool onu_mac_override;
 		bool valid;
 	} auth;
 };
@@ -130,12 +139,38 @@ struct airoha_xpon_state_snapshot {
 	char netdev[IFNAMSIZ];
 };
 
+struct airoha_xpon_auth_update {
+	const char *loid;
+	const char *password;
+	const u8 *ploam_password;
+	size_t ploam_password_len;
+	bool have_ploam_password;
+	const u8 *reg_id_bytes;
+	size_t reg_id_len;
+	bool have_reg_id_bytes;
+	const u8 *serial;
+	size_t serial_len;
+	bool have_serial;
+	u32 reg_id;
+	bool have_reg_id;
+	const char *vendor;
+	const u8 *onu_mac;
+	bool have_onu_mac;
+};
+
 struct airoha_xpon_auth_snapshot {
 	char loid[AIROHA_NL_MAX_LOID_LEN + 1];
 	char password[AIROHA_NL_MAX_PASSWORD_LEN + 1];
+	u8 ploam_password[AIROHA_NL_PLOAM_PASSWORD_LEN];
+	u8 ploam_password_len;
+	u8 reg_id_bytes[AIROHA_NL_REG_ID_LEN];
+	u8 reg_id_len;
 	u8 serial[AIROHA_NL_SERIAL_NUMBER_LEN];
 	u32 reg_id;
 	char vendor[AIROHA_NL_MAX_VENDOR_LEN + 1];
+	u8 onu_mac[ETH_ALEN];
+	u8 factory_mac[ETH_ALEN];
+	u8 onu_mac_override;
 	u8 valid;
 };
 
@@ -157,9 +192,8 @@ struct airoha_xpon_stats_snapshot {
 struct airoha_xpon_dev *airoha_xpon_dev_acquire(void);
 void airoha_xpon_dev_release(void);
 int xpon_set_mode(struct airoha_xpon_dev *p, u32 mode);
-int xpon_auth_set(struct airoha_xpon_dev *p, const char *loid,
-		  const char *password, const u8 *serial, size_t serial_len,
-		  u32 reg_id, const char *vendor);
+int xpon_auth_set(struct airoha_xpon_dev *p,
+		  const struct airoha_xpon_auth_update *upd);
 int xpon_auth_get(struct airoha_xpon_dev *p, struct airoha_xpon_auth_snapshot *out);
 int xpon_state_get(struct airoha_xpon_dev *p, struct airoha_xpon_state_snapshot *out);
 int xpon_tconts_get(struct airoha_xpon_dev *p, struct airoha_xpon_tcont_snapshot *out);

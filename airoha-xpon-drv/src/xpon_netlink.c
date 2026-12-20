@@ -19,6 +19,7 @@
 #include <net/genetlink.h>
 #include <linux/errno.h>
 #include <linux/string.h>
+#include <linux/etherdevice.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 
@@ -49,6 +50,15 @@ static const struct nla_policy airoha_xpon_policy[AIROHA_XPON_A_MAX + 1] = {
 	[AIROHA_XPON_A_ALLOC_ID] = { .type = NLA_U32 },
 	[AIROHA_XPON_A_OMCI_GEM] = { .type = NLA_U32 },
 	[AIROHA_XPON_A_SUPPORTED_MODES] = { .type = NLA_U32 },
+	[AIROHA_XPON_A_PLOAM_PASSWORD] = { .type = NLA_BINARY,
+					   .len = AIROHA_NL_PLOAM_PASSWORD_LEN },
+	[AIROHA_XPON_A_REG_ID_BYTES] = { .type = NLA_BINARY,
+					 .len = AIROHA_NL_REG_ID_LEN },
+	[AIROHA_XPON_A_ONU_MAC] = { .type = NLA_BINARY,
+				    .len = AIROHA_NL_MAC_LEN },
+	[AIROHA_XPON_A_FACTORY_MAC] = { .type = NLA_BINARY,
+					.len = AIROHA_NL_MAC_LEN },
+	[AIROHA_XPON_A_ONU_MAC_OVERRIDE] = { .type = NLA_U8 },
 };
 
 static const struct genl_multicast_group airoha_xpon_mcgrps[] = {
@@ -197,14 +207,16 @@ static int xpon_nl_set_mode(struct sk_buff *skb, struct genl_info *info)
 
 static int xpon_nl_set_auth(struct sk_buff *skb, struct genl_info *info)
 {
+	struct airoha_xpon_auth_update upd = { 0 };
 	struct airoha_xpon_auth_snapshot out;
 	char loid[AIROHA_NL_MAX_LOID_LEN + 1] = { 0 };
 	char password[AIROHA_NL_MAX_PASSWORD_LEN + 1] = { 0 };
 	char vendor[AIROHA_NL_MAX_VENDOR_LEN + 1] = { 0 };
+	u8 ploam_pw[AIROHA_NL_PLOAM_PASSWORD_LEN] = { 0 };
+	u8 reg_id_bytes[AIROHA_NL_REG_ID_LEN] = { 0 };
 	u8 serial[AIROHA_NL_SERIAL_NUMBER_LEN] = { 0 };
-	bool have_loid = false, have_pw = false, have_vendor = false;
-	bool have_serial = false, any = false;
-	u32 reg_id = (u32)-1;
+	u8 onu_mac[AIROHA_NL_MAC_LEN] = { 0 };
+	bool any = false;
 	struct airoha_xpon_dev *p;
 	struct sk_buff *msg;
 	void *hdr;
@@ -213,13 +225,45 @@ static int xpon_nl_set_auth(struct sk_buff *skb, struct genl_info *info)
 	if (info->attrs[AIROHA_XPON_A_LOID]) {
 		nla_strscpy(loid, info->attrs[AIROHA_XPON_A_LOID],
 			    sizeof(loid));
-		have_loid = true;
+		upd.loid = loid;
 		any = true;
 	}
 	if (info->attrs[AIROHA_XPON_A_PASSWORD]) {
 		nla_strscpy(password, info->attrs[AIROHA_XPON_A_PASSWORD],
 			    sizeof(password));
-		have_pw = true;
+		upd.password = password;
+		any = true;
+	}
+	if (info->attrs[AIROHA_XPON_A_PLOAM_PASSWORD]) {
+		struct nlattr *a = info->attrs[AIROHA_XPON_A_PLOAM_PASSWORD];
+		int len = nla_len(a);
+
+		if (len < 0 || len > (int)AIROHA_NL_PLOAM_PASSWORD_LEN) {
+			NL_SET_ERR_MSG(info->extack,
+				       "PLOAM_PASSWORD must be 0..10 bytes");
+			return -EINVAL;
+		}
+		if (len > 0)
+			nla_memcpy(ploam_pw, a, len);
+		upd.ploam_password = ploam_pw;
+		upd.ploam_password_len = (size_t)len;
+		upd.have_ploam_password = true;
+		any = true;
+	}
+	if (info->attrs[AIROHA_XPON_A_REG_ID_BYTES]) {
+		struct nlattr *a = info->attrs[AIROHA_XPON_A_REG_ID_BYTES];
+		int len = nla_len(a);
+
+		if (len < 0 || len > (int)AIROHA_NL_REG_ID_LEN) {
+			NL_SET_ERR_MSG(info->extack,
+				       "REG_ID_BYTES must be 0..36 bytes");
+			return -EINVAL;
+		}
+		if (len > 0)
+			nla_memcpy(reg_id_bytes, a, len);
+		upd.reg_id_bytes = reg_id_bytes;
+		upd.reg_id_len = (size_t)len;
+		upd.have_reg_id_bytes = true;
 		any = true;
 	}
 	if (info->attrs[AIROHA_XPON_A_SERIAL_NUMBER]) {
@@ -231,17 +275,39 @@ static int xpon_nl_set_auth(struct sk_buff *skb, struct genl_info *info)
 			return -EINVAL;
 		}
 		nla_memcpy(serial, a, sizeof(serial));
-		have_serial = true;
+		upd.serial = serial;
+		upd.serial_len = sizeof(serial);
+		upd.have_serial = true;
 		any = true;
 	}
 	if (info->attrs[AIROHA_XPON_A_REG_ID]) {
-		reg_id = nla_get_u32(info->attrs[AIROHA_XPON_A_REG_ID]);
+		upd.reg_id = nla_get_u32(info->attrs[AIROHA_XPON_A_REG_ID]);
+		upd.have_reg_id = true;
 		any = true;
 	}
 	if (info->attrs[AIROHA_XPON_A_VENDOR]) {
 		nla_strscpy(vendor, info->attrs[AIROHA_XPON_A_VENDOR],
 			    sizeof(vendor));
-		have_vendor = true;
+		upd.vendor = vendor;
+		any = true;
+	}
+	if (info->attrs[AIROHA_XPON_A_ONU_MAC]) {
+		struct nlattr *a = info->attrs[AIROHA_XPON_A_ONU_MAC];
+
+		if (nla_len(a) != AIROHA_NL_MAC_LEN) {
+			NL_SET_ERR_MSG(info->extack,
+				       "ONU_MAC must be exactly 6 bytes");
+			return -EINVAL;
+		}
+		nla_memcpy(onu_mac, a, sizeof(onu_mac));
+		if (!is_zero_ether_addr(onu_mac) &&
+		    !is_valid_ether_addr(onu_mac)) {
+			NL_SET_ERR_MSG(info->extack,
+				       "ONU_MAC must be a valid unicast MAC or all-zeros to reset");
+			return -EINVAL;
+		}
+		upd.onu_mac = onu_mac;
+		upd.have_onu_mac = true;
 		any = true;
 	}
 	if (!any) {
@@ -255,10 +321,12 @@ static int xpon_nl_set_auth(struct sk_buff *skb, struct genl_info *info)
 		NL_SET_ERR_MSG(info->extack, "xPON device not present");
 		return -ENODEV;
 	}
-	xpon_auth_set(p, have_loid ? loid : NULL, have_pw ? password : NULL,
-		      have_serial ? serial : NULL,
-		      have_serial ? sizeof(serial) : 0, reg_id,
-		      have_vendor ? vendor : NULL);
+	ret = xpon_auth_set(p, &upd);
+	if (ret) {
+		airoha_xpon_dev_release();
+		xpon_nl_errno(info, ret);
+		return ret;
+	}
 	xpon_auth_get(p, &out);
 	airoha_xpon_dev_release();
 
@@ -295,10 +363,20 @@ static int xpon_nl_get_auth(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 	if (nla_put_string(msg, AIROHA_XPON_A_LOID, out.loid) ||
 	    nla_put_string(msg, AIROHA_XPON_A_PASSWORD, out.password) ||
+	    nla_put(msg, AIROHA_XPON_A_PLOAM_PASSWORD, out.ploam_password_len,
+		    out.ploam_password) ||
+	    nla_put(msg, AIROHA_XPON_A_REG_ID_BYTES, out.reg_id_len,
+		    out.reg_id_bytes) ||
 	    nla_put(msg, AIROHA_XPON_A_SERIAL_NUMBER, sizeof(out.serial),
 		    out.serial) ||
 	    nla_put_u32(msg, AIROHA_XPON_A_REG_ID, out.reg_id) ||
 	    nla_put_string(msg, AIROHA_XPON_A_VENDOR, out.vendor) ||
+	    nla_put(msg, AIROHA_XPON_A_ONU_MAC, sizeof(out.onu_mac),
+		    out.onu_mac) ||
+	    nla_put(msg, AIROHA_XPON_A_FACTORY_MAC, sizeof(out.factory_mac),
+		    out.factory_mac) ||
+	    nla_put_u8(msg, AIROHA_XPON_A_ONU_MAC_OVERRIDE,
+		       out.onu_mac_override) ||
 	    nla_put_u8(msg, AIROHA_XPON_A_AUTH_VALID, out.valid)) {
 		nlmsg_free(msg);
 		return -EMSGSIZE;

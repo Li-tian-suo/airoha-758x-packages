@@ -45,10 +45,10 @@ int npu_notify_handle(uint32_t hart_id, void *payload, uint16_t len)
     case NPU_NOTIFY_CMD_SET_ROLE: {
         uint32_t *p = (uint32_t *)slot->payload;
 
-        if (len < 4u)
+        if (len < 4u || p[0] > NPU_ROLE_MAX)
             return NPU_RPC_EINVAL;
         if (hart_id < NPU_HARTS_MAX)
-            npu_sh.role_id[hart_id] = p[0];
+            npu_rebind_hart_role(hart_id, p[0]);
         slot->payload_bytes = 0u;
         return NPU_RPC_OK;
     }

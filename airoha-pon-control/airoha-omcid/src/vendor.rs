@@ -17,6 +17,7 @@ pub enum VendorKind {
     Zte,
     Nokia,
     Bell,
+    Gemtek,
     Generic,
 }
 
@@ -27,7 +28,54 @@ impl VendorKind {
             Self::Zte => "zte",
             Self::Nokia => "nokia",
             Self::Bell => "bell",
+            Self::Gemtek => "gemtek",
             Self::Generic => "generic",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarrierKind {
+    Auto,
+    Ctc,
+    Cuc,
+    Cmcc,
+}
+
+impl CarrierKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "ctc" => Some(Self::Ctc),
+            "cuc" | "cucc" => Some(Self::Cuc),
+            "cmcc" => Some(Self::Cmcc),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ctc => "ctc",
+            Self::Cuc => "cuc",
+            Self::Cmcc => "cmcc",
+        }
+    }
+
+    pub fn default_operator_id(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Ctc => Some("CTC "),
+            Self::Cuc => Some("CUCC"),
+            Self::Cmcc => Some("CMCC"),
+        }
+    }
+
+    pub fn vendor_ext_class(self) -> Option<u16> {
+        match self {
+            Self::Ctc => Some(crate::me::CLASS_VENDOR_HW_FFF9),
+            Self::Cuc => Some(crate::me::CLASS_VENDOR_HW_FFB1),
+            Self::Auto | Self::Cmcc => None,
         }
     }
 }
@@ -262,6 +310,23 @@ pub static BELL_PROFILE: VendorProfile = VendorProfile {
     naming: &BELL_NAMING,
 };
 
+pub static GEMTEK_PROFILE: VendorProfile = VendorProfile {
+    kind: VendorKind::Gemtek,
+    display_name: "Gemtek",
+    vendor_ids: &["AXON", "GMTK"],
+    veip_classes: &[CLASS_VEIP],
+    pptp_uni_class: CLASS_PPTP_ETHERNET_UNI,
+    supports_veip: true,
+    prefer_veip: false,
+    default_vlan_tpid: TPID_8021Q,
+    prefers_extended_omci: true,
+    tcont_count: 32,
+    priority_queues: 8,
+    gem_port_count: 256,
+    me_id_seed: 1,
+    naming: &GENERIC_NAMING,
+};
+
 pub static GENERIC_PROFILE: VendorProfile = VendorProfile {
     kind: VendorKind::Generic,
     display_name: "Generic G.988",
@@ -280,11 +345,12 @@ pub static GENERIC_PROFILE: VendorProfile = VendorProfile {
 };
 
 pub fn all_profiles() -> &'static [&'static VendorProfile] {
-    static ALL: [&VendorProfile; 5] = [
+    static ALL: [&VendorProfile; 6] = [
         &HUAWEI_PROFILE,
         &ZTE_PROFILE,
         &NOKIA_PROFILE,
         &BELL_PROFILE,
+        &GEMTEK_PROFILE,
         &GENERIC_PROFILE,
     ];
     &ALL
@@ -426,11 +492,19 @@ mod tests {
         assert_eq!(select_profile(None, Some("ZTEG")).kind, VendorKind::Zte);
         assert_eq!(select_profile(None, Some("ALCL")).kind, VendorKind::Nokia);
         assert_eq!(select_profile(None, Some("BELL")).kind, VendorKind::Bell);
+        assert_eq!(select_profile(None, Some("AXON10502603")).kind, VendorKind::Gemtek);
+        assert_eq!(select_profile(None, Some("GMTK")).kind, VendorKind::Gemtek);
         assert_eq!(select_profile(None, Some("FHTT")).kind, VendorKind::Generic);
         assert_eq!(select_profile(Some("zte"), Some("HWTC")).kind, VendorKind::Zte);
         assert_eq!(select_profile(Some("auto"), Some("NOKIA")).kind, VendorKind::Nokia);
         assert!(profile_by_vendor_id("HWTC").is_ok());
+        assert!(profile_by_vendor_id("AXON").is_ok());
+        assert!(profile_by_vendor_id("GMTK").is_ok());
         assert!(profile_by_vendor_id("XXXX").is_err());
+        assert_eq!(CarrierKind::parse("ctc").unwrap().default_operator_id(), Some("CTC "));
+        assert_eq!(CarrierKind::parse("cuc").unwrap().default_operator_id(), Some("CUCC"));
+        assert_eq!(CarrierKind::parse("cmcc").unwrap().default_operator_id(), Some("CMCC"));
+        assert_eq!(CarrierKind::parse("auto").unwrap().default_operator_id(), None);
     }
 
     #[test]

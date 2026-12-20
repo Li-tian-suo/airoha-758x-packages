@@ -210,13 +210,19 @@ function norm_ifstatus(data) {
 		if (type(addrs) == 'array' && length(addrs) > 0 && type(addrs[0]) == 'object')
 			ipv4 = as_string(addrs[0].address);
 
+		let ipv6 = null;
+		const addrs6 = pick(r, ['ipv6-address', 'ipv6_address']);
+		if (type(addrs6) == 'array' && length(addrs6) > 0 && type(addrs6[0]) == 'object')
+			ipv6 = as_string(addrs6[0].address);
+
 		push(out, {
 			name: as_string(pick(r, ['interface', 'name'])),
 			up: as_bool(r.up),
 			device: as_string(pick(r, ['l3_device', 'device'])),
 			proto: as_string(r.proto),
 			uptime: as_number(r.uptime),
-			ipv4: ipv4
+			ipv4: ipv4,
+			ipv6: ipv6
 		});
 	}
 	return out;
@@ -256,7 +262,7 @@ function read_network_cfg() {
 	const seenParent = {};
 
 	function add_parent(name, source) {
-		if (name == null || (name in seenParent)) return;
+		if (name == null || name == 'lo' || (name in seenParent)) return;
 		seenParent[name] = true;
 		push(parents, { name: name, source: source });
 	}
@@ -315,9 +321,52 @@ function read_network_cfg() {
 		if (nd != null) add_parent(nd, 'pon');
 	}
 
+	/* Filter out loopback and br-lan unless explicitly referenced by an active WAN member. */
+	const wan_br_ifaces = {};
+	let br_lan_wanted = false;
+	if ('br-lan' in seenParent) {
+		const wan_zone = {};
+		try {
+			const fw = cursor();
+			if (fw && fw.load('firewall')) {
+				fw.foreach('firewall', 'zone', function(s) {
+					if (as_string(s.name) != 'wan') return;
+					for (let n in normalize_ports(s.network))
+						wan_zone[n] = true;
+				});
+			}
+		}
+		catch (e) {}
+
+		for (let it in interfaces) {
+			if (!it.name || it.name == 'lan' || it.name == 'lan6' || it.name == 'loopback')
+				continue;
+			if (it.device != null && (it.device == 'br-lan' || index(it.device, 'br-lan.') == 0)) {
+				if ((it.name in wan_zone) || match(lc(it.name), /^wan/))
+					wan_br_ifaces[it.name] = true;
+			}
+		}
+		if (length(keys(wan_br_ifaces)) > 0) {
+			const st_if = ubus_interfaces();
+			if (st_if.ok) {
+				for (let it in st_if.data) {
+					if (it.up === true && (it.name in wan_br_ifaces))
+						br_lan_wanted = true;
+				}
+			}
+		}
+	}
+
+	const filtered_parents = [];
+	for (let p in parents) {
+		if (p.name == 'lo') continue;
+		if (p.name == 'br-lan' && !br_lan_wanted) continue;
+		push(filtered_parents, p);
+	}
+
 	return {
 		ok: true,
-		data: { devices: devices, bridges: bridges, interfaces: interfaces, parents: parents }
+		data: { devices: devices, bridges: bridges, interfaces: interfaces, parents: filtered_parents }
 	};
 }
 
@@ -559,12 +608,119 @@ function set_tracking(req) {
 	return { ok: true, enabled: enabled, tcn_enabled: tcn_en };
 }
 
+function read_srcmac_sync() {
+	const procPath = '/proc/net/airoha_ppe_srcmac';
+	if (!access(procPath, 'r'))
+		return { available: false, entries: {} };
+	const entries = {};
+	try {
+		const raw = readfile(procPath) || '';
+		for (let line in split(raw, '\n')) {
+			const m = match(lc(trim(line)), /([0-9a-f]{2}(?::[0-9a-f]{2}){5})\s+(?:->\s*)?([a-z0-9_.-]+)/);
+			if (m)
+				entries[m[1]] = m[2];
+		}
+	}
+	catch (e) {}
+	return { available: true, entries: entries };
+}
+
+function read_trim(path) {
+	try {
+		const raw = readfile(path);
+		return raw != null ? trim(raw) : null;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function read_clients() {
+	const out = [];
+	const raw = read_trim('/tmp/dhcp.leases');
+	if (!raw || !length(raw))
+		return out;
+	for (let line in split(raw, '\n')) {
+		const parts = split(trim(line), /\s+/);
+		if (length(parts) < 4)
+			continue;
+		const mac = lc(parts[1]);
+		if (!match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+			continue;
+		const host = (parts[3] == '*') ? '' : parts[3];
+		push(out, {
+			expires: as_int(parts[0]) ?? 0,
+			mac: mac,
+			ip: parts[2],
+			hostname: host
+		});
+	}
+	return out;
+}
+
+function read_sys_bytes(dev) {
+	if (!dev || !match(dev, /^[A-Za-z0-9_.-]+$/))
+		return null;
+	const base = '/sys/class/net/' + dev + '/statistics/';
+	const rx = read_trim(base + 'rx_bytes');
+	const tx = read_trim(base + 'tx_bytes');
+	if (rx == null && tx == null)
+		return null;
+	return {
+		rx_bytes: as_number(rx) ?? 0,
+		tx_bytes: as_number(tx) ?? 0
+	};
+}
+
+function read_ports() {
+	const names = ['lan1', 'lan2', 'lan3', 'lan4', 'pon0'];
+	const out = [];
+	for (let nm in names) {
+		const dir = '/sys/class/net/' + nm;
+		if (!access(dir, 'r'))
+			continue;
+		const carrier = read_trim(dir + '/carrier');
+		const operstate = read_trim(dir + '/operstate') ?? 'unknown';
+		const spd = as_int(read_trim(dir + '/speed'));
+		const stats = read_sys_bytes(nm) || { rx_bytes: 0, tx_bytes: 0 };
+		const up = (carrier == '1') || (operstate == 'up');
+		push(out, {
+			name: nm,
+			up: up,
+			operstate: operstate,
+			speed_mbps: (spd != null && spd > 0) ? spd : null,
+			rx_bytes: stats.rx_bytes,
+			tx_bytes: stats.tx_bytes
+		});
+	}
+	return out;
+}
+
+function read_dev_stats(ifres) {
+	const out = {};
+	if (!ifres || !ifres.ok || type(ifres.data) != 'array')
+		return out;
+	for (let it in ifres.data) {
+		const dev = it.device;
+		if (!dev || (dev in out))
+			continue;
+		const st = read_sys_bytes(dev);
+		if (st != null)
+			out[dev] = st;
+	}
+	return out;
+}
+
 function overview() {
-	const res = { cli: cli_path(), tracking: read_tracking() };
+	const res = { cli: cli_path(), tracking: read_tracking(), srcmac_sync: read_srcmac_sync() };
 
 	res.netcfg = read_network_cfg();
 	res.bindings = read_bindings();
 	res.ifstatus = ubus_interfaces();
+	res.clients = read_clients();
+	res.ports = read_ports();
+	res.dev_stats = read_dev_stats(res.ifstatus);
+	res.ts = time();
 
 	if (!res.cli) {
 		res.error = 'airoha-soc-ctl is not installed';
@@ -595,6 +751,9 @@ function add_dial(req) {
 	const proto = as_string(req.args?.proto);
 	const username = as_string(req.args?.username);
 	const password = (type(req.args?.password) == 'string') ? req.args.password : '';
+	const ipaddr = as_string(req.args?.ipaddr);
+	const netmask = as_string(req.args?.netmask) ?? '255.255.255.0';
+	const gateway = as_string(req.args?.gateway);
 
 	if (name == null || !match(name, /^[A-Za-z0-9_]{1,15}$/))
 		return { ok: false, error: 'interface name must be 1 to 15 characters of letters, digits or underscore' };
@@ -602,10 +761,16 @@ function add_dial(req) {
 		return { ok: false, error: 'parent device is missing or invalid' };
 	if (vlan == null || vlan < 0 || vlan > 4094)
 		return { ok: false, error: 'VLAN must be an integer between 0 and 4094' };
-	if (proto != 'pppoe' && proto != 'dhcp' && proto != 'dhcpv6')
-		return { ok: false, error: 'proto must be pppoe, dhcp or dhcpv6' };
+	if (proto != 'pppoe' && proto != 'dhcp' && proto != 'dhcpv6' && proto != 'static')
+		return { ok: false, error: 'proto must be pppoe, dhcp, dhcpv6 or static' };
 	if (proto == 'pppoe' && (username == null || length(username) > 64))
 		return { ok: false, error: 'PPPoE username is required and must be at most 64 characters' };
+	if (proto == 'static' && (ipaddr == null || !match(ipaddr, /^[0-9.]+$/)))
+		return { ok: false, error: 'static IPv4 address is required' };
+	if (proto == 'static' && !match(netmask, /^[0-9.]+$/))
+		return { ok: false, error: 'netmask must be a valid IPv4 address' };
+	if (proto == 'static' && gateway != null && !match(gateway, /^[0-9.]+$/))
+		return { ok: false, error: 'gateway must be a valid IPv4 address' };
 	if (length(password) > 64)
 		return { ok: false, error: 'password must be at most 64 characters' };
 
@@ -643,6 +808,12 @@ function add_dial(req) {
 		if (length(password))
 			ctx.set('network', name, 'password', password);
 	}
+	else if (proto == 'static') {
+		ctx.set('network', name, 'ipaddr', ipaddr);
+		ctx.set('network', name, 'netmask', netmask);
+		if (gateway != null)
+			ctx.set('network', name, 'gateway', gateway);
+	}
 
 	try {
 		ctx.commit('network');
@@ -663,6 +834,8 @@ function delete_dial(req) {
 
 	if (name == null || !match(name, /^[A-Za-z0-9_]{1,15}$/))
 		return { ok: false, error: 'invalid interface name' };
+	if (name == 'lan' || name == 'loopback')
+		return { ok: false, error: 'refusing to delete protected interface' };
 
 	const ctx = open_network();
 	if (ctx == null)
@@ -678,7 +851,7 @@ function delete_dial(req) {
 		return { ok: false, error: 'interface not found' };
 
 	const proto = as_string(target.proto);
-	if (proto != 'pppoe' && proto != 'dhcp' && proto != 'dhcpv6')
+	if (proto != 'pppoe' && proto != 'dhcp' && proto != 'dhcpv6' && proto != 'static')
 		return { ok: false, error: 'refusing to delete an interface that is not a dial protocol' };
 
 	const dev = as_string(target.device) ?? as_string(target.ifname);
@@ -952,7 +1125,7 @@ return {
 			call: overview
 		},
 		addDial: {
-			args: { name: '', parent: '', vlan: 0, proto: '', username: '', password: '' },
+			args: { name: '', parent: '', vlan: 0, proto: '', username: '', password: '', ipaddr: '', netmask: '', gateway: '' },
 			call: add_dial
 		},
 		deleteDial: {

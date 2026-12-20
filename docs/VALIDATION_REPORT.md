@@ -43,7 +43,7 @@ AN7581/AN7583/AN7552 hardware. No board was available in this session.
 | Kernel modules | clean OpenWrt package build | 8 modules PASS: npu, ifc-qos, ppe-ext, eip93, wfo, bosa, pon-phy, xpon |
 | Firmware package | OpenWrt `airoha-npu-firmware` clean build | PASS |
 | Userspace packages | clean OpenWrt build | 4 packages PASS: common, omcid, oamd, soc-ctl |
-| LuCI packages | clean OpenWrt build | 6 packages PASS: pon, npu, qos-v2, iptv-v2, multiwan, ftrr |
+| LuCI packages | clean OpenWrt build | 6 packages PASS: pon, npu, qos, iptv, multiwan, fttr |
 | Register headers | shared library under `airoha-soc-specs/include` | PASS — IFC TCAM, PPE, EIP93, xPON, BOSA and PON-PHY register definitions promoted; module headers are thin local interface wrappers |
 | LuCI static checks | agent-side JSON, JS syntax/minify, ucode compile, `msgfmt`, PO msgid set diff | PASS for the six app packages |
 | Device torture modes | M2/M3/M4 on real silicon | NOT RUN — no target hardware |

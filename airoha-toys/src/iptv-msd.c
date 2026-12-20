@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * airoha-iptv-msd: Ultra-lightweight Multicast / FCC / RTSP to HTTP Unicast Hub
- * Adapted from fxfall/ZWRT airoha-iptv-msd (GPL-2.0-only) for Airoha AN7581/AN7583 IPTV v2 Fusion.
+ * Adapted from fxfall/ZWRT airoha-iptv-msd (GPL-2.0-only) for Airoha AN7581/AN7583 IPTV.
  *
  * Combines msd_lite (shared power-of-2 ring-buffer hub, 188B MPEG-TS sync
  * precache burst, slow-client protection, periodic IGMP rejoin) with rtp2httpd
@@ -45,9 +45,9 @@
 #define MAX_UDP_PKT		1600
 #define HTTP_REQ_MAX		2048
 #define PLAYLIST_MAX_BYTES	(2U * 1024U * 1024U)
-#define PLAYLIST_M3U_PATH	"/var/run/airoha-iptv-v2/playlist.m3u"
-#define PLAYLIST_TXT_PATH	"/var/run/airoha-iptv-v2/playlist.txt"
-#define PLAYLIST_MCAST_PATH	"/var/run/airoha-iptv-v2/playlist-mcast.m3u"
+#define PLAYLIST_M3U_PATH	"/var/run/airoha-iptv/playlist.m3u"
+#define PLAYLIST_TXT_PATH	"/var/run/airoha-iptv/playlist.txt"
+#define PLAYLIST_MCAST_PATH	"/var/run/airoha-iptv/playlist-mcast.m3u"
 #define HTTP_HDR_OUT_MAX	1024
 #define RTSP_BUF_MAX		8192
 #define RTSP_RING_SIZE		(512U * 1024U)
@@ -1529,7 +1529,7 @@ static void serve_playlist_file(struct http_client *c, const char *filepath,
 {
 	int fd = open(filepath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
-		send_http_error(c, 404, "Playlist not generated yet. Add or import channels in LuCI IPTV v2.\n");
+		send_http_error(c, 404, "Playlist not generated yet. Add or import channels in LuCI IPTV.\n");
 		return;
 	}
 	struct stat st;

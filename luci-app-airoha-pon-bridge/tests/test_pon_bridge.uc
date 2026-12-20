@@ -149,7 +149,7 @@ function mock_uci(store) {
 		airoha_multiwan: [
 			{ '.name': 'global', '.type': 'global', enabled: '0' }
 		],
-		airoha_iptv_v2: [
+		airoha_iptv: [
 			{ '.name': 'global', '.type': 'global', enabled: '1', mode: 'bridge' },
 			{ '.name': 'uplink', '.type': 'uplink', upstream_tagged: '1', upstream_vid: '43', mcast_vid: '45', lan_ports: ['lan3'] }
 		],
@@ -169,8 +169,8 @@ function mock_uci(store) {
 	check(cfg.global.enabled === true && length(cfg.bridges) === 1 && cfg.bridges[0].vid === '41', 'load_config parses global & bridges');
 	let mw = pb.inspect_multiwan(u);
 	check(mw.installed === true && mw.enabled === false, 'inspect_multiwan');
-	let iptv = pb.inspect_iptv_v2(u);
-	check(iptv.active === true && iptv.upstream_vid === 43 && iptv.mcast_vid === 45 && iptv.downstream_ports[0] === 'lan3', 'inspect_iptv_v2');
+	let iptv = pb.inspect_iptv(u);
+	check(iptv.active === true && iptv.upstream_vid === 43 && iptv.mcast_vid === 45 && iptv.downstream_ports[0] === 'lan3', 'inspect_iptv');
 	let net = pb.inspect_network(u);
 	check(net.br_lan_section === 'cfg01' && length(net.br_lan_ports) === 4 && length(net.native_wans) === 2, 'inspect_network');
 	check(net.pon_vlans[0] === 3961 && net.pon_vlans[1] === 3964, 'inspect_network prioritizes WAN pon0.<vid> before device 8021q VLANs');
@@ -300,12 +300,12 @@ function mock_uci(store) {
 	);
 	check(!rdupp.ok && has_code(rdupp.errors, 'DUP_PORT_UNTAGGED') && has_code(rdupp.errors, 'DUP_PORT_TAGGED'), 'blocks duplicate untagged & tagged ports');
 
-	/* IPTV_V2_CONFLICT */
+	/* IPTV_CONFLICT */
 	let riptv = pb.compile_plan(
 		{ global: { enabled: true }, bridges: [{ id: 'b1', enabled: true, uplink_dev: 'pon0', vid: '43', untagged_ports: ['lan3'] }] },
-		{ present_ports: ['lan1', 'lan2', 'lan3', 'lan4'], iptv_v2: { installed: true, active: true, upstream_vid: 43, mcast_vid: 45, downstream_ports: ['lan3'] } }
+		{ present_ports: ['lan1', 'lan2', 'lan3', 'lan4'], iptv: { installed: true, active: true, upstream_vid: 43, mcast_vid: 45, downstream_ports: ['lan3'] } }
 	);
-	check(!riptv.ok && has_code(riptv.errors, 'IPTV_V2_CONFLICT'), 'blocks IPTV v2 VLAN & port conflict');
+	check(!riptv.ok && has_code(riptv.errors, 'IPTV_CONFLICT'), 'blocks Airoha IPTV VLAN & port conflict');
 
 	/* UNMANAGED_BRIDGE_CONFLICT & UNMANAGED_VLAN_CONFLICT + preserves unmanaged port out of br-lan */
 	let runm = pb.compile_plan(

@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -87,6 +88,9 @@
 #define CTC_BRANCH_OBJ_INST_30 0x37U
 #define CTC_BRANCH_EXT_ATTR 0xC7U
 #define CTC_LEAF_ONU_SN 0x0001U
+#define CTC_LEAF_FIRMWARE_VER 0x0002U
+#define CTC_LEAF_CHIPSET_ID 0x0003U
+#define CTC_LEAF_CAPABILITIES 0x0004U
 #define CTC_LEAF_VLAN 0x0017U
 
 #define CTC_SET_OK 0x80U
@@ -97,6 +101,11 @@
 #define MAX_VLAN_OBJECTS 32U
 #define CTC_VLAN_MAX_DATA 64U
 #define CTC_EQUIPMENT_ID_LEN 20U
+#define CTC_MODEL_LEN 20U
+#define CTC_VER_STR_LEN 16U
+#define CTC_MAX_VERSIONS 8U
+#define OAM_STATUS_PATH "/var/run/airoha-oam.json"
+#define OAM_STATUS_TMP_PATH "/var/run/airoha-oam.json.tmp"
 
 struct ctc_vlan_entry {
 	bool valid;
@@ -153,8 +162,20 @@ struct oamd {
 	int mode;
 	bool mode_forced;
 	bool loid_left_pad;
+	bool ieee_only;
 	uint8_t ctc_oui[3];
+	uint8_t ctc_versions[CTC_MAX_VERSIONS];
+	size_t ctc_version_count;
+	uint8_t active_ctc_version;
 	char equipment_id[CTC_EQUIPMENT_ID_LEN + 1];
+	char model[CTC_MODEL_LEN + 1];
+	char hardware_version[CTC_VER_STR_LEN + 1];
+	char software_version[CTC_VER_STR_LEN + 1];
+	char firmware_version[CTC_VER_STR_LEN + 1];
+	uint8_t chipset_id[8];
+	bool chipset_id_set;
+	uint8_t ge_ports;
+	uint8_t llid_count;
 	struct ctc_vlan_entry vlan_table[MAX_VLAN_OBJECTS];
 	uint32_t active_ctc_obj;
 
@@ -198,6 +219,7 @@ struct oamd {
 	uint64_t last_state_poll_ns;
 	uint64_t rx_mpcp_frames;
 	uint64_t rx_oam_frames;
+	uint64_t tx_oam_frames;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -291,23 +313,25 @@ static bool parse_hex_serial(const char *text, uint8_t out[AIROHA_NL_SERIAL_NUMB
 	return true;
 }
 
-static bool parse_ctc_oui(const char *text, uint8_t out[3])
+static bool parse_hex_bytes(const char *text, uint8_t *out, size_t out_len)
 {
-	char compact[6];
+	char compact[64];
 	size_t i, n = 0;
 
-	if (text == NULL)
+	if (text == NULL || out_len * 2 > sizeof(compact))
 		return false;
+	if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+		text += 2;
 	for (i = 0; text[i] != '\0'; i++) {
-		if (text[i] == ':' || text[i] == '-')
+		if (text[i] == ':' || text[i] == '-' || text[i] == ' ')
 			continue;
-		if (n >= sizeof(compact))
+		if (n >= out_len * 2)
 			return false;
 		compact[n++] = text[i];
 	}
-	if (n != sizeof(compact))
+	if (n != out_len * 2)
 		return false;
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < out_len; i++) {
 		uint8_t hi, lo;
 
 		if (!hex_nibble(compact[i * 2], &hi) || !hex_nibble(compact[i * 2 + 1], &lo))
@@ -315,6 +339,222 @@ static bool parse_ctc_oui(const char *text, uint8_t out[3])
 		out[i] = (uint8_t)((hi << 4) | lo);
 	}
 	return true;
+}
+
+static bool parse_ctc_oui(const char *text, uint8_t out[3])
+{
+	return parse_hex_bytes(text, out, 3);
+}
+
+static bool parse_ctc_versions(const char *text, uint8_t out[CTC_MAX_VERSIONS], size_t *count)
+{
+	const char *p = text;
+	size_t n = 0;
+
+	if (text == NULL)
+		return false;
+	while (*p != '\0') {
+		char tok[8];
+		size_t tlen = 0;
+		unsigned long val;
+		char *end = NULL;
+
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (*p == '\0')
+			break;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != ',') {
+			if (tlen + 1 >= sizeof(tok))
+				return false;
+			tok[tlen++] = *p++;
+		}
+		tok[tlen] = '\0';
+		if (n >= CTC_MAX_VERSIONS)
+			break;
+		errno = 0;
+		val = strtoul(tok, &end, 16);
+		if (errno != 0 || end == tok || *end != '\0' || val == 0 || val > 0xffUL)
+			return false;
+		out[n++] = (uint8_t)val;
+	}
+	if (n == 0)
+		return false;
+	*count = n;
+	return true;
+}
+
+static bool parse_range_u8(const char *text, uint8_t min_v, uint8_t max_v, uint8_t *out)
+{
+	unsigned long val;
+	char *end = NULL;
+
+	if (text == NULL || *text == '\0')
+		return false;
+	errno = 0;
+	val = strtoul(text, &end, 0);
+	if (errno != 0 || end == text || *end != '\0' || val < min_v || val > max_v)
+		return false;
+	*out = (uint8_t)val;
+	return true;
+}
+
+static uint8_t highest_ctc_version(const struct oamd *o, uint8_t peer_max)
+{
+	uint8_t best = 0;
+	size_t i;
+
+	for (i = 0; i < o->ctc_version_count; i++) {
+		uint8_t v = o->ctc_versions[i];
+
+		if (peer_max != 0 && v > peer_max)
+			continue;
+		if (v > best)
+			best = v;
+	}
+	if (best != 0)
+		return best;
+	if (o->ctc_version_count > 0)
+		return o->ctc_versions[0];
+	return 0x30U;
+}
+
+static void json_write_escaped(FILE *fp, const char *s)
+{
+	const unsigned char *p = (const unsigned char *)(s ? s : "");
+
+	fputc('"', fp);
+	for (; *p != '\0'; p++) {
+		switch (*p) {
+		case '"':
+			fputs("\\\"", fp);
+			break;
+		case '\\':
+			fputs("\\\\", fp);
+			break;
+		case '\n':
+			fputs("\\n", fp);
+			break;
+		case '\r':
+			fputs("\\r", fp);
+			break;
+		case '\t':
+			fputs("\\t", fp);
+			break;
+		default:
+			if (*p < 0x20U)
+				fprintf(fp, "\\u%04x", *p);
+			else
+				fputc((int)*p, fp);
+			break;
+		}
+	}
+	fputc('"', fp);
+}
+
+static const char *oam_state_str(const struct oamd *o)
+{
+	if (!o->oam_started)
+		return "idle";
+	if (o->extended_complete)
+		return "extended";
+	if (o->standard_complete)
+		return "standard";
+	return "discovery";
+}
+
+static const char *auth_state_str(const struct oamd *o)
+{
+	switch (o->auth_state) {
+	case OAM_AUTH_REQUESTED:
+		return "requested";
+	case OAM_AUTH_OK:
+		return "ok";
+	case OAM_AUTH_FAILED:
+		return "failed";
+	default:
+		return "none";
+	}
+}
+
+static void write_status_json(const struct oamd *o)
+{
+	FILE *fp;
+	char versions_buf[64];
+	char oui_buf[16];
+	char mac_buf[24];
+	size_t i, vpos = 0;
+
+	versions_buf[0] = '\0';
+	for (i = 0; i < o->ctc_version_count; i++) {
+		int wrote = snprintf(versions_buf + vpos, sizeof(versions_buf) - vpos,
+				     "%s%02x", i == 0 ? "" : " ", o->ctc_versions[i]);
+		if (wrote <= 0 || (size_t)wrote >= sizeof(versions_buf) - vpos)
+			break;
+		vpos += (size_t)wrote;
+	}
+	snprintf(oui_buf, sizeof(oui_buf), "%02x%02x%02x",
+		 o->ctc_oui[0], o->ctc_oui[1], o->ctc_oui[2]);
+	snprintf(mac_buf, sizeof(mac_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 o->mac[0], o->mac[1], o->mac[2], o->mac[3], o->mac[4], o->mac[5]);
+
+	fp = fopen(OAM_STATUS_TMP_PATH, "w");
+	if (fp == NULL)
+		return;
+	fputs("{\"running\":true", fp);
+	fprintf(fp, ",\"pid\":%ld", (long)getpid());
+	fputs(",\"operator\":", fp);
+	json_write_escaped(fp, o->ieee_only ? "ieee" : "ctc");
+	fputs(",\"ctc_oui\":", fp);
+	json_write_escaped(fp, oui_buf);
+	fputs(",\"ctc_versions\":", fp);
+	json_write_escaped(fp, versions_buf);
+	fputs(",\"oam_state\":", fp);
+	json_write_escaped(fp, oam_state_str(o));
+	fputs(",\"auth_state\":", fp);
+	json_write_escaped(fp, auth_state_str(o));
+	fprintf(fp, ",\"llid\":%u", o->llid);
+	fputs(",\"pon_mac\":", fp);
+	json_write_escaped(fp, mac_buf);
+	fputs(",\"vendor_id\":", fp);
+	json_write_escaped(fp, o->auth.vendor);
+	fputs(",\"model\":", fp);
+	json_write_escaped(fp, o->model);
+	fputs(",\"hardware_version\":", fp);
+	json_write_escaped(fp, o->hardware_version);
+	fputs(",\"software_version\":", fp);
+	json_write_escaped(fp, o->software_version);
+	fputs(",\"firmware_version\":", fp);
+	json_write_escaped(fp, o->firmware_version);
+	fprintf(fp, ",\"ge_ports\":%u", o->ge_ports);
+	fprintf(fp, ",\"oam_rx\":%" PRIu64, o->rx_oam_frames);
+	fprintf(fp, ",\"oam_tx\":%" PRIu64, o->tx_oam_frames);
+	fprintf(fp, ",\"updated_at\":%" PRIu64 "}\n", (uint64_t)time(NULL));
+	fflush(fp);
+	fsync(fileno(fp));
+	fclose(fp);
+	chmod(OAM_STATUS_TMP_PATH, 0644);
+	if (rename(OAM_STATUS_TMP_PATH, OAM_STATUS_PATH) != 0)
+		unlink(OAM_STATUS_TMP_PATH);
+}
+
+static bool refresh_mac(struct oamd *o)
+{
+	struct ifreq ifr;
+
+	if (o->raw_fd < 0 || o->netdev[0] == '\0' || strlen(o->netdev) >= IFNAMSIZ)
+		return false;
+	memset(&ifr, 0, sizeof(ifr));
+	memcpy(ifr.ifr_name, o->netdev, strlen(o->netdev) + 1);
+	if (ioctl(o->raw_fd, SIOCGIFHWADDR, &ifr) < 0)
+		return false;
+	if (memcmp(o->mac, ifr.ifr_hwaddr.sa_data, sizeof(o->mac)) != 0) {
+		memcpy(o->mac, ifr.ifr_hwaddr.sa_data, sizeof(o->mac));
+		log_msg("updated live MAC on %s to %02x:%02x:%02x:%02x:%02x:%02x",
+			o->netdev, o->mac[0], o->mac[1], o->mac[2],
+			o->mac[3], o->mac[4], o->mac[5]);
+		return true;
+	}
+	return false;
 }
 
 static const char *mode_name(int mode)
@@ -516,6 +756,7 @@ static void send_register_req(struct oamd *o)
 	uint16_t discovery = 0;
 	size_t len;
 
+	refresh_mac(o);
 	memset(data, 0, sizeof(data));
 	data[0] = MPCP_FLAG_REGISTER;
 	data[1] = 1; /* pending grants */
@@ -752,11 +993,15 @@ static size_t build_local_info_tlv(struct oamd *o, uint8_t *value14)
 
 static size_t build_org_info_tlv(struct oamd *o, uint8_t *value5)
 {
+	uint8_t ver = o->active_ctc_version != 0
+			      ? o->active_ctc_version
+			      : highest_ctc_version(o, 0);
+
 	value5[0] = o->ctc_oui[0];
 	value5[1] = o->ctc_oui[1];
 	value5[2] = o->ctc_oui[2];
 	value5[3] = 0x01; /* extended OAM supported */
-	value5[4] = 0x01; /* CTC OAM version */
+	value5[4] = ver;  /* negotiated CTC OAM version */
 	return 5;
 }
 
@@ -770,6 +1015,7 @@ static void send_oam_info(struct oamd *o)
 	size_t pos = 0;
 	size_t len;
 
+	refresh_mac(o);
 	memset(data, 0, sizeof(data));
 	if (o->local_stable)
 		flags |= OAM_FLAG_LOCAL_STABLE;
@@ -786,14 +1032,18 @@ static void send_oam_info(struct oamd *o)
 	if (o->peer_info_valid)
 		pos = append_tlv(data, sizeof(data), pos, 0x02, o->peer_info,
 				 sizeof(o->peer_info));
-	build_org_info_tlv(o, org);
-	pos = append_tlv(data, sizeof(data), pos, 0xFE, org, sizeof(org));
+	if (!o->ieee_only) {
+		build_org_info_tlv(o, org);
+		pos = append_tlv(data, sizeof(data), pos, 0xFE, org, sizeof(org));
+	}
 	if (pos + 1 <= sizeof(data))
 		data[pos++] = 0x00; /* End of TLV marker */
 	len = build_oam_frame(frame, sizeof(frame), o->mac, flags, OAM_CODE_INFO,
 			      data, pos);
-	if (len != 0 && raw_send(o, frame, len) == 0)
+	if (len != 0 && raw_send(o, frame, len) == 0) {
+		o->tx_oam_frames++;
 		o->last_info_ns = now_ns();
+	}
 }
 
 static size_t fill_loid_password(uint8_t *dst, size_t dst_len, const char *src,
@@ -837,10 +1087,11 @@ static void send_ctc_auth_response(struct oamd *o)
 	pos += OAM_PASSWORD_LEN;
 	len = build_oam_frame(frame, sizeof(frame), o->mac, 0, OAM_CODE_ORG_SPECIFIC,
 			      data, pos);
-	if (len != 0)
-		raw_send(o, frame, len);
+	if (len != 0 && raw_send(o, frame, len) == 0)
+		o->tx_oam_frames++;
 	if (o->auth_state != OAM_AUTH_OK)
 		o->auth_state = OAM_AUTH_REQUESTED;
+	write_status_json(o);
 	log_msg("CTC Auth_Response sent (LOID %zu bytes, password %zu bytes)",
 		loid_len, password_len);
 }
@@ -865,7 +1116,7 @@ static void parse_oam_info(struct oamd *o, uint16_t flags, const uint8_t *data,
 			memcpy(o->peer_info, data + pos + 2, sizeof(o->peer_info));
 			o->peer_info_valid = true;
 			peer_local_seen = true;
-		} else if (type == 0xFE && length >= 7) {
+		} else if (!o->ieee_only && type == 0xFE && length >= 7) {
 			const uint8_t *value = data + pos + 2;
 
 			if (memcmp(value, o->ctc_oui, 3) == 0 && (value[3] & 0x01U) != 0) {
@@ -879,23 +1130,31 @@ static void parse_oam_info(struct oamd *o, uint16_t flags, const uint8_t *data,
 	if (peer_ext_seen) {
 		o->peer_ext_supported = true;
 		o->peer_ext_version = peer_ext_version;
+		o->active_ctc_version = highest_ctc_version(o, peer_ext_version);
 	}
 	if (peer_local_seen) {
+		bool changed = false;
+
 		if (!o->local_stable) {
 			o->local_stable = true;
+			changed = true;
 			log_msg("standard OAM discovery: local DTE satisfied");
 		}
 		if (o->local_stable && o->peer_stable &&
 		    (flags & OAM_FLAG_REMOTE_STABLE) != 0 && !o->standard_complete) {
 			o->standard_complete = true;
+			changed = true;
 			log_msg("standard OAM discovery complete");
 		}
-		if (o->standard_complete && o->peer_ext_supported &&
+		if (!o->ieee_only && o->standard_complete && o->peer_ext_supported &&
 		    !o->extended_complete) {
 			o->extended_complete = true;
-			log_msg("CTC extended OAM discovery complete (version %u)",
-				o->peer_ext_version);
+			changed = true;
+			log_msg("CTC extended OAM discovery complete (version 0x%02x)",
+				o->active_ctc_version);
 		}
+		if (changed)
+			write_status_json(o);
 	}
 }
 
@@ -980,15 +1239,29 @@ static void build_ctc_onu_sn(const struct oamd *o, uint8_t out[38])
 			memcpy(sn8, "ARHA", 4);
 		memcpy(sn8 + 4, o->mac + 2, 4);
 	}
-	/* Vendor ID (4B) + ONU Model/Serial suffix (4B) => consistent 8B vendor+serial. */
-	memcpy(out + 0, sn8, 4);
-	memcpy(out + 4, sn8 + 4, 4);
-	/* ONU ID (6B MAC) */
+	/* Vendor ID (4B) */
+	if (o->auth.vendor[0] != '\0')
+		memcpy(out + 0, o->auth.vendor, strnlen(o->auth.vendor, 4));
+	else
+		memcpy(out + 0, sn8, 4);
+	/* ONU Model (4B) */
+	if (o->model[0] != '\0')
+		memcpy(out + 4, o->model, strnlen(o->model, 4));
+	else
+		memcpy(out + 4, sn8 + 4, 4);
+	/* ONU ID (6B live MAC) */
 	memcpy(out + 8, o->mac, 6);
 	/* Hardware version (8B) */
-	memcpy(out + 14, "AN7581  ", 8);
-	/* Software version / CTC 3.0 equipment_id consistency (16B) */
-	if (o->equipment_id[0] != '\0')
+	if (o->hardware_version[0] != '\0')
+		memcpy(out + 14, o->hardware_version,
+		       strnlen(o->hardware_version, 8));
+	else
+		memcpy(out + 14, "AN7581  ", 8);
+	/* Software version / equipment_id consistency (16B) */
+	if (o->software_version[0] != '\0')
+		memcpy(out + 22, o->software_version,
+		       strnlen(o->software_version, 16));
+	else if (o->equipment_id[0] != '\0')
 		memcpy(out + 22, o->equipment_id,
 		       strnlen(o->equipment_id, 16));
 	else
@@ -1001,6 +1274,7 @@ static void handle_ctc_var_request(struct oamd *o, const uint8_t *data, size_t l
 	uint8_t frame[600];
 	size_t rpos = 0, pos = 4;
 
+	refresh_mac(o);
 	memcpy(resp + rpos, o->ctc_oui, 3);
 	rpos += 3;
 	resp[rpos++] = OAM_VAR_EXT_RESP_OPCODE;
@@ -1043,6 +1317,52 @@ static void handle_ctc_var_request(struct oamd *o, const uint8_t *data, size_t l
 			resp[rpos++] = (uint8_t)sizeof(sn);
 			memcpy(resp + rpos, sn, sizeof(sn));
 			rpos += sizeof(sn);
+		} else if (branch == CTC_BRANCH_EXT_ATTR && leaf == CTC_LEAF_FIRMWARE_VER) {
+			const char *fw = o->firmware_version[0] != '\0'
+						 ? o->firmware_version
+						 : (o->software_version[0] != '\0'
+							    ? o->software_version
+							    : "1.0.0");
+			size_t fw_len = strnlen(fw, 16);
+
+			if (rpos + 4 + fw_len > sizeof(resp))
+				break;
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = (uint8_t)fw_len;
+			memcpy(resp + rpos, fw, fw_len);
+			rpos += fw_len;
+		} else if (branch == CTC_BRANCH_EXT_ATTR && leaf == CTC_LEAF_CHIPSET_ID) {
+			if (rpos + 4 + sizeof(o->chipset_id) > sizeof(resp))
+				break;
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = (uint8_t)sizeof(o->chipset_id);
+			memcpy(resp + rpos, o->chipset_id, sizeof(o->chipset_id));
+			rpos += sizeof(o->chipset_id);
+		} else if (branch == CTC_BRANCH_EXT_ATTR && leaf == CTC_LEAF_CAPABILITIES) {
+			uint8_t cap[26];
+			uint8_t ports = o->ge_ports > 8 ? 8 : o->ge_ports;
+			uint8_t bmap = ports == 8 ? 0xffU : (uint8_t)((1U << ports) - 1U);
+
+			if (rpos + 4 + sizeof(cap) > sizeof(resp))
+				break;
+			memset(cap, 0, sizeof(cap));
+			cap[0] = 0x02U; /* GE service supported */
+			cap[1] = ports;
+			cap[9] = bmap; /* 8-byte big-endian GE port bitmap */
+			cap[21] = 0x08U; /* US queues */
+			cap[22] = 0x08U; /* max US queues per port */
+			cap[23] = 0x08U; /* DS queues */
+			cap[24] = 0x08U; /* max DS queues per port */
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = (uint8_t)sizeof(cap);
+			memcpy(resp + rpos, cap, sizeof(cap));
+			rpos += sizeof(cap);
 		} else if (branch == CTC_BRANCH_EXT_ATTR && leaf == CTC_LEAF_VLAN) {
 			struct ctc_vlan_entry *ve = ctc_vlan_find(o, o->active_ctc_obj);
 			uint8_t vlen = ve ? (uint8_t)(1U + ve->data_len) : 1U;
@@ -1071,8 +1391,8 @@ static void handle_ctc_var_request(struct oamd *o, const uint8_t *data, size_t l
 	if (rpos > 4) {
 		size_t flen = build_oam_frame(frame, sizeof(frame), o->mac, 0,
 					      OAM_CODE_ORG_SPECIFIC, resp, rpos);
-		if (flen != 0)
-			raw_send(o, frame, flen);
+		if (flen != 0 && raw_send(o, frame, flen) == 0)
+			o->tx_oam_frames++;
 	}
 }
 
@@ -1144,8 +1464,8 @@ static void handle_ctc_set_request(struct oamd *o, const uint8_t *data, size_t l
 	if (rpos > 4) {
 		size_t flen = build_oam_frame(frame, sizeof(frame), o->mac, 0,
 					      OAM_CODE_ORG_SPECIFIC, resp, rpos);
-		if (flen != 0)
-			raw_send(o, frame, flen);
+		if (flen != 0 && raw_send(o, frame, flen) == 0)
+			o->tx_oam_frames++;
 	}
 }
 
@@ -1191,10 +1511,12 @@ static void parse_ctc_auth(struct oamd *o, const uint8_t *data, size_t len)
 	case OAM_AUTH_SUCCESS:
 		o->auth_state = OAM_AUTH_OK;
 		o->provisioned = false;
+		write_status_json(o);
 		log_msg("CTC authentication succeeded");
 		break;
 	case OAM_AUTH_FAILURE:
 		o->auth_state = OAM_AUTH_FAILED;
+		write_status_json(o);
 		log_msg("CTC authentication failed (failure type 0x%02x)",
 			auth_len >= 1 ? data[7] : 0);
 		break;
@@ -1247,7 +1569,8 @@ static void handle_oam_frame(struct oamd *o, const uint8_t *frame, size_t len)
 		}
 		break;
 	case OAM_CODE_ORG_SPECIFIC:
-		parse_ctc_auth(o, data, data_len);
+		if (!o->ieee_only)
+			parse_ctc_auth(o, data, data_len);
 		break;
 	case OAM_CODE_VARIABLE_REQUEST:
 	case OAM_CODE_VARIABLE_RESPONSE:
@@ -1494,11 +1817,13 @@ static void oam_tick(struct oamd *o)
 		return;
 	}
 	if (!o->oam_started) {
+		refresh_mac(o);
 		oam_reset(o);
 		o->oam_started = true;
 		o->last_info_ns = 0;
 		o->last_oam_rx_ns = now_ns();
 		send_oam_info(o);
+		write_status_json(o);
 	}
 	if (o->auth_state == OAM_AUTH_OK && !o->provisioned)
 		provision_services(o);
@@ -1598,11 +1923,15 @@ static void poll_state_tick(struct oamd *o)
 	    now - o->last_state_poll_ns < (uint64_t)o->poll_ms)
 		return;
 	o->last_state_poll_ns = now;
-	if (!o->have_ctrl)
+	refresh_mac(o);
+	if (!o->have_ctrl) {
+		write_status_json(o);
 		return;
+	}
 	previous = o->line_state;
 	if (fetch_state(o) < 0) {
 		log_msg("GET_STATE failed: %s", airoha_nl_error(&o->ctrl));
+		write_status_json(o);
 		return;
 	}
 	if (previous != o->line_state) {
@@ -1616,6 +1945,7 @@ static void poll_state_tick(struct oamd *o)
 			log_msg("line state %d (polled)", o->line_state);
 		}
 	}
+	write_status_json(o);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1629,11 +1959,20 @@ static void usage(FILE *out)
 	      "Options:\n"
 	      "  --netdev IFNAME           xPON netdev (default from GET_STATE, usually pon0)\n"
 	      "  --mode 4|5|6|epon-1g|10gepon-asym|10gepon-sym\n"
+	      "  --operator ctc|ieee       OAM operator mode (default ctc)\n"
 	      "  --loid TEXT --password TEXT --sn HEX16 --reg-id N --vendor TEXT\n"
-	      "  --auth-file PATH          Read loid/password/sn/reg_id/vendor from 0600 file\n"
+	      "  --auth-file PATH          Read credentials and CTC fields from 0600 file\n"
 	      "  --loid-pad right|left     CTC LOID/password NUL padding (default right)\n"
 	      "  --ctc-oui HEX6|XX:XX:XX   CTC organization OUI (default 111111, Huawei bc:61:4e)\n"
 	      "  --oui HEX6|XX:XX:XX       Alias for --ctc-oui\n"
+	      "  --ctc-versions LIST       Space/comma-separated hex list (default \"21 30\")\n"
+	      "  --model TEXT              ONU model ID for CTC 0xC7/0x0001 (max 20 chars)\n"
+	      "  --hardware-version TEXT   Hardware version string (max 16 chars)\n"
+	      "  --software-version TEXT   Software version string (max 16 chars)\n"
+	      "  --firmware-version TEXT   Firmware version string (max 16 chars)\n"
+	      "  --chipset-id HEX16        8-byte CTC 0xC7/0x0003 chipset ID\n"
+	      "  --ge-ports 1..8           GE port count for CTC 0xC7/0x0004 (default 4)\n"
+	      "  --llid-count 1..8         LLID count (default 1)\n"
 	      "  --equipment-id TEXT       CTC 3.0 equipment ID (max 20 chars)\n"
 	      "  --poll-ms N               line-state polling interval (default 1000)\n"
 	      "  --oam-interval-ms N       steady OAM Information interval (default 1000)\n"
@@ -1687,6 +2026,11 @@ int main(int argc, char **argv)
 	o.ctc_oui[0] = 0x11;
 	o.ctc_oui[1] = 0x11;
 	o.ctc_oui[2] = 0x11;
+	o.ctc_versions[0] = 0x21;
+	o.ctc_versions[1] = 0x30;
+	o.ctc_version_count = 2;
+	o.ge_ports = 4;
+	o.llid_count = 1;
 	o.auth.reg_id = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -1699,49 +2043,7 @@ int main(int argc, char **argv)
 			return 0;
 		}
 	}
-	value = option(argc, argv, "--netdev");
-	if (value != NULL) {
-		if (strlen(value) >= IFNAMSIZ) {
-			log_msg("--netdev name is too long");
-			return 2;
-		}
-		snprintf(o.netdev, sizeof(o.netdev), "%s", value);
-	}
-	value = option(argc, argv, "--mode");
-	if (value != NULL) {
-		if (!parse_mode(value, &o.mode)) {
-			log_msg("invalid --mode %s", value);
-			return 2;
-		}
-		o.mode_forced = true;
-	}
-	value = option(argc, argv, "--ctc-oui");
-	if (value == NULL)
-		value = option(argc, argv, "--oui");
-	if (value != NULL && !parse_ctc_oui(value, o.ctc_oui)) {
-		log_msg("invalid --ctc-oui (need 6 hex digits or XX:XX:XX)");
-		return 2;
-	}
-	value = option(argc, argv, "--loid-pad");
-	if (value != NULL) {
-		if (strcmp(value, "left") == 0) {
-			o.loid_left_pad = true;
-		} else if (strcmp(value, "right") == 0) {
-			o.loid_left_pad = false;
-		} else {
-			log_msg("invalid --loid-pad %s (expected right or left)", value);
-			return 2;
-		}
-	}
-	value = option(argc, argv, "--equipment-id");
-	if (value != NULL) {
-		if (strlen(value) > CTC_EQUIPMENT_ID_LEN) {
-			log_msg("--equipment-id is too long (max %u chars)",
-				CTC_EQUIPMENT_ID_LEN);
-			return 2;
-		}
-		snprintf(o.equipment_id, sizeof(o.equipment_id), "%s", value);
-	}
+	/* Load --auth-file first so explicit CLI flags override file entries. */
 	value = option(argc, argv, "--auth-file");
 	if (value != NULL) {
 		FILE *af = fopen(value, "r");
@@ -1774,10 +2076,197 @@ int main(int argc, char **argv)
 						 "%.*s", (int)(sizeof(cli_auth.vendor) - 1),
 						 line + 7);
 					cli_auth.vendor_set = true;
+				} else if ((strncmp(line, "sn=", 3) == 0 ||
+					    strncmp(line, "serial=", 7) == 0)) {
+					const char *sv = (line[1] == 'n') ? line + 3 : line + 7;
+
+					if (parse_hex_serial(sv, cli_auth.serial))
+						cli_auth.serial_set = true;
+				} else if (strncmp(line, "reg_id=", 7) == 0 && line[7] != '\0') {
+					char *end = NULL;
+					unsigned long parsed;
+
+					errno = 0;
+					parsed = strtoul(line + 7, &end, 0);
+					if (errno == 0 && end != line + 7 && *end == '\0' &&
+					    parsed <= 0xffffffffUL) {
+						cli_auth.reg_id = (uint32_t)parsed;
+						cli_auth.reg_id_set = true;
+					}
+				} else if (strncmp(line, "operator=", 9) == 0 ||
+					   strncmp(line, "oam_operator=", 13) == 0) {
+					const char *ov = line[0] == 'o' && line[1] == 'a'
+								 ? line + 13
+								 : line + 9;
+
+					if (strcmp(ov, "ieee") == 0)
+						o.ieee_only = true;
+					else if (strcmp(ov, "ctc") == 0)
+						o.ieee_only = false;
+				} else if (strncmp(line, "ctc_oui=", 8) == 0 ||
+					   strncmp(line, "oui=", 4) == 0) {
+					const char *ov = line[0] == 'c' ? line + 8 : line + 4;
+
+					parse_ctc_oui(ov, o.ctc_oui);
+				} else if (strncmp(line, "ctc_versions=", 13) == 0 &&
+					   line[13] != '\0') {
+					parse_ctc_versions(line + 13, o.ctc_versions,
+							   &o.ctc_version_count);
+				} else if (strncmp(line, "loid_pad=", 9) == 0) {
+					if (strcmp(line + 9, "left") == 0)
+						o.loid_left_pad = true;
+					else if (strcmp(line + 9, "right") == 0)
+						o.loid_left_pad = false;
+				} else if (strncmp(line, "equipment_id=", 13) == 0 &&
+					   strlen(line + 13) <= CTC_EQUIPMENT_ID_LEN) {
+					snprintf(o.equipment_id, sizeof(o.equipment_id),
+						 "%.*s", (int)(sizeof(o.equipment_id) - 1),
+						 line + 13);
+				} else if ((strncmp(line, "model=", 6) == 0 ||
+					    strncmp(line, "oam_model=", 10) == 0)) {
+					const char *mv = line[0] == 'o' ? line + 10 : line + 6;
+
+					if (strlen(mv) <= CTC_MODEL_LEN)
+						snprintf(o.model, sizeof(o.model), "%.*s",
+							 (int)(sizeof(o.model) - 1), mv);
+				} else if (strncmp(line, "hardware_version=", 17) == 0 &&
+					   strlen(line + 17) <= CTC_VER_STR_LEN) {
+					snprintf(o.hardware_version, sizeof(o.hardware_version),
+						 "%.*s", (int)(sizeof(o.hardware_version) - 1),
+						 line + 17);
+				} else if (strncmp(line, "software_version=", 17) == 0 &&
+					   strlen(line + 17) <= CTC_VER_STR_LEN) {
+					snprintf(o.software_version, sizeof(o.software_version),
+						 "%.*s", (int)(sizeof(o.software_version) - 1),
+						 line + 17);
+				} else if (strncmp(line, "firmware_version=", 17) == 0 &&
+					   strlen(line + 17) <= CTC_VER_STR_LEN) {
+					snprintf(o.firmware_version, sizeof(o.firmware_version),
+						 "%.*s", (int)(sizeof(o.firmware_version) - 1),
+						 line + 17);
+				} else if (strncmp(line, "chipset_id=", 11) == 0 &&
+					   line[11] != '\0') {
+					if (parse_hex_bytes(line + 11, o.chipset_id,
+							    sizeof(o.chipset_id)))
+						o.chipset_id_set = true;
+				} else if (strncmp(line, "ge_ports=", 9) == 0) {
+					parse_range_u8(line + 9, 1, 8, &o.ge_ports);
+				} else if (strncmp(line, "llid_count=", 11) == 0) {
+					parse_range_u8(line + 11, 1, 8, &o.llid_count);
 				}
 			}
 			fclose(af);
 		}
+	}
+	value = option(argc, argv, "--netdev");
+	if (value != NULL) {
+		if (strlen(value) >= IFNAMSIZ) {
+			log_msg("--netdev name is too long");
+			return 2;
+		}
+		snprintf(o.netdev, sizeof(o.netdev), "%s", value);
+	}
+	value = option(argc, argv, "--mode");
+	if (value != NULL) {
+		if (!parse_mode(value, &o.mode)) {
+			log_msg("invalid --mode %s", value);
+			return 2;
+		}
+		o.mode_forced = true;
+	}
+	value = option(argc, argv, "--operator");
+	if (value != NULL) {
+		if (strcmp(value, "ctc") == 0) {
+			o.ieee_only = false;
+		} else if (strcmp(value, "ieee") == 0) {
+			o.ieee_only = true;
+		} else {
+			log_msg("invalid --operator %s (expected ctc or ieee)", value);
+			return 2;
+		}
+	}
+	value = option(argc, argv, "--ctc-oui");
+	if (value == NULL)
+		value = option(argc, argv, "--oui");
+	if (value != NULL && !parse_ctc_oui(value, o.ctc_oui)) {
+		log_msg("invalid --ctc-oui (need 6 hex digits or XX:XX:XX)");
+		return 2;
+	}
+	value = option(argc, argv, "--ctc-versions");
+	if (value != NULL &&
+	    !parse_ctc_versions(value, o.ctc_versions, &o.ctc_version_count)) {
+		log_msg("invalid --ctc-versions (need space-separated hex bytes, e.g. \"21 30\")");
+		return 2;
+	}
+	value = option(argc, argv, "--loid-pad");
+	if (value != NULL) {
+		if (strcmp(value, "left") == 0) {
+			o.loid_left_pad = true;
+		} else if (strcmp(value, "right") == 0) {
+			o.loid_left_pad = false;
+		} else {
+			log_msg("invalid --loid-pad %s (expected right or left)", value);
+			return 2;
+		}
+	}
+	value = option(argc, argv, "--equipment-id");
+	if (value != NULL) {
+		if (strlen(value) > CTC_EQUIPMENT_ID_LEN) {
+			log_msg("--equipment-id is too long (max %u chars)",
+				CTC_EQUIPMENT_ID_LEN);
+			return 2;
+		}
+		snprintf(o.equipment_id, sizeof(o.equipment_id), "%s", value);
+	}
+	value = option(argc, argv, "--model");
+	if (value != NULL) {
+		if (strlen(value) > CTC_MODEL_LEN) {
+			log_msg("--model is too long (max %u chars)", CTC_MODEL_LEN);
+			return 2;
+		}
+		snprintf(o.model, sizeof(o.model), "%s", value);
+	}
+	value = option(argc, argv, "--hardware-version");
+	if (value != NULL) {
+		if (strlen(value) > CTC_VER_STR_LEN) {
+			log_msg("--hardware-version is too long (max %u chars)", CTC_VER_STR_LEN);
+			return 2;
+		}
+		snprintf(o.hardware_version, sizeof(o.hardware_version), "%s", value);
+	}
+	value = option(argc, argv, "--software-version");
+	if (value != NULL) {
+		if (strlen(value) > CTC_VER_STR_LEN) {
+			log_msg("--software-version is too long (max %u chars)", CTC_VER_STR_LEN);
+			return 2;
+		}
+		snprintf(o.software_version, sizeof(o.software_version), "%s", value);
+	}
+	value = option(argc, argv, "--firmware-version");
+	if (value != NULL) {
+		if (strlen(value) > CTC_VER_STR_LEN) {
+			log_msg("--firmware-version is too long (max %u chars)", CTC_VER_STR_LEN);
+			return 2;
+		}
+		snprintf(o.firmware_version, sizeof(o.firmware_version), "%s", value);
+	}
+	value = option(argc, argv, "--chipset-id");
+	if (value != NULL) {
+		if (!parse_hex_bytes(value, o.chipset_id, sizeof(o.chipset_id))) {
+			log_msg("invalid --chipset-id (need 16 hex digits)");
+			return 2;
+		}
+		o.chipset_id_set = true;
+	}
+	value = option(argc, argv, "--ge-ports");
+	if (value != NULL && !parse_range_u8(value, 1, 8, &o.ge_ports)) {
+		log_msg("invalid --ge-ports (expected 1..8)");
+		return 2;
+	}
+	value = option(argc, argv, "--llid-count");
+	if (value != NULL && !parse_range_u8(value, 1, 8, &o.llid_count)) {
+		log_msg("invalid --llid-count (expected 1..8)");
+		return 2;
 	}
 	value = option(argc, argv, "--loid");
 	if (value != NULL) {
@@ -1933,10 +2422,13 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	log_msg("started: netdev=%s mode=%s CTC OUI %02x:%02x:%02x profile-lo=%s",
-		o.netdev, mode_name(o.mode), o.ctc_oui[0], o.ctc_oui[1], o.ctc_oui[2],
+	log_msg("started: netdev=%s mode=%s operator=%s CTC OUI %02x:%02x:%02x profile-lo=%s",
+		o.netdev, mode_name(o.mode), o.ieee_only ? "ieee" : "ctc",
+		o.ctc_oui[0], o.ctc_oui[1], o.ctc_oui[2],
 		o.auth.loid[0] != '\0' ? "configured" : "empty");
 	mpcp_reset(&o);
+	o.active_ctc_version = highest_ctc_version(&o, 0);
+	write_status_json(&o);
 	if (o.line_state == 2)
 		log_msg("xPON state reports O5/online; awaiting MPCP discovery windows");
 
@@ -1975,6 +2467,7 @@ int main(int argc, char **argv)
 		oam_tick(&o);
 	}
 
+	unlink(OAM_STATUS_PATH);
 	if (o.raw_fd >= 0)
 		close(o.raw_fd);
 	if (o.have_ctrl)

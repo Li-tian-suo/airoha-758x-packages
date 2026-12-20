@@ -2,8 +2,8 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-airoha-fttr\n"
-"POT-Creation-Date: 2026-12-17 21:00+0800\n"
-"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"POT-Creation-Date: 2026-12-20 00:00+0800\n"
+"PO-Revision-Date: 2026-12-20 00:00+0800\n"
 "Last-Translator: Airoha Open SoC Enablement Stack\n"
 "Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
@@ -12,122 +12,149 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "AN7583 native FTTR OLT capability"
-msgstr "AN7583 原生 FTTR OLT 能力"
+msgid "AN7583 native FTTR OLT MAC capability and detection state"
+msgstr "AN7583 原生 FTTR OLT MAC 能力与检测状态"
 
-msgid "Addresses and interrupt numbers are taken from airoha_soc_map.h (AIROHA_FTTR_OLT_MAC_BASE, AIROHA_FTTR_OLT_PHY_BASE, AIROHA_SPI_IRQ_FTTR_OLT_MAC, AIROHA_SPI_IRQ_FTTR_OLT_PHY)."
-msgstr "地址与中断号取自 airoha_soc_map.h（AIROHA_FTTR_OLT_MAC_BASE、AIROHA_FTTR_OLT_PHY_BASE、AIROHA_SPI_IRQ_FTTR_OLT_MAC、AIROHA_SPI_IRQ_FTTR_OLT_PHY）。"
+msgid "Absent"
+msgstr "不存在"
 
 msgid "Airoha FTTR"
-msgstr "Airoha FTTR 驾驶舱"
+msgstr "Airoha FTTR"
 
-msgid "Chip family"
+msgid "Capability Flag"
+msgstr "能力标志"
+
+msgid "Chip Family"
 msgstr "芯片系列"
 
-msgid "Detected menu state"
-msgstr "已检测菜单状态"
+msgid "Definitions from airoha_soc_map.h"
+msgstr "地址与中断号定义自 airoha_soc_map.h"
+
+msgid "Detected Chip"
+msgstr "检测到的芯片"
+
+msgid "Detected Menu State"
+msgstr "菜单检测状态"
+
+msgid "Detection Reason"
+msgstr "检测原因"
+
+msgid "Detection State"
+msgstr "检测状态"
 
 msgid "Detection failed"
 msgstr "检测失败"
 
-msgid "Detection finished; the menu state follows the new result."
-msgstr "检测完成，菜单状态已按最新结果更新。"
+msgid "Detection finished; menu state updated."
+msgstr "检测完成，菜单状态已更新。"
 
-msgid "Detection reason"
-msgstr "检测原因"
-
-msgid "Detection result"
-msgstr "检测结果"
+msgid "Driven by /etc/init.d/airoha-fttr-detect at boot"
+msgstr "启动时由 /etc/init.d/airoha-fttr-detect 执行检测"
 
 msgid "Driver ABI"
 msgstr "驱动 ABI"
+
+msgid "FTTR OLT"
+msgstr "FTTR OLT"
 
 msgid "FTTR capability is unavailable"
 msgstr "FTTR 能力不可用"
 
 msgid "HAS_FTTR_OLT"
-msgstr "HAS_FTTR_OLT 能力"
+msgstr "HAS_FTTR_OLT"
 
-msgid "HAS_FTTR_OLT is reported by airoha-soc-ctl caps when the AN7583 native OLT MAC at 0x1fbe4000 is present."
-msgstr "当 0x1fbe4000 处的 AN7583 原生 OLT MAC 存在时，airoha-soc-ctl caps 会报告 HAS_FTTR_OLT。"
-
-msgid "Hardware address map"
+msgid "Hardware Address Map"
 msgstr "硬件地址映射"
 
-msgid "Last detection"
+msgid "Hidden"
+msgstr "隐藏"
+
+msgid "Last Detection"
 msgstr "上次检测时间"
 
-msgid "Menu detection state"
-msgstr "菜单检测状态"
+msgid "Menu Hidden"
+msgstr "菜单已隐藏"
 
-msgid "NPU harts"
+msgid "Menu Visible"
+msgstr "菜单可见"
+
+msgid "NPU Harts"
 msgstr "NPU 核心数"
 
-msgid "OLT MAC SPI interrupt"
-msgstr "OLT MAC SPI 中断号"
+msgid "No detection record stored in /etc/config/airoha_fttr."
+msgstr "/etc/config/airoha_fttr 中暂无检测记录。"
 
-msgid "OLT MAC base address"
+msgid "Not Reported"
+msgstr "未报告"
+
+msgid "OLT Absent"
+msgstr "OLT 不存在"
+
+msgid "OLT MAC Base"
 msgstr "OLT MAC 基地址"
 
-msgid "OLT PHY SPI interrupt"
+msgid "OLT MAC SPI IRQ"
+msgstr "OLT MAC SPI 中断号"
+
+msgid "OLT MAC at 0x1fbe4000"
+msgstr "位于 0x1fbe4000 的 OLT MAC"
+
+msgid "OLT PHY Base"
+msgstr "OLT PHY 基地址"
+
+msgid "OLT PHY SPI IRQ"
 msgstr "OLT PHY SPI 中断号"
 
-msgid "OLT PHY base address"
-msgstr "OLT PHY 基地址"
+msgid "OLT Present"
+msgstr "OLT 已就绪"
 
 msgid "PPE2"
 msgstr "PPE2 引擎"
 
+msgid "Present"
+msgstr "存在"
+
 msgid "RPC request failed"
 msgstr "RPC 请求失败"
 
-msgid "Re-run detection"
+msgid "Re-run Detection"
 msgstr "重新检测"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Reported"
+msgstr "已报告"
 
 msgid "Revision"
 msgstr "版本"
 
-msgid "Running detection…"
-msgstr "正在检测…"
+msgid "Revision unavailable"
+msgstr "版本不可用"
 
-msgid "The Airoha control backend did not answer."
-msgstr "Airoha 控制后端未响应。"
+msgid "Running detection"
+msgstr "正在检测"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed."
-msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl）。"
+msgid "Runtime capabilities do not report HAS_FTTR_OLT. The FTTR menu entry stays hidden on this platform."
+msgstr "运行时能力未报告 HAS_FTTR_OLT，本平台的 FTTR 菜单项保持隐藏。"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed. FTTR capability telemetry is unavailable."
+msgid "Runtime contract version"
+msgstr "运行时契约版本"
+
+msgid "SoC control CLI (airoha-soc-ctl) is not installed. FTTR capability telemetry is unavailable."
 msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），FTTR 能力遥测不可用。"
 
-msgid "The menu entry depends on /etc/config/airoha_fttr capability.has_fttr_olt=1. Detection runs at boot through /etc/init.d/airoha-fttr-detect and clears the LuCI menu cache; when the capability is absent the menu entry stays hidden."
-msgstr "菜单项依赖 /etc/config/airoha_fttr 的 capability.has_fttr_olt=1。检测在启动时由 /etc/init.d/airoha-fttr-detect 执行并清除 LuCI 菜单缓存；能力不存在时菜单项保持隐藏。"
+msgid "Unavailable"
+msgstr "不可用"
 
-msgid "The runtime caps do not report HAS_FTTR_OLT. The FTTR menu entry stays hidden on this platform."
-msgstr "运行时 caps 未报告 HAS_FTTR_OLT，本平台的 FTTR 菜单项保持隐藏。"
+msgid "Unknown"
+msgstr "未知"
 
-msgid "absent"
-msgstr "不存在"
-
-msgid "capability not reported"
-msgstr "未报告该能力"
-
-msgid "capability reported"
-msgstr "已报告该能力"
-
-msgid "menu hidden"
-msgstr "菜单隐藏"
-
-msgid "menu visible"
-msgstr "菜单可见"
+msgid "Visible"
+msgstr "可见"
 
 msgid "no data"
 msgstr "无数据"
 
 msgid "no response"
 msgstr "无响应"
-
-msgid "present"
-msgstr "存在"
-
-msgid "unavailable"
-msgstr "不可用"

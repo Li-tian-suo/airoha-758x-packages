@@ -18,8 +18,9 @@ SIZE    := $(CROSS_COMPILE)size
 BUILD_DIR := build/$(SOC)_$(WIFI)
 SRC_S := src/boot.S
 SRC_C := src/npu_util.c src/npu_core.c src/app_notify.c src/app_dba.c \
-         src/app_tunnel.c src/app_m2u.c src/app_sqm.c \
-         src/algo_tunnel.c src/algo_sqm.c src/algo_dba.c src/algo_m2u.c
+         src/app_tunnel.c src/app_m2u.c src/app_sqm.c src/app_dpi.c \
+         src/algo_tunnel.c src/algo_sqm.c src/algo_dba.c src/algo_m2u.c \
+         src/algo_dpi.c
 INCLUDES := -Iinclude -I../airoha-soc-specs/include
 
 ifeq ($(WIFI),NOWIFI)

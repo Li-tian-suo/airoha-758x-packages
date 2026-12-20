@@ -409,13 +409,13 @@ export function inspect_multiwan(u) {
 	return res;
 }
 
-export function inspect_iptv_v2(u) {
+export function inspect_iptv(u) {
 	let res = { installed: false, active: false, upstream_vid: null, mcast_vid: null, downstream_ports: [] };
-	if (!u || !u.load('airoha_iptv_v2'))
+	if (!u || !u.load('airoha_iptv'))
 		return res;
 	res.installed = true;
-	let g = u.get_all('airoha_iptv_v2', 'global') || {};
-	let up = u.get_all('airoha_iptv_v2', 'uplink') || {};
+	let g = u.get_all('airoha_iptv', 'global') || {};
+	let up = u.get_all('airoha_iptv', 'uplink') || {};
 	let mode = trim('' + (g.mode || 'off'));
 	res.active = is_truthy(g.enabled ?? '0') && mode != 'off';
 	res.upstream_vid = is_truthy(up.upstream_tagged ?? '1') ? valid_vid(up.upstream_vid) : null;
@@ -562,7 +562,7 @@ export function compile_plan(raw_cfg, env) {
 	let net_info = e.network || { br_lan_ports: [], bridged_ports: {}, vlan_by_key: {}, managed_bridges: {}, native_wans: [] };
 	let fw_info = e.firewall || { available: true, flow_offloading: true, flow_offloading_hw: true };
 	let mwan_info = e.multiwan || { installed: false, enabled: false };
-	let iptv_info = e.iptv_v2 || { installed: false, active: false, upstream_vid: null, mcast_vid: null, downstream_ports: [] };
+	let iptv_info = e.iptv || { installed: false, active: false, upstream_vid: null, mcast_vid: null, downstream_ports: [] };
 	let pon_dp = e.pon_data_path || null;
 
 	if (enabled && mwan_info.enabled) {
@@ -656,10 +656,10 @@ export function compile_plan(raw_cfg, env) {
 
 		if (iptv_info.active && vid != null && (vid == iptv_info.upstream_vid || vid == iptv_info.mcast_vid)) {
 			push(errors, {
-				code: 'IPTV_V2_CONFLICT',
+				code: 'IPTV_CONFLICT',
 				bridge: bid,
 				vid: vid,
-				message: sprintf('Bridge %s uses VLAN %d which is managed by active IPTV v2', bid, vid)
+				message: sprintf('Bridge %s uses VLAN %d which is managed by active Airoha IPTV', bid, vid)
 			});
 		}
 
@@ -742,7 +742,7 @@ export function compile_plan(raw_cfg, env) {
 				continue;
 			}
 			if (iptv_info.active && index(iptv_info.downstream_ports, p) >= 0) {
-				push(errors, { code: 'IPTV_V2_CONFLICT', bridge: bid, port: p, message: sprintf('LAN port %s is already used by active IPTV v2', p) });
+				push(errors, { code: 'IPTV_CONFLICT', bridge: bid, port: p, message: sprintf('LAN port %s is already used by active Airoha IPTV', p) });
 				continue;
 			}
 			if (net_info.bridged_ports && exists(net_info.bridged_ports, p)) {

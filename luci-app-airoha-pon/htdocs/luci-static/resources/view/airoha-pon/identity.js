@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Airoha xPON — OMCI & Factory Identity Inspector + Safe Override Manager.
-// Compares factory /etc/board.json and live xPON auth metadata against
-// /etc/airoha/omci-identity.conf without ever reading or exposing passwords.
+// Airoha xPON — Hardware Identity & Factory Calibration (Plan A: Read-Only).
+// Strictly reads factory calibration and runtime state without writing flash.
+// Includes chunked read-only raw factory partition backup (.bin) with SHA-256.
 
 'use strict';
 'require view';
+'require dom';
 'require rpc';
+'require ui';
+'require airoha-ui.ui as ahui';
 
 var callIdentity = rpc.declare({
 	object: 'luci.airoha-pon',
@@ -14,224 +17,475 @@ var callIdentity = rpc.declare({
 	params: []
 });
 
-var callSetIdentity = rpc.declare({
+var callBackupFactory = rpc.declare({
 	object: 'luci.airoha-pon',
-	method: 'setIdentity',
-	params: [
-		'vendor_profile',
-		'vendor_id', 'vendor_name', 'serial_hex',
-		'equipment_id', 'version', 'loid', 'reg_id',
-		'mac', 'bosa_vendor'
-	]
+	method: 'backupFactory',
+	params: []
 });
 
-var CSS = [
-	'.ai-pon { --ai-card-bg: rgba(127,127,127,0.08); --ai-card-border: rgba(127,127,127,0.28); --ai-ok: #1a7f37; --ai-warn: #9a6700; --ai-bad: #cf222e; --ai-accent: #0969da; --ai-muted: rgba(110,118,129,0.95); color: inherit; line-height: 1.45; max-width: 1200px; }',
-	'@media (prefers-color-scheme: dark) { .ai-pon { --ai-card-bg: rgba(255,255,255,0.06); --ai-card-border: rgba(255,255,255,0.17); --ai-ok: #56d364; --ai-warn: #e3b341; --ai-bad: #ff7b72; --ai-accent: #79c0ff; --ai-muted: rgba(200,205,212,0.85); } }',
-	'html.dark .ai-pon, body.dark .ai-pon, [data-theme="dark"] .ai-pon, [data-bs-theme="dark"] .ai-pon { --ai-card-bg: rgba(255,255,255,0.06); --ai-card-border: rgba(255,255,255,0.17); --ai-ok: #56d364; --ai-warn: #e3b341; --ai-bad: #ff7b72; --ai-accent: #79c0ff; --ai-muted: rgba(200,205,212,0.85); }',
-	'.ai-pon h3.ai-heading { font-size: 1.02em; font-weight: 600; margin: 0 0 8px 0; color: inherit; background: none; border: 0; padding: 0; }',
-	'.ai-pon .ai-section { margin: 0 0 16px 0; }',
-	'.ai-pon .ai-card { background: var(--ai-card-bg); border: 1px solid var(--ai-card-border); border-radius: 6px; padding: 10px 12px; box-sizing: border-box; }',
-	'.ai-pon .ai-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 8px 12px; align-items: end; }',
-	'.ai-pon .ai-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }',
-	'.ai-pon .ai-field label { font-size: 0.8em; opacity: 0.85; }',
-	'.ai-pon .ai-input { width: 100%; min-width: 0; box-sizing: border-box; }',
-	'.ai-pon .ai-badge { display: inline-block; padding: 0.05em 0.55em; border-radius: 999px; border: 1px solid currentColor; font-size: 0.8em; line-height: 1.5; white-space: nowrap; }',
-	'.ai-pon .ai-ok { color: var(--ai-ok); } .ai-pon .ai-warn { color: var(--ai-warn); } .ai-pon .ai-bad { color: var(--ai-bad); } .ai-pon .ai-accent { color: var(--ai-accent); } .ai-pon .ai-muted { color: var(--ai-muted); } .ai-pon .ai-unavailable { color: var(--ai-muted); font-style: italic; }',
-	'.ai-pon .ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }',
-	'.ai-pon .ai-msg { font-size: 0.85em; } .ai-pon .ai-hint { font-size: 0.82em; opacity: 0.78; margin-top: 6px; }',
-	'.ai-pon .ai-table-wrap { overflow-x: auto; }',
-	'.ai-pon table.ai-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }',
-	'.ai-pon table.ai-table th, .ai-pon table.ai-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--ai-card-border); white-space: nowrap; }',
-	'.ai-pon table.ai-table th { font-size: 0.8em; font-weight: 600; opacity: 0.85; }'
-].join('\n');
+var callBackupFactoryChunk = rpc.declare({
+	object: 'luci.airoha-pon',
+	method: 'backupFactoryChunk',
+	params: ['offset', 'length']
+});
 
-function fill(node, children) { node.textContent = ''; for (var i = 0; i < children.length; i++) node.appendChild(children[i]); }
-function badge(text, cls) { return E('span', { 'class': 'ai-badge ' + (cls || '') }, text); }
-function field(label, input) { return E('div', { 'class': 'ai-field' }, [E('label', {}, label), input]); }
+var MODE_LABELS = {
+	0: _('Off'),
+	1: 'GPON',
+	2: 'XG-PON',
+	3: 'XGS-PON',
+	4: 'EPON 1G',
+	5: '10G-EPON Asym',
+	6: '10G-EPON Sym'
+};
+
+var ROLE_LABELS = {
+	pon: _('PON Uplink'),
+	lan: _('LAN Port'),
+	cpu: _('CPU Master'),
+	bridge: _('LAN Bridge')
+};
+
+function isNum(v) { return typeof v === 'number' && isFinite(v); }
+
 function callSafe(fn) {
 	return Promise.resolve().then(fn).then(null, function(err) {
-		return { '__rpcError': (err && err.message) ? err.message : '' };
+		return { __rpcError: (err && err.message) ? err.message : '' };
 	});
 }
 
+function fmtSize(bytes) {
+	if (!isNum(bytes) || bytes <= 0) return '-';
+	if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MiB';
+	if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+	return bytes + ' B';
+}
+
+function fmtSpeed(speed) {
+	var n = Number(speed);
+	if (!isFinite(n) || n <= 0) return '-';
+	if (n >= 1000) return (n / 1000).toFixed(n % 1000 ? 1 : 0) + ' Gbps';
+	return n + ' Mbps';
+}
+
+function rxTone(dbm) {
+	if (!isNum(dbm)) return '';
+	if (dbm >= -27 && dbm <= -8) return 'ok';
+	if (dbm >= -30 && dbm < -27) return 'warn';
+	return 'err';
+}
+
+function b64ToBytes(b64) {
+	var bin = atob(b64);
+	var out = new Uint8Array(bin.length);
+	for (var i = 0; i < bin.length; i++)
+		out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+function bytesToHex(buf) {
+	var arr = new Uint8Array(buf);
+	var hex = '';
+	for (var i = 0; i < arr.length; i++) {
+		var h = arr[i].toString(16);
+		hex += (h.length === 1 ? '0' : '') + h;
+	}
+	return hex;
+}
+
+function triggerDownload(blob, filename) {
+	var url = URL.createObjectURL(blob);
+	var a = document.createElement('a');
+	a.href = url;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	document.body.removeChild(a);
+	setTimeout(function() { URL.revokeObjectURL(url); }, 1500);
+}
+
+function sourcePill(isOverride, hasValue) {
+	if (!hasValue)
+		return ahui.pill(_('Unavailable'), '', { dot: false });
+	if (isOverride)
+		return ahui.pill(_('Runtime Override'), 'accent');
+	return ahui.pill(_('Factory Default'), 'ok');
+}
+
+function kvGrid(rows) {
+	return E('div', { 'class': 'ah-grid ah-grid-2', style: 'gap:0 24px' },
+		rows.map(function(r) {
+			return E('div', { 'class': 'ah-kv-row' }, [
+				E('span', { 'class': 'ah-kv-key' }, [String(r[0])]),
+				E('span', { 'class': 'ah-kv-val' + (r[2] ? (' ' + r[2]) : '') }, [
+					(typeof r[1] === 'object' && r[1] !== null) ? r[1] : String(r[1] != null && r[1] !== '' ? r[1] : '-')
+				])
+			]);
+		})
+	);
+}
+
 return view.extend({
-	render: function() {
-		var compareBox = E('div', {});
-		var factoryBox = E('div', {});
-		var saveMsg = E('span', { 'class': 'ai-msg' });
-		var overridePathHint = E('div', { 'class': 'ai-hint' });
+	load: function() {
+		return callSafe(callIdentity);
+	},
 
-		var inProfile = E('select', { 'class': 'ai-input cbi-input-select' });
-		var inVendorId = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '4', 'placeholder': 'HWTC' });
-		var inVendorName = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '64', 'placeholder': 'Huawei' });
-		var inSerialHex = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '16', 'placeholder': '0011223344556677' });
-		var inEquipId = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '20', 'placeholder': 'AIROHA-OPEN-ONU' });
-		var inVersion = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '32', 'placeholder': '1.0.0' });
-		var inLoid = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '64', 'placeholder': 'user@isp' });
-		var inRegId = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '10', 'placeholder': '0' });
-		var inMac = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '17', 'placeholder': '02:00:00:00:00:01' });
-		var inBosaVendor = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '32', 'placeholder': 'e.g. UX3363' });
-		var saveBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-save' }, _('Save identity overrides'));
+	render: function(loaded) {
+		var lastData = (loaded && !loaded.__rpcError) ? loaded : null;
+		var backupState = null; /* { busy, pct, label, tone, filename, size, sha256, error } */
 
-		function setMsg(text, cls) {
-			saveMsg.textContent = text || '';
-			saveMsg.className = 'ai-msg ' + (cls || 'ai-muted');
-		}
+		var headerHost = E('div', {});
+		var alertHost = E('div', {});
+		var backupHost = E('div', {});
+		var bodyHost = E('div', {});
 
-		function applyData(res) {
-			if (!res || res.__rpcError) {
-				fill(compareBox, [E('div', { 'class': 'ai-bad' }, _('Failed to load identity information.'))]);
+		var canBackup = L.hasViewPermission();
+		var refreshBtn = ahui.button(_('Refresh'), { icon: 'refresh', small: true });
+		var backupBtn = ahui.button(_('Backup Factory (.bin)'), { icon: 'download', small: true, disabled: !canBackup });
+		var configLink = E('a', {
+			'class': 'ah-btn ah-btn-primary ah-btn-sm',
+			href: L.url('admin/onu/config')
+		}, [
+			document.createTextNode(_('Configure Runtime Identity')),
+			ahui.icon('chevron-right', 14)
+		]);
+
+		function renderBackupPanel() {
+			if (!backupState) {
+				dom.content(backupHost, []);
 				return;
 			}
-			var profiles = Array.isArray(res.available_profiles) ? res.available_profiles : ['auto', 'huawei', 'zte', 'nokia', 'bell', 'generic'];
-			inProfile.textContent = '';
-			profiles.forEach(function(p) {
-				inProfile.appendChild(E('option', { 'value': p }, p));
+			var kids = [];
+			if (backupState.busy) {
+				kids.push(ahui.capacityBar(backupState.pct, 100, {
+					label: backupState.label || _('Reading factory partition (read-only)…'),
+					rightText: Math.round(backupState.pct) + '%',
+					tone: 'accent'
+				}));
+			}
+			else if (backupState.error) {
+				kids.push(ahui.notice(_('Factory backup failed') + ': ' + backupState.error, 'err'));
+			}
+			else if (backupState.sha256) {
+				kids.push(ahui.notice(E('div', { 'class': 'ah-stack', style: 'gap:4px' }, [
+					E('div', { style: 'font-weight:600' }, [
+						_('Factory partition backup completed') + ' · ' + backupState.filename + ' (' + fmtSize(backupState.size) + ')'
+					]),
+					E('div', { 'class': 'ah-mono', style: 'font-size:12px;word-break:break-all' }, [
+						'SHA-256: ' + backupState.sha256
+					])
+				]), 'ok', { icon: 'check' }));
+			}
+			dom.content(backupHost, kids);
+		}
+
+		function startBackup() {
+			if (!canBackup || (backupState && backupState.busy))
+				return;
+			backupBtn.disabled = true;
+			refreshBtn.disabled = true;
+			backupState = { busy: true, pct: 0, label: _('Calculating SHA-256 checksum…') };
+			renderBackupPanel();
+
+			callSafe(callBackupFactory).then(function(meta) {
+				if (!meta || meta.__rpcError || meta.ok !== true) {
+					throw new Error((meta && (meta.error || meta.__rpcError)) || _('Backup metadata unavailable'));
+				}
+				var sizeBytes = Number(meta.size_bytes);
+				var chunkSize = Number(meta.chunk_size) || 65536;
+				if (!isNum(sizeBytes) || sizeBytes <= 0)
+					throw new Error(_('Invalid factory partition size'));
+
+				var chunks = [];
+				var received = 0;
+
+				function nextChunk(offset) {
+					if (offset >= sizeBytes)
+						return Promise.resolve();
+					var want = Math.min(chunkSize, sizeBytes - offset);
+					backupState = {
+						busy: true,
+						pct: (received / sizeBytes) * 100,
+						label: _('Downloading %s (%s / %s)…').format(meta.filename, fmtSize(received), fmtSize(sizeBytes))
+					};
+					renderBackupPanel();
+
+					return callSafe(function() {
+						return callBackupFactoryChunk(offset, want);
+					}).then(function(res) {
+						if (!res || res.__rpcError || res.ok !== true || !res.data_b64)
+							throw new Error((res && (res.error || res.__rpcError)) || _('Chunk read failed at offset %d').format(offset));
+						var bytes = b64ToBytes(res.data_b64);
+						if (!bytes.length)
+							throw new Error(_('Empty chunk returned at offset %d').format(offset));
+						chunks.push(bytes);
+						received += bytes.length;
+						return nextChunk(offset + bytes.length);
+					});
+				}
+
+				return nextChunk(0).then(function() {
+					if (received !== sizeBytes)
+						throw new Error(_('Size mismatch: expected %d bytes, received %d bytes').format(sizeBytes, received));
+					var blob = new Blob(chunks, { type: 'application/octet-stream' });
+					if (window.crypto && window.crypto.subtle && typeof blob.arrayBuffer === 'function') {
+						return blob.arrayBuffer().then(function(ab) {
+							return window.crypto.subtle.digest('SHA-256', ab);
+						}).then(function(digest) {
+							var clientSha = bytesToHex(digest);
+							if (clientSha !== String(meta.sha256).toLowerCase())
+								throw new Error(_('SHA-256 verification failed'));
+							return { blob: blob, meta: meta };
+						});
+					}
+					return { blob: blob, meta: meta };
+				});
+			}).then(function(done) {
+				triggerDownload(done.blob, done.meta.filename);
+				backupState = {
+					busy: false,
+					filename: done.meta.filename,
+					size: Number(done.meta.size_bytes),
+					sha256: String(done.meta.sha256)
+				};
+				renderBackupPanel();
+			}).catch(function(err) {
+				backupState = {
+					busy: false,
+					error: (err && err.message) ? err.message : _('Unexpected backup error')
+				};
+				renderBackupPanel();
+			}).finally(function() {
+				backupBtn.disabled = !canBackup || !(lastData && lastData.factory && lastData.factory.available);
+				refreshBtn.disabled = false;
+			});
+		}
+
+		function renderAll() {
+			var res = lastData || {};
+			var board = res.board || {};
+			var fac = res.factory || {};
+			var eff = res.effective || {};
+			var bosa = res.bosa || null;
+			var ports = Array.isArray(res.ports) ? res.ports : [];
+			var daemons = res.daemons || {};
+
+			var badges = [];
+			if (fac.available)
+				badges.push(ahui.pill(_('Factory Read-Only'), 'ok', { icon: 'lock', dot: false }));
+			else
+				badges.push(ahui.pill(_('Factory Unavailable'), 'warn'));
+			if (eff.mode != null)
+				badges.push(ahui.pill(MODE_LABELS[eff.mode] || _('Off'), eff.mode === 0 ? '' : 'accent', { dot: false }));
+
+			var storageParts = [];
+			if (fac.device_path_label) storageParts.push(fac.device_path_label);
+			else if (fac.storage_type) storageParts.push(fac.storage_type.toUpperCase());
+			if (isNum(fac.size_bytes) && fac.size_bytes > 0) storageParts.push(fmtSize(fac.size_bytes));
+			storageParts.push(_('Read-Only Protected'));
+			var storageLabel = fac.available ? storageParts.join(' · ') : _('Not detected');
+
+			backupBtn.disabled = !canBackup || !fac.available;
+
+			dom.content(headerHost, [ahui.header(_('Hardware Identity & Factory Calibration'), {
+				icon: 'shield',
+				subtitle: _('Factory partition (%s) is strictly read-only to protect BOSA optical calibration. All ONU identity cloning is applied safely at runtime in RAM.').format(fac.device_path_label || (fac.storage_type ? fac.storage_type.toUpperCase() : 'factory')),
+				badges: badges,
+				actions: [refreshBtn, backupBtn, configLink]
+			})]);
+
+			dom.content(alertHost, lastData
+				? []
+				: [ahui.notice(_('Failed to read hardware identity data.'), 'warn')]);
+
+			renderBackupPanel();
+
+			/* Card 1: Device & Factory Hardware */
+			var fwKernel = [board.firmware_version, board.kernel_version ? ('Linux ' + board.kernel_version) : null]
+				.filter(Boolean).join(' · ') || '-';
+			var deviceCard = ahui.card(_('Device & Factory Hardware'), [
+				kvGrid([
+					[_('Model'), board.model || _('Not provided')],
+					[_('SoC Platform'), board.chipset || 'Airoha AN7581', 'ah-mono'],
+					[_('Manufacturer'), fac.manufacturer || _('Not provided')],
+					[_('Chassis S/N'), fac.chassis_serial || _('Not provided'), 'ah-mono'],
+					[_('CLEI Code'), fac.clei_code || _('Not provided'), 'ah-mono'],
+					[_('BOSA Optical Header'), fac.bosa_header || (bosa && bosa.vendor) || _('Not provided'), 'ah-mono'],
+					[_('Factory Storage'), storageLabel, 'ah-mono'],
+					[_('Firmware & Kernel'), fwKernel]
+				])
+			], { icon: 'server' });
+
+			/* Card 2: Factory vs Runtime Identity */
+			var brPort = null;
+			for (var pi = 0; pi < ports.length; pi++) {
+				if (ports[pi].name === 'br-lan') { brPort = ports[pi]; break; }
+			}
+			var lanRuntime = (brPort && brPort.mac) ? brPort.mac : fac.lan_base_mac;
+			var lanOverride = !!(fac.lan_base_mac && brPort && brPort.mac &&
+				brPort.mac.toLowerCase() !== fac.lan_base_mac.toLowerCase());
+
+			var cmpRows = [
+				{
+					field: _('PON Serial Number (FSAN / 12-char)'),
+					factory: fac.pon_sn || '-',
+					runtime: eff.pon_sn_ascii || '-',
+					status: sourcePill(!!eff.pon_sn_override, !!(fac.pon_sn || eff.pon_sn_ascii))
+				},
+				{
+					field: _('PON Serial Number (16-hex)'),
+					factory: fac.pon_sn_hex || '-',
+					runtime: eff.pon_sn_hex || '-',
+					status: sourcePill(!!eff.pon_sn_override, !!(fac.pon_sn_hex || eff.pon_sn_hex))
+				},
+				{
+					field: _('ONU / WAN MAC (pon0)'),
+					factory: fac.pon_mac || '-',
+					runtime: eff.onu_mac || '-',
+					status: sourcePill(!!eff.onu_mac_override, !!(fac.pon_mac || eff.onu_mac))
+				},
+				{
+					field: _('Vendor ID'),
+					factory: fac.vendor_id || '-',
+					runtime: eff.vendor_id || '-',
+					status: sourcePill(!!eff.vendor_override, !!(fac.vendor_id || eff.vendor_id))
+				},
+				{
+					field: _('LAN Base MAC'),
+					factory: fac.lan_base_mac || '-',
+					runtime: lanRuntime || '-',
+					status: sourcePill(lanOverride, !!(fac.lan_base_mac || lanRuntime))
+				}
+			];
+
+			var daemonBadges = [];
+			if (daemons.omci && daemons.omci.running)
+				daemonBadges.push(ahui.pill(_('OMCI running'), 'ok'));
+			if (daemons.oam && daemons.oam.running)
+				daemonBadges.push(ahui.pill(_('OAM running'), 'ok'));
+
+			var identityCard = ahui.card(_('Factory vs Runtime Identity'), [
+				ahui.table([
+					{ key: 'field', label: _('Identity Field') },
+					{ key: 'factory', label: _('Factory Value (Read-Only)'), mono: true },
+					{ key: 'runtime', label: _('Active Runtime Value'), mono: true },
+					{ key: 'status', label: _('Source') }
+				], cmpRows),
+				ahui.notice(_('To change SN, ONU MAC, or LOID, open Line & Authentication. Clearing an override field immediately restores the factory default without writing flash.'), '', { icon: 'lock' })
+			], {
+				icon: 'layers',
+				actions: daemonBadges
 			});
 
-			var fac = (res.factory && res.factory.ok && res.factory.data) ? res.factory.data : {};
-			var auth = (res.auth && res.auth.ok && res.auth.data) ? res.auth.data : {};
-			var omci = (res.omci && res.omci.ok && res.omci.data) ? res.omci.data : {};
-			var ov = omci.identity || {};
+			/* Card 3: BOSA DDMI Summary KPI Strip */
+			var rxVal = bosa ? (isNum(bosa.rx_power_dbm) ? bosa.rx_power_dbm : (isNum(bosa.rx_dbm) ? bosa.rx_dbm : null)) : null;
+			var txVal = bosa ? (isNum(bosa.tx_power_dbm) ? bosa.tx_power_dbm : (isNum(bosa.tx_dbm) ? bosa.tx_dbm : null)) : null;
+			var tempC = (bosa && isNum(bosa.temperature_c)) ? bosa.temperature_c : null;
+			var voltV = (bosa && isNum(bosa.voltage_v)) ? bosa.voltage_v : null;
+			var biasMa = (bosa && isNum(bosa.bias_ma)) ? bosa.bias_ma : null;
+			var txDis = (bosa && typeof bosa.tx_disable === 'boolean') ? bosa.tx_disable : (typeof eff.tx_disable === 'boolean' ? eff.tx_disable : null);
+			var rxStatus = rxVal == null ? '' : (rxVal < -30 ? _('RX LOS') : (rxVal < -27 ? _('Low signal') : _('Normal')));
 
-			inProfile.value = omci.vendor_profile || 'auto';
-			inVendorId.value = ov.vendor_id || '';
-			inVendorName.value = ov.vendor_name || '';
-			inSerialHex.value = ov.serial_hex || '';
-			inEquipId.value = ov.equipment_id || '';
-			inVersion.value = ov.version || '';
-			inLoid.value = ov.loid || '';
-			inRegId.value = ov.reg_id || '';
-			inMac.value = ov.mac || '';
-			inBosaVendor.value = ov.bosa_vendor || '';
+			var bosaCard = ahui.card(_('Optical Transceiver Telemetry (BOSA DDMI)'), [
+				ahui.kpiGrid([
+					ahui.kpiCard({
+						label: _('RX Power'),
+						value: rxVal != null ? rxVal.toFixed(2) : '-',
+						unit: rxVal != null ? 'dBm' : '',
+						badge: rxVal != null ? ahui.pill(rxStatus, rxTone(rxVal)) : ''
+					}),
+					ahui.kpiCard({
+						label: _('TX Power'),
+						value: txVal != null ? txVal.toFixed(2) : '-',
+						unit: txVal != null ? 'dBm' : '',
+						icon: 'upload'
+					}),
+					ahui.kpiCard({
+						label: _('Temperature'),
+						value: tempC != null ? tempC.toFixed(1) : '-',
+						unit: tempC != null ? '°C' : '',
+						badge: tempC != null ? ahui.pill(tempC >= 70 ? _('Hot') : (tempC >= 55 ? _('Warm') : _('Normal')), tempC >= 70 ? 'err' : (tempC >= 55 ? 'warn' : 'ok')) : ''
+					}),
+					ahui.kpiCard({
+						label: _('Supply Voltage'),
+						value: voltV != null ? voltV.toFixed(3) : '-',
+						unit: voltV != null ? 'V' : '',
+						icon: 'zap'
+					}),
+					ahui.kpiCard({
+						label: _('Bias Current'),
+						value: biasMa != null ? biasMa.toFixed(2) : '-',
+						unit: biasMa != null ? 'mA' : '',
+						icon: 'activity'
+					}),
+					ahui.kpiCard({
+						label: _('Laser TX'),
+						value: txDis === true ? _('Shut Off') : (txDis === false ? _('Enabled') : '-'),
+						badge: txDis === true
+							? ahui.pill(_('Safe'), 'warn')
+							: (txDis === false ? ahui.pill(_('Emitting'), 'ok') : '')
+					})
+				], 3)
+			], {
+				icon: 'radio',
+				subtitle: (bosa && bosa.vendor) ? bosa.vendor : (fac.bosa_header || _('Live A2h optical DDMI readout'))
+			});
 
-			overridePathHint.textContent = _('Override file') + ': ' + (omci.identity_override || '/etc/airoha/omci-identity.conf') +
-				' · ' + _('Password in override file') + ': ' + (omci.password_present ? _('present (preserved untouched, never shown)') : _('not set'));
+			/* Card 4: Interface MAC Table */
+			var portRows = ports.map(function(p) {
+				var st = String(p.operstate || 'unknown').toLowerCase();
+				var up = st === 'up';
+				var stateLabel = up ? _('Up') : (st === 'down' ? _('Down') : (st === 'lowerlayerdown' ? _('Lower Layer Down') : st));
+				return {
+					name: p.name,
+					role: ROLE_LABELS[p.role] || p.role || '-',
+					mac: p.mac || '-',
+					state: ahui.pill(stateLabel, up ? 'ok' : ''),
+					speed: up && isNum(p.speed) && p.speed > 0 ? fmtSpeed(p.speed) : '-'
+				};
+			});
 
-			var macText = '-';
-			if (fac.macs) {
-				var parts = [];
-				Object.keys(fac.macs).sort().forEach(function(k) {
-					if (fac.macs[k]) parts.push(k + '=' + fac.macs[k]);
-				});
-				if (parts.length) macText = parts.join(', ');
-			}
-			fill(factoryBox, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [
-				E('tbody', {}, [
-					E('tr', {}, [E('th', {}, _('Model')), E('td', {}, fac.model || _('unavailable'))]),
-					E('tr', {}, [E('th', {}, _('Board ID')), E('td', {}, fac.board_name || _('unavailable'))]),
-					E('tr', {}, [E('th', {}, _('Factory MACs (/etc/board.json)')), E('td', {}, macText)]),
-					E('tr', {}, [E('th', {}, _('OMCI daemon')), E('td', {}, typeof omci.enabled === 'boolean' ? badge(omci.enabled ? _('enabled') : _('disabled'), omci.enabled ? 'ai-ok' : 'ai-muted') : _('unavailable'))]),
-					E('tr', {}, [E('th', {}, _('Active vendor profile')), E('td', {}, omci.vendor_profile || 'auto')])
+			var portsCard = ahui.card(_('Interface MAC Addresses'), [
+				ahui.table([
+					{ key: 'name', label: _('Interface'), mono: true },
+					{ key: 'role', label: _('Role') },
+					{ key: 'mac', label: _('MAC Address'), mono: true },
+					{ key: 'state', label: _('Link State') },
+					{ key: 'speed', label: _('Speed'), numeric: true }
+				], portRows, { emptyText: _('No network interfaces detected.') })
+			], { icon: 'network' });
+
+			dom.content(bodyHost, [
+				E('div', { 'class': 'ah-stack', style: 'gap:16px' }, [
+					deviceCard,
+					identityCard,
+					bosaCard,
+					portsCard
 				])
-			]))]);
-
-			function cmpRow(label, liveVal, ovVal) {
-				var status;
-				if (!ovVal)
-					status = badge(_('default'), 'ai-muted');
-				else if (!liveVal)
-					status = badge(_('override only'), 'ai-accent');
-				else if (String(liveVal).toLowerCase() === String(ovVal).toLowerCase())
-					status = badge(_('matched'), 'ai-ok');
-				else
-					status = badge(_('override differs'), 'ai-warn');
-				return E('tr', {}, [
-					E('td', {}, label),
-					E('td', {}, liveVal != null && liveVal !== '' ? String(liveVal) : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-					E('td', {}, ovVal != null && ovVal !== '' ? String(ovVal) : E('span', { 'class': 'ai-unavailable' }, _('none'))),
-					E('td', {}, status)
-				]);
-			}
-
-			fill(compareBox, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [
-				E('thead', {}, E('tr', {}, [
-					E('th', {}, _('Field')),
-					E('th', {}, _('Live xPON auth (airoha-soc-ctl)')),
-					E('th', {}, _('OMCI override file')),
-					E('th', {}, _('Status'))
-				])),
-				E('tbody', {}, [
-					cmpRow(_('Serial (hex)'), auth.sn, ov.serial_hex),
-					cmpRow(_('Vendor / Vendor ID'), auth.vendor, ov.vendor_id || ov.vendor_name),
-					cmpRow(_('LOID'), auth.loid, ov.loid),
-					cmpRow(_('Registration ID'), auth.reg_id != null ? String(auth.reg_id) : null, ov.reg_id),
-					cmpRow(_('Equipment ID'), null, ov.equipment_id),
-					cmpRow(_('Version'), null, ov.version),
-					cmpRow(_('MAC override'), fac.macs && fac.macs.lan ? fac.macs.lan : null, ov.mac),
-					cmpRow(_('BOSA vendor'), null, ov.bosa_vendor),
-					cmpRow(_('Password configured'), auth.password_set === true ? _('set') : (auth.password_set === false ? _('not set') : null), omci.password_present ? _('present (hidden)') : null)
-				])
-			]))]);
+			]);
 		}
 
 		function refresh() {
-			return callSafe(callIdentity).then(applyData);
+			refreshBtn.disabled = true;
+			return callSafe(callIdentity).then(function(res) {
+				if (res && !res.__rpcError)
+					lastData = res;
+				renderAll();
+			}).finally(function() {
+				refreshBtn.disabled = false;
+			});
 		}
 
-		saveBtn.addEventListener('click', function() {
-			if (!confirm(_('Save non-secret OMCI identity overrides? Existing password entries are preserved untouched.')))
-				return;
-			saveBtn.disabled = true;
-			setMsg(_('Saving…'), 'ai-muted');
-			callSafe(function() {
-				return callSetIdentity(
-					inProfile.value,
-					inVendorId.value.trim(),
-					inVendorName.value.trim(),
-					inSerialHex.value.trim(),
-					inEquipId.value.trim(),
-					inVersion.value.trim(),
-					inLoid.value.trim(),
-					inRegId.value.trim(),
-					inMac.value.trim(),
-					inBosaVendor.value.trim()
-				);
-			}).then(function(res) {
-				saveBtn.disabled = false;
-				if (res && res.ok) {
-					setMsg(_('Identity overrides saved atomically (mode 0600)'), 'ai-ok');
-					refresh();
-				}
-				else {
-					setMsg(_('Save failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
-				}
-			});
-		});
+		refreshBtn.addEventListener('click', refresh);
+		backupBtn.addEventListener('click', startBackup);
 
-		var content = E('div', { 'class': 'ai-pon' }, [
-			E('style', {}, CSS),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Factory Board Identity & OMCI Profile')),
-				factoryBox
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Factory / Live vs OMCI Override Comparison')),
-				compareBox,
-				E('div', { 'class': 'ai-hint' }, _('Passwords are never returned by the RPC or displayed in the browser.'))
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Safe Identity Override Editor')),
-				E('div', { 'class': 'ai-form-grid' }, [
-					field(_('OMCI vendor profile'), inProfile),
-					field(_('Vendor ID (4 chars)'), inVendorId),
-					field(_('Vendor name'), inVendorName),
-					field(_('Serial hex (16 hex digits)'), inSerialHex),
-					field(_('Equipment ID (max 20 chars)'), inEquipId),
-					field(_('Version'), inVersion),
-					field(_('LOID'), inLoid),
-					field(_('Registration ID (u32)'), inRegId),
-					field(_('MAC address'), inMac),
-					field(_('BOSA vendor'), inBosaVendor)
-				]),
-				E('div', { 'class': 'ai-row' }, [saveBtn, saveMsg]),
-				overridePathHint
-			])
+		renderAll();
+		return ahui.page([
+			headerHost,
+			alertHost,
+			backupHost,
+			bodyHost
 		]);
-
-		refresh();
-		return content;
 	},
 
 	handleSaveApply: null,

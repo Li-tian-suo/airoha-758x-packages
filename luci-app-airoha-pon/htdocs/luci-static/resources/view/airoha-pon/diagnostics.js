@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Airoha xPON — Deep SoC & Hardware Diagnostics tab:
-//   - FE / PCS / PPE / BOSA / QDMA telemetry via airoha-soc-ctl --json
-//   - EIP-93 hardware crypto sysfs (kat_passed, ops_enc, ops_dec, timeouts)
-//   - xPON recovery_status counters
-//   - Live thermal_zone* and hwmon sensor readings
-//   - Non-secret JSON diagnostic snapshot download
+// Airoha xPON — Hardware Diagnostics.
+// PON summary card, Diagnostic Tools bar, EIP-93 crypto, thermal/hwmon,
+// carrier recovery counters, FE/PCS/BOSA telemetry, and collapsible raw snapshot.
 
 'use strict';
 'require view';
+'require dom';
 'require poll';
 'require rpc';
+'require airoha-ui.ui as ahui';
 
 var callDiagnostics = rpc.declare({
 	object: 'luci.airoha-pon',
@@ -18,236 +17,337 @@ var callDiagnostics = rpc.declare({
 	params: []
 });
 
-var CSS = [
-	'.ai-pon { --ai-card-bg: rgba(127,127,127,0.08); --ai-card-border: rgba(127,127,127,0.28); --ai-ok: #1a7f37; --ai-warn: #9a6700; --ai-bad: #cf222e; --ai-accent: #0969da; --ai-muted: rgba(110,118,129,0.95); color: inherit; line-height: 1.45; max-width: 1200px; }',
-	'@media (prefers-color-scheme: dark) { .ai-pon { --ai-card-bg: rgba(255,255,255,0.06); --ai-card-border: rgba(255,255,255,0.17); --ai-ok: #56d364; --ai-warn: #e3b341; --ai-bad: #ff7b72; --ai-accent: #79c0ff; --ai-muted: rgba(200,205,212,0.85); } }',
-	'html.dark .ai-pon, body.dark .ai-pon, [data-theme="dark"] .ai-pon, [data-bs-theme="dark"] .ai-pon { --ai-card-bg: rgba(255,255,255,0.06); --ai-card-border: rgba(255,255,255,0.17); --ai-ok: #56d364; --ai-warn: #e3b341; --ai-bad: #ff7b72; --ai-accent: #79c0ff; --ai-muted: rgba(200,205,212,0.85); }',
-	'.ai-pon h3.ai-heading { font-size: 1.02em; font-weight: 600; margin: 0 0 8px 0; color: inherit; background: none; border: 0; padding: 0; }',
-	'.ai-pon .ai-section { margin: 0 0 16px 0; }',
-	'.ai-pon .ai-card { background: var(--ai-card-bg); border: 1px solid var(--ai-card-border); border-radius: 6px; padding: 10px 12px; box-sizing: border-box; }',
-	'.ai-pon .ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 8px; }',
-	'.ai-pon .ai-metric-label { font-size: 0.78em; opacity: 0.8; margin-bottom: 2px; }',
-	'.ai-pon .ai-metric-value { font-size: 1.12em; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }',
-	'.ai-pon .ai-badge { display: inline-block; padding: 0.05em 0.55em; border-radius: 999px; border: 1px solid currentColor; font-size: 0.8em; line-height: 1.5; white-space: nowrap; }',
-	'.ai-pon .ai-ok { color: var(--ai-ok); } .ai-pon .ai-warn { color: var(--ai-warn); } .ai-pon .ai-bad { color: var(--ai-bad); } .ai-pon .ai-muted { color: var(--ai-muted); } .ai-pon .ai-unavailable { color: var(--ai-muted); font-style: italic; font-weight: 400; }',
-	'.ai-pon .ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }',
-	'.ai-pon .ai-hint { font-size: 0.82em; opacity: 0.78; margin-top: 6px; }',
-	'.ai-pon pre.ai-raw { margin: 0; padding: 8px; font-size: 12px; overflow-x: auto; background: rgba(127,127,127,0.08); border-radius: 4px; max-height: 260px; }',
-	'.ai-pon .ai-table-wrap { overflow-x: auto; }',
-	'.ai-pon table.ai-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }',
-	'.ai-pon table.ai-table th, .ai-pon table.ai-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--ai-card-border); white-space: nowrap; }',
-	'.ai-pon table.ai-table th { font-size: 0.8em; font-weight: 600; opacity: 0.85; }'
-].join('\n');
+var callOptical = rpc.declare({
+	object: 'luci.airoha-pon',
+	method: 'optical',
+	params: []
+});
+
+var MODE_LABELS = {
+	0: _('Off'),
+	1: 'GPON',
+	2: 'XG-PON',
+	3: 'XGS-PON',
+	4: 'EPON 1G',
+	5: '10G-EPON Asym',
+	6: '10G-EPON Sym'
+};
 
 function isNum(v) { return typeof v === 'number' && isFinite(v); }
-function fill(node, children) { node.textContent = ''; for (var i = 0; i < children.length; i++) node.appendChild(children[i]); }
-function badge(text, cls) { return E('span', { 'class': 'ai-badge ' + (cls || '') }, text); }
-function metric(label, val, cls) {
-	return E('div', { 'class': 'ai-card' }, [
-		E('div', { 'class': 'ai-metric-label' }, label),
-		E('div', { 'class': 'ai-metric-value' + (val == null ? ' ai-unavailable' : '') + (cls ? ' ' + cls : '') }, val == null ? _('unavailable') : val)
-	]);
-}
+function fmtInt(v) { return isNum(v) ? Math.round(v).toLocaleString() : '-'; }
+
 function callSafe(fn) {
 	return Promise.resolve().then(fn).then(null, function(err) {
-		return { '__rpcError': (err && err.message) ? err.message : '' };
+		return { __rpcError: (err && err.message) ? err.message : '' };
 	});
 }
 
-function renderKvTable(obj) {
+function renderKvObject(obj) {
 	if (!obj || typeof obj !== 'object')
-		return E('div', { 'class': 'ai-hint' }, _('unavailable'));
+		return E('div', { 'class': 'ah-empty' }, _('Unavailable'));
 	var keys = Object.keys(obj);
-	if (keys.length === 0)
-		return E('div', { 'class': 'ai-hint' }, _('no data'));
-	var rows = keys.map(function(k) {
+	if (!keys.length)
+		return E('div', { 'class': 'ah-empty' }, _('No data'));
+	return ahui.kvList(keys.map(function(k) {
 		var v = obj[k];
-		var text = (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v);
-		return E('tr', {}, [E('th', {}, k), E('td', {}, text)]);
-	});
-	return E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [E('tbody', {}, rows)]));
+		var text = (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v != null ? v : '-');
+		return [k, text, 'ah-mono ah-num'];
+	}));
 }
 
 return view.extend({
-	render: function() {
-		var lastData = null;
+	load: function() {
+		return Promise.all([
+			callSafe(callDiagnostics),
+			callSafe(callOptical)
+		]);
+	},
 
-		var updatedEl = E('span', { 'class': 'ai-muted' });
-		var cryptoCards = E('div', { 'class': 'ai-grid' });
-		var recoveryCards = E('div', { 'class': 'ai-grid' });
-		var thermalCards = E('div', { 'class': 'ai-grid' });
-		var hwmonBox = E('div', {});
-		var bosaCards = E('div', { 'class': 'ai-grid' });
-		var ppeCards = E('div', { 'class': 'ai-grid' });
-		var feBox = E('div', {});
-		var pcsBox = E('div', {});
-		var rawPre = E('pre', { 'class': 'ai-raw' });
+	render: function(loaded) {
+		var lastDiag = (loaded && loaded[0] && !loaded[0].__rpcError) ? loaded[0] : null;
+		var lastOpt = (loaded && loaded[1] && !loaded[1].__rpcError) ? loaded[1] : null;
+		var lastUpdated = (lastDiag || lastOpt) ? new Date() : null;
+		var pending = null;
 
-		var dlBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-action' }, _('Download JSON snapshot'));
+		var headerHost = E('div', {});
+		var liveHost = E('div', {});
+		var updatedBadge = E('span', { 'class': 'ah-pill ah-num' }, [_('Waiting')]);
+		var refreshBtn = ahui.button(_('Refresh'), { icon: 'refresh', small: true });
+		var downloadBtn = ahui.button(_('Download Snapshot'), { icon: 'download', kind: 'primary', small: true });
 
-		dlBtn.addEventListener('click', function() {
-			var payload = JSON.stringify(lastData || {}, null, 2);
+		downloadBtn.addEventListener('click', function() {
+			var payload = JSON.stringify({ diagnostics: lastDiag || {}, optical: lastOpt || {} }, null, 2);
 			var url = URL.createObjectURL(new Blob([payload], { type: 'application/json;charset=utf-8' }));
-			var a = document.createElement('a');
-			a.href = url;
-			a.download = 'airoha-pon-diagnostics.json';
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
+			var anchor = document.createElement('a');
+			anchor.href = url;
+			anchor.download = 'airoha-pon-diagnostics.json';
+			document.body.appendChild(anchor);
+			anchor.click();
+			document.body.removeChild(anchor);
 			setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 		});
 
-		function applyDiag(res) {
-			if (!res || res.__rpcError)
-				return;
-			lastData = res;
+		function renderAll() {
+			var res = lastDiag || {};
+			var opt = lastOpt || {};
+			var st = (opt.state && opt.state.ok && opt.state.data) ? opt.state.data : null;
+			var b = (res.bosa && res.bosa.ok && res.bosa.data)
+				? res.bosa.data
+				: (opt.bosa && opt.bosa.ok && opt.bosa.data ? opt.bosa.data : null);
 
-			/* EIP-93 Hardware Crypto */
-			if (res.eip93 && res.eip93.ok && res.eip93.data) {
-				var c = res.eip93.data;
-				var katNode = typeof c.kat_passed === 'boolean'
-					? badge(c.kat_passed ? _('PASS') : _('FAIL'), c.kat_passed ? 'ai-ok' : 'ai-bad')
-					: E('span', { 'class': 'ai-unavailable' }, _('unavailable'));
-				fill(cryptoCards, [
-					E('div', { 'class': 'ai-card' }, [E('div', { 'class': 'ai-metric-label' }, 'EIP-93 KAT'), E('div', { 'class': 'ai-metric-value' }, [katNode])]),
-					metric(_('Encrypt ops'), isNum(c.ops_enc) ? String(c.ops_enc) : null),
-					metric(_('Decrypt ops'), isNum(c.ops_dec) ? String(c.ops_dec) : null),
-					metric(_('Timeouts'), isNum(c.timeouts) ? String(c.timeouts) : null, c.timeouts > 0 ? 'ai-bad' : null)
-				]);
-			}
-			else {
-				fill(cryptoCards, [metric('EIP-93 (1fb70000.crypto)', null)]);
-			}
+			var badges = [];
+			if (res.cli) badges.push(ahui.pill(_('CLI ready'), 'ok'));
+			else if (lastDiag) badges.push(ahui.pill(_('CLI missing'), 'err'));
 
-			/* xPON recovery_status */
-			if (res.recovery && res.recovery.ok && res.recovery.data) {
-				var rv = res.recovery.data;
-				var rc = [];
-				Object.keys(rv).forEach(function(k) {
-					rc.push(metric(k, String(rv[k]), (/timeout|strike|overrun/.test(k) && Number(rv[k]) > 0) ? 'ai-warn' : null));
-				});
-				fill(recoveryCards, rc);
-			}
-			else {
-				fill(recoveryCards, [metric('recovery_status', null)]);
-			}
+			updatedBadge.textContent = lastUpdated
+				? _('Updated %s · 5s refresh').format(lastUpdated.toLocaleTimeString())
+				: _('Awaiting initial read');
 
-			/* Thermal zones */
+			dom.content(headerHost, [ahui.header(_('Diagnostics'), {
+				icon: 'activity',
+				subtitle: _('Preserves raw telemetry, EIP-93 counters, thermal sensors, and recovery counters for troubleshooting line issues.'),
+				badges: badges,
+				actions: [updatedBadge, refreshBtn, downloadBtn]
+			})]);
+
+			var ponCard = ahui.card(_('PON Link Summary'), [
+				E('div', { 'class': 'ah-grid ah-grid-4' }, [
+					E('div', { 'class': 'ah-stack', style: 'gap:4px' }, [
+						E('span', { 'class': 'ah-field-label' }, _('Active Protocol')),
+						E('span', { 'class': 'ah-num', style: 'font-weight:600;font-size:15px' }, st ? (MODE_LABELS[st.mode] || '-') : '-')
+					]),
+					E('div', { 'class': 'ah-stack', style: 'gap:4px' }, [
+						E('span', { 'class': 'ah-field-label' }, _('RX / TX Power')),
+						E('span', { 'class': 'ah-num', style: 'font-weight:600;font-size:15px' }, b ? (ahui.fmtDbm(b.rx_dbm) + ' / ' + ahui.fmtDbm(b.tx_dbm)) : '-')
+					]),
+					E('div', { 'class': 'ah-stack', style: 'gap:4px' }, [
+						E('span', { 'class': 'ah-field-label' }, _('Module Temperature')),
+						E('span', { 'class': 'ah-num', style: 'font-weight:600;font-size:15px' }, (b && isNum(b.temperature_c)) ? b.temperature_c.toFixed(1) + ' °C' : '-')
+					]),
+					E('div', { 'class': 'ah-stack', style: 'gap:4px' }, [
+						E('span', { 'class': 'ah-field-label' }, _('Laser Interlock')),
+						E('div', {}, [(b && typeof b.tx_disable === 'boolean')
+							? ahui.pill(b.tx_disable ? _('Shut Off') : _('Allowed'), b.tx_disable ? 'warn' : 'ok')
+							: ahui.pill(_('Unavailable'), '')])
+					])
+				])
+			], { icon: 'radio', compact: true });
+
+			var toolsCard = ahui.card(_('Diagnostic Tools'), [
+				E('div', { 'class': 'ah-row', style: 'gap:8px;flex-wrap:wrap' }, [
+					ahui.button(_('Download Snapshot'), {
+						icon: 'download',
+						kind: 'primary',
+						small: true,
+						onClick: function() { downloadBtn.click(); }
+					}),
+					E('a', { 'class': 'ah-btn ah-btn-sm', href: L.url('admin/status/logs') }, [
+						ahui.icon('terminal', 14),
+						document.createTextNode(_('System Log'))
+					]),
+					E('a', { 'class': 'ah-btn ah-btn-sm', href: L.url('admin/network/diagnostics') }, [
+						ahui.icon('globe', 14),
+						document.createTextNode(_('Ping / Traceroute / DNS'))
+					])
+				]),
+				E('div', { 'class': 'ah-field-help' }, _('The snapshot contains only runtime telemetry read by this page and excludes LOID, passwords, and factory secrets.'))
+			], { icon: 'sliders', compact: true });
+
+			var c = (res.eip93 && res.eip93.ok && res.eip93.data) ? res.eip93.data : null;
 			var ths = Array.isArray(res.thermals) ? res.thermals : [];
-			if (ths.length > 0) {
-				fill(thermalCards, ths.map(function(t) {
-					var cls = null;
-					if (isNum(t.temp_c))
-						cls = t.temp_c >= 85 ? 'ai-bad' : (t.temp_c >= 75 ? 'ai-warn' : 'ai-ok');
-					return metric((t.type || t.zone), isNum(t.temp_c) ? t.temp_c.toFixed(1) + ' °C' : null, cls);
-				}));
-			}
-			else {
-				fill(thermalCards, [metric(_('Thermal sensors'), null)]);
-			}
-
-			/* hwmon sensors */
-			var hwm = Array.isArray(res.hwmon) ? res.hwmon : [];
-			if (hwm.length > 0) {
-				fill(hwmonBox, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [
-					E('thead', {}, E('tr', {}, [E('th', {}, _('Sensor chip')), E('th', {}, _('Channel')), E('th', {}, _('Value'))])),
-					E('tbody', {}, hwm.map(function(h) {
-						return E('tr', {}, [
-							E('td', {}, h.chip || '-'),
-							E('td', {}, h.label || '-'),
-							E('td', {}, isNum(h.value) ? (h.value.toFixed(2) + (h.unit ? ' ' + h.unit : '')) : '-')
-						]);
-					}))
-				]))]);
-			}
-			else {
-				fill(hwmonBox, [E('div', { 'class': 'ai-hint' }, _('No hwmon sensor inputs reported.'))]);
-			}
-
-			/* BOSA */
-			var b = (res.bosa && res.bosa.ok && res.bosa.data) ? res.bosa.data : null;
-			fill(bosaCards, b ? [
-				metric(_('BOSA vendor'), b.vendor),
-				metric(_('Temperature'), isNum(b.temperature_c) ? b.temperature_c.toFixed(1) + ' °C' : null),
-				metric(_('Voltage'), isNum(b.voltage_v) ? b.voltage_v.toFixed(3) + ' V' : null),
-				metric(_('Bias'), isNum(b.bias_ma) ? b.bias_ma.toFixed(2) + ' mA' : null),
-				metric(_('TX dBm'), isNum(b.tx_dbm) ? b.tx_dbm.toFixed(2) : null),
-				metric(_('RX dBm'), isNum(b.rx_dbm) ? b.rx_dbm.toFixed(2) : null)
-			] : [metric(_('BOSA'), null)]);
-
-			/* PPE */
+			var peakTemp = null;
+			ths.forEach(function(t) {
+				if (isNum(t.temp_c) && (peakTemp === null || t.temp_c > peakTemp))
+					peakTemp = t.temp_c;
+			});
 			var p = (res.ppe && res.ppe.ok && res.ppe.data) ? res.ppe.data : null;
-			fill(ppeCards, p ? [
-				metric(_('PPE entries'), isNum(p.entries) ? String(p.entries) : null),
-				metric(_('SRAM entries'), isNum(p.sram_entries) ? String(p.sram_entries) : null),
-				metric(_('DRAM entries'), isNum(p.dram_entries) ? String(p.dram_entries) : null),
-				metric(_('Unbind age'), isNum(p.unbind_age) ? p.unbind_age + ' s' : null)
-			] : [metric(_('PPE'), null)]);
+			var rv = (res.recovery && res.recovery.ok && res.recovery.data) ? res.recovery.data : null;
+			var faultTotal = 0;
+			if (rv) {
+				['epon_strikes', 'xg_mbi_overruns', 'tx_timeouts'].forEach(function(k) {
+					if (isNum(Number(rv[k]))) faultTotal += Number(rv[k]);
+				});
+			}
 
-			/* FE & PCS */
-			fill(feBox, [res.fe && res.fe.ok ? renderKvTable(res.fe.data) : E('div', { 'class': 'ai-hint' }, (res.fe && res.fe.error) || _('unavailable'))]);
-			fill(pcsBox, [res.pcs && res.pcs.ok ? renderKvTable(res.pcs.data) : E('div', { 'class': 'ai-hint' }, (res.pcs && res.pcs.error) || _('unavailable'))]);
+			var cryptoOps = c && isNum(c.ops_enc) && isNum(c.ops_dec) ? ahui.fmtNum(c.ops_enc + c.ops_dec) : '-';
+			var katBadge = c && typeof c.kat_passed === 'boolean'
+				? ahui.pill(c.kat_passed ? _('KAT Pass') : _('KAT Fail'), c.kat_passed ? 'ok' : 'err')
+				: ahui.pill(_('Unavailable'), '');
+			var tempTone = peakTemp == null ? '' : (peakTemp >= 85 ? 'err' : (peakTemp >= 75 ? 'warn' : 'ok'));
 
-			rawPre.textContent = JSON.stringify({
+			var kpiGrid = ahui.kpiGrid([
+				ahui.kpiCard({
+					label: _('EIP-93 Hardware Crypto'),
+					value: cryptoOps,
+					badge: katBadge,
+					sub: c ? (_('Timeouts') + ': ' + (isNum(c.timeouts) ? c.timeouts : '-')) : _('Node not present')
+				}),
+				ahui.kpiCard({
+					label: _('Thermal Peak'),
+					value: peakTemp != null ? peakTemp.toFixed(1) : '-',
+					unit: peakTemp != null ? '°C' : '',
+					icon: 'thermometer',
+					bar: ahui.capacityBar(peakTemp != null ? Math.min(100, peakTemp) : 0, 100, {
+						label: _('Thermal budget'),
+						rightText: peakTemp != null ? peakTemp.toFixed(1) + ' / 100 °C' : '-',
+						tone: tempTone
+					}),
+					sub: ths.length + ' ' + _('zones reported')
+				}),
+				ahui.kpiCard({
+					label: _('PPE Active Flows'),
+					value: (p && isNum(p.entries)) ? ahui.fmtNum(p.entries) : '-',
+					icon: 'cpu',
+					sub: p && isNum(p.unbind_age) ? (_('Unbind age') + ' ' + p.unbind_age + ' s') : _('No PPE summary')
+				}),
+				ahui.kpiCard({
+					label: _('xPON Recovery State'),
+					value: rv ? String(faultTotal) : '-',
+					badge: rv ? ahui.pill(faultTotal === 0 ? _('Clean') : _('Events'), faultTotal === 0 ? 'ok' : 'warn') : ahui.pill(_('Unavailable'), ''),
+					sub: rv ? _('Strikes, overruns, timeouts') : _('No recovery_status')
+				})
+			], 4);
+
+			var cryptoCard = ahui.card(_('EIP-93 Hardware Crypto'), [
+				c ? ahui.kvList([
+					[_('Self-test (KAT)'), typeof c.kat_passed === 'boolean' ? ahui.pill(c.kat_passed ? _('Pass') : _('Fail'), c.kat_passed ? 'ok' : 'err') : '-'],
+					[_('Encrypt operations'), isNum(c.ops_enc) ? ahui.fmtNum(c.ops_enc) : '-', 'ah-num'],
+					[_('Decrypt operations'), isNum(c.ops_dec) ? ahui.fmtNum(c.ops_dec) : '-', 'ah-num'],
+					[_('Timeouts'), isNum(c.timeouts) ? ahui.fmtNum(c.timeouts) : '-', 'ah-num'],
+					[_('Sysfs path'), c.path || '1fb70000.crypto', 'ah-mono']
+				]) : ahui.notice(_('EIP-93 sysfs node not present on this platform.'), '')
+			], { icon: 'lock', subtitle: '1fb70000.crypto' });
+
+			var thermalCard = ahui.card(_('Thermal Zones'), [
+				ths.length ? E('div', { 'class': 'ah-stack', style: 'gap:12px' }, ths.map(function(t) {
+					var tc = isNum(t.temp_c) ? t.temp_c : 0;
+					var tn = isNum(t.temp_c) ? (tc >= 85 ? 'err' : (tc >= 75 ? 'warn' : 'ok')) : '';
+					return ahui.capacityBar(Math.min(100, tc), 100, {
+						label: t.type || t.zone,
+						rightText: isNum(t.temp_c) ? t.temp_c.toFixed(1) + ' °C' : '-',
+						tone: tn
+					});
+				})) : E('div', { 'class': 'ah-empty' }, _('No thermal zones reported.'))
+			], { icon: 'thermometer' });
+
+			var bosaCard = ahui.card(_('BOSA Optical Telemetry'), [
+				b ? ahui.kvList([
+					[_('Vendor'), b.vendor || '-'],
+					[_('Temperature'), isNum(b.temperature_c) ? b.temperature_c.toFixed(1) + ' °C' : '-', 'ah-num'],
+					[_('Voltage'), isNum(b.voltage_v) ? b.voltage_v.toFixed(3) + ' V' : '-', 'ah-num'],
+					[_('Bias current'), isNum(b.bias_ma) ? b.bias_ma.toFixed(2) + ' mA' : '-', 'ah-num'],
+					[_('TX power'), ahui.fmtDbm(b.tx_dbm), 'ah-num'],
+					[_('RX power'), ahui.fmtDbm(b.rx_dbm), 'ah-num'],
+					[_('TX disable'), typeof b.tx_disable === 'boolean' ? ahui.pill(b.tx_disable ? _('Disabled') : _('Active'), b.tx_disable ? 'warn' : 'ok') : '-']
+				]) : E('div', { 'class': 'ah-empty' }, _('BOSA optical telemetry unavailable.'))
+			], { icon: 'radio' });
+
+			function cntSpan(v) {
+				var n = Number(v) || 0;
+				return E('span', { 'class': 'ah-num ah-mono', style: n > 0 ? 'color:var(--ah-warn);font-weight:600' : '' }, fmtInt(n));
+			}
+			var recoveryCard = ahui.card(_('Carrier Recovery Counters'), [
+				rv ? ahui.kvList([
+					['epon_reopens', cntSpan(rv.epon_reopens)],
+					['epon_strikes', cntSpan(rv.epon_strikes)],
+					['epon_fe_resets', cntSpan(rv.epon_fe_resets)],
+					['xg_mbi_overruns', cntSpan(rv.xg_mbi_overruns)],
+					['xg_mbi_resets', cntSpan(rv.xg_mbi_resets)],
+					['tx_timeouts', cntSpan(rv.tx_timeouts)],
+					[_('EPON recovery'), rv.epon_recovery === 1 ? ahui.pill(_('Enabled'), 'ok') : ahui.pill(_('Disabled'), '')],
+					[_('XG MBI recovery'), rv.xg_mbi_recovery === 1 ? ahui.pill(_('Enabled'), 'ok') : ahui.pill(_('Disabled'), '')]
+				]) : E('div', { 'class': 'ah-empty' }, _('recovery_status unavailable.'))
+			], { icon: 'shield' });
+
+			var feCard = ahui.card(_('Frame Engine (FE)'), [
+				res.fe && res.fe.ok ? renderKvObject(res.fe.data) : E('div', { 'class': 'ah-empty' }, (res.fe && res.fe.error) || _('Unavailable'))
+			], { icon: 'cpu' });
+
+			var pcsCard = ahui.card(_('PCS Status'), [
+				res.pcs && res.pcs.ok ? renderKvObject(res.pcs.data) : E('div', { 'class': 'ah-empty' }, (res.pcs && res.pcs.error) || _('Unavailable'))
+			], { icon: 'activity' });
+
+			var hwm = Array.isArray(res.hwmon) ? res.hwmon : [];
+			var hwmonCard = ahui.card(_('Board hwmon Sensors'), [
+				ahui.table([
+					{ key: 'chip', label: _('Chip') },
+					{ key: 'label', label: _('Channel') },
+					{ key: 'value', label: _('Reading'), numeric: true }
+				], hwm.map(function(h) {
+					return {
+						chip: h.chip || '-',
+						label: h.label || '-',
+						value: isNum(h.value) ? (h.value.toFixed(2) + (h.unit ? ' ' + h.unit : '')) : '-'
+					};
+				}), { emptyText: _('No hwmon sensor inputs reported.') })
+			], { icon: 'chart' });
+
+			var ppeCard = ahui.card(_('PPE Flow Summary'), [
+				p ? ahui.kvList([
+					[_('Total entries'), isNum(p.entries) ? ahui.fmtNum(p.entries) : '-', 'ah-num'],
+					[_('SRAM entries'), isNum(p.sram_entries) ? ahui.fmtNum(p.sram_entries) : '-', 'ah-num'],
+					[_('DRAM entries'), isNum(p.dram_entries) ? ahui.fmtNum(p.dram_entries) : '-', 'ah-num'],
+					[_('Unbind age'), isNum(p.unbind_age) ? p.unbind_age + ' s' : '-', 'ah-num']
+				]) : E('div', { 'class': 'ah-empty' }, _('PPE overview unavailable.'))
+			], { icon: 'layers' });
+
+			var rawPre = E('pre', {
+				'class': 'ah-mono',
+				style: 'margin:0;padding:12px;font-size:12px;overflow-x:auto;background:var(--ah-elevated);border-radius:10px;max-height:320px;color:var(--ah-text)'
+			}, [JSON.stringify({
 				caps: res.caps,
 				fe: res.fe,
 				pcs: res.pcs,
 				qdma: res.qdma,
 				eip93: res.eip93,
 				recovery: res.recovery
-			}, null, 2);
-			updatedEl.textContent = _('Updated at') + ' ' + new Date().toLocaleTimeString();
+			}, null, 2)]);
+
+			var rawFold = ahui.fold(
+				_('Driver & Protocol State'),
+				'pon-diag-raw',
+				[rawPre, E('div', { 'class': 'ah-field-help', style: 'margin-top:8px' }, _('Excludes passwords, LOID, and factory secrets.'))],
+				{ icon: 'terminal', defaultOpen: true }
+			);
+
+			dom.content(liveHost, [
+				E('div', { 'class': 'ah-stack', style: 'gap:16px' }, [
+					ponCard,
+					toolsCard,
+					kpiGrid,
+					E('div', { 'class': 'ah-grid ah-grid-2' }, [cryptoCard, thermalCard]),
+					E('div', { 'class': 'ah-grid ah-grid-2' }, [bosaCard, recoveryCard]),
+					E('div', { 'class': 'ah-grid ah-grid-2' }, [feCard, pcsCard]),
+					E('div', { 'class': 'ah-grid ah-grid-2' }, [hwmonCard, ppeCard]),
+					rawFold
+				])
+			]);
 		}
 
 		function refresh() {
-			return callSafe(callDiagnostics).then(applyDiag);
+			if (pending) return pending;
+			refreshBtn.disabled = true;
+			pending = Promise.all([
+				callSafe(callDiagnostics),
+				callSafe(callOptical)
+			]).then(function(res) {
+				if (res[0] && !res[0].__rpcError) lastDiag = res[0];
+				if (res[1] && !res[1].__rpcError) lastOpt = res[1];
+				if ((res[0] && !res[0].__rpcError) || (res[1] && !res[1].__rpcError))
+					lastUpdated = new Date();
+				renderAll();
+			}).finally(function() {
+				pending = null;
+				refreshBtn.disabled = false;
+			});
+			return pending;
 		}
 
-		var content = E('div', { 'class': 'ai-pon' }, [
-			E('style', {}, CSS),
-			E('div', { 'class': 'ai-row' }, [dlBtn, updatedEl]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('EIP-93 Hardware Crypto Engine (1fb70000.crypto)')),
-				cryptoCards
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Thermal Zones')),
-				thermalCards
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('PHY & Board hwmon Sensors')),
-				hwmonBox
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('xPON Recovery Counters (recovery_status)')),
-				recoveryCards
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('BOSA Optical Diagnostics')),
-				bosaCards
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('PPE Overview')),
-				ppeCards
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Frame Engine (FE) Status')),
-				feBox
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('PCS Status')),
-				pcsBox
-			]),
-			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Raw Non-Secret Diagnostics Snapshot')),
-				rawPre,
-				E('div', { 'class': 'ai-hint' }, _('Snapshot excludes passwords, LOID, and factory secrets.'))
-			])
-		]);
-
-		refresh();
+		refreshBtn.addEventListener('click', refresh);
+		renderAll();
 		poll.add(refresh, 5);
-		return content;
+
+		return ahui.page([headerHost, liveHost]);
 	},
 
 	handleSaveApply: null,

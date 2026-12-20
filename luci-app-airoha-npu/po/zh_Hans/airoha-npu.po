@@ -2,8 +2,8 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-airoha-npu\n"
-"POT-Creation-Date: 2026-12-17 21:00+0800\n"
-"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"POT-Creation-Date: 2026-12-20 00:00+0800\n"
+"PO-Revision-Date: 2026-12-20 00:00+0800\n"
 "Last-Translator: Airoha Open SoC Enablement Stack\n"
 "Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
@@ -12,26 +12,41 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "Airoha NPU"
-msgstr "Airoha NPU 核心"
+msgid "Active RV32 coprocessor cores"
+msgstr "活跃的 RV32 协处理器核心"
 
-msgid "Application"
+msgid "Aggregate across active harts"
+msgstr "全部活跃核心累计值"
+
+msgid "Airoha NPU"
+msgstr "Airoha NPU"
+
+msgid "App / State"
+msgstr "应用 / 状态"
+
+msgid "Apply"
 msgstr "应用"
 
-msgid "Application state"
-msgstr "应用状态"
+msgid "Applying power state"
+msgstr "正在切换电源状态"
 
-msgid "Apply role"
-msgstr "应用角色"
+msgid "Applying role"
+msgstr "正在应用角色"
 
-msgid "Applying…"
-msgstr "正在应用…"
+msgid "Awaiting ready magic"
+msgstr "等待就绪魔数"
 
-msgid "Capability information is unavailable"
-msgstr "能力信息不可用"
+msgid "Clean-Room Firmware"
+msgstr "洁净室固件"
 
-msgid "Chip family"
-msgstr "芯片系列"
+msgid "Clock Off"
+msgstr "时钟关闭"
+
+msgid "Clock On"
+msgstr "时钟开启"
+
+msgid "FW Offline"
+msgstr "固件离线"
 
 msgid "Faults"
 msgstr "故障计数"
@@ -39,41 +54,29 @@ msgstr "故障计数"
 msgid "Hart"
 msgstr "核心"
 
-msgid "Hart powered off"
-msgstr "核心已下电"
-
-msgid "Hart powered on"
-msgstr "核心已上电"
-
-msgid "Hart reset completed"
-msgstr "核心重置完成"
-
-msgid "Hart reset failed"
-msgstr "核心重置失败"
+msgid "Harts"
+msgstr "核心"
 
 msgid "Heartbeat"
-msgstr "心跳计数"
+msgstr "心跳"
 
-msgid "Heartbeat activity (newest sample on the right)"
-msgstr "心跳活动（最新采样在右侧）"
-
-msgid "Heartbeat delta"
-msgstr "心跳增量"
-
-msgid "IPTV M2U / FQ-CoDel"
-msgstr "IPTV M2U / FQ-CoDel 调度"
+msgid "IPTV M2U"
+msgstr "IPTV M2U"
 
 msgid "Idle harts powered off"
 msgstr "空闲核心已下电"
 
-msgid "Idle harts with role Off and their clock still powered on can be powered off here to save clock and SRAM power. Each hart can be reset, self-tested or re-assigned independently."
-msgstr "角色为 Off 但时钟仍开启的空闲核心可在此下电，以节省时钟与 SRAM 功耗。每个核心均可独立重置、自检或重新分配角色。"
+msgid "Magic 0x4F4E5055 verified"
+msgstr "魔数 0x4F4E5055 已校验"
 
-msgid "Mailbox timeouts"
+msgid "Mailbox Slot Pool"
+msgstr "邮箱槽位池"
+
+msgid "Mailbox TX / TO"
 msgstr "邮箱超时"
 
-msgid "NPU harts"
-msgstr "NPU 核心数"
+msgid "NPU harts are disabled on this board profile. Forwarding runs in standalone PPE mode."
+msgstr "当前板型未启用 NPU 核心，转发运行在独立 PPE 模式。"
 
 msgid "NPU status is unavailable"
 msgstr "NPU 状态不可用"
@@ -87,14 +90,26 @@ msgstr "没有时钟仍开启的空闲核心。"
 msgid "Off"
 msgstr "关闭"
 
-msgid "OpenNPU status"
-msgstr "OpenNPU 状态"
+msgid "Offline"
+msgstr "离线"
+
+msgid "On"
+msgstr "开启"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Online Harts"
+msgstr "在线核心"
+
+msgid "OpenNPU Cockpit"
+msgstr "OpenNPU 总览"
+
+msgid "Power"
+msgstr "电源"
 
 msgid "Power change failed"
 msgstr "电源切换失败"
-
-msgid "Power off"
-msgstr "下电"
 
 msgid "Power off %d idle hart(s) now?"
 msgstr "现在关闭 %d 个空闲核心的电源吗？"
@@ -102,26 +117,29 @@ msgstr "现在关闭 %d 个空闲核心的电源吗？"
 msgid "Power off Hart %d now?"
 msgstr "现在关闭核心 %d 的电源吗？"
 
-msgid "Power off idle harts"
-msgstr "关闭空闲核心电源"
-
-msgid "Power on"
-msgstr "上电"
-
 msgid "Power on Hart %d now?"
 msgstr "现在为核心 %d 上电吗？"
 
-msgid "Powering off idle harts…"
-msgstr "正在关闭空闲核心电源…"
+msgid "Powered off"
+msgstr "已下电"
+
+msgid "Powered on"
+msgstr "已上电"
+
+msgid "Powering off idle harts"
+msgstr "正在关闭空闲核心电源"
 
 msgid "RPC request failed"
 msgstr "RPC 请求失败"
 
-msgid "RV32 harts"
-msgstr "RV32 核心"
+msgid "RV32 Coprocessor Cluster"
+msgstr "RV32 协处理器集群"
 
-msgid "Ready magic"
-msgstr "就绪魔数"
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Reset"
+msgstr "重置"
 
 msgid "Reset Hart %d and verify that its heartbeat advances?"
 msgstr "重置核心 %d 并验证其心跳是否递增？"
@@ -129,14 +147,17 @@ msgstr "重置核心 %d 并验证其心跳是否递增？"
 msgid "Reset Hart %d now?"
 msgstr "现在重置核心 %d 吗？"
 
-msgid "Reset hart"
-msgstr "重置核心"
+msgid "Reset completed"
+msgstr "重置完成"
 
-msgid "Resetting hart…"
-msgstr "正在重置核心…"
+msgid "Reset failed"
+msgstr "重置失败"
 
-msgid "Revision"
-msgstr "版本"
+msgid "Resetting hart"
+msgstr "正在重置核心"
+
+msgid "Resetting hart for self-test"
+msgstr "正在重置核心以执行自检"
 
 msgid "Role applied"
 msgstr "角色已应用"
@@ -145,55 +166,55 @@ msgid "Role change failed"
 msgstr "角色切换失败"
 
 msgid "SQM"
-msgstr "智能队列管理（SQM）"
-
-msgid "Self-test"
-msgstr "自检"
+msgstr "SQM"
 
 msgid "Self-test failed"
 msgstr "自检失败"
 
-msgid "Self-test failed: heartbeat did not advance within 15 seconds"
-msgstr "自检失败：15 秒内心跳未递增"
+msgid "Self-test passed"
+msgstr "自检通过"
 
-msgid "Self-test passed: heartbeat advanced after reset"
-msgstr "自检通过：重置后心跳已递增"
+msgid "Self-test timed out after 15 s"
+msgstr "自检超时（15 秒内心跳未递增）"
 
-msgid "Self-test: resetting hart…"
-msgstr "自检：正在重置核心…"
+msgid "Sleep Idle Harts"
+msgstr "休眠空闲核心"
 
-msgid "Self-test: waiting for heartbeat activity…"
-msgstr "自检：正在等待心跳活动…"
+msgid "SoC control CLI (airoha-soc-ctl) is not installed. NPU telemetry and controls are unavailable."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），NPU 遥测与控制不可用。"
 
 msgid "Some harts could not be powered off"
 msgstr "部分核心未能下电"
 
-msgid "Supervisor and control"
-msgstr "监督与控制"
+msgid "Supervisor"
+msgstr "监督控制"
 
-msgid "TR-471 / custom"
-msgstr "TR-471 测速 / 自定义"
+msgid "TR-471 / Custom"
+msgstr "TR-471 / 自定义"
 
-msgid "The Airoha control backend did not answer."
-msgstr "Airoha 控制后端未响应。"
+msgid "Test"
+msgstr "自检"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed. NPU telemetry and controls are unavailable."
-msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），NPU 遥测与控制不可用。"
+msgid "Timeouts"
+msgstr "超时"
 
-msgid "Tunnel and IPv6"
+msgid "Total Heartbeats"
+msgstr "总心跳计数"
+
+msgid "Tunnel & IPv6"
 msgstr "隧道与 IPv6"
 
-msgid "Wi-Fi RX / WED offload"
-msgstr "Wi-Fi 接收 / WED 卸载"
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Waiting for heartbeat advance"
+msgstr "等待心跳递增"
+
+msgid "Wi-Fi RX / WED"
+msgstr "Wi-Fi 接收 / WED"
 
 msgid "Wi-Fi TX + CoDel"
 msgstr "Wi-Fi 发送 + CoDel"
-
-msgid "clock off"
-msgstr "时钟关闭"
-
-msgid "clock on"
-msgstr "时钟开启"
 
 msgid "no data"
 msgstr "无数据"
@@ -201,20 +222,311 @@ msgstr "无数据"
 msgid "no response"
 msgstr "无响应"
 
-msgid "offline"
-msgstr "离线"
+msgid "sampling"
+msgstr "采样中"
 
-msgid "online"
-msgstr "在线"
+msgid "xPON DBA / OAM"
+msgstr "xPON DBA / OAM"
 
-msgid "ready"
+msgid "16K SRAM"
+msgstr "16K SRAM"
+
+msgid "Active Harts"
+msgstr "活跃核心"
+
+msgid "Aggregate Heartbeats"
+msgstr "聚合心跳计数"
+
+msgid "Awaiting firmware ready"
+msgstr "等待固件就绪"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Dynamic bandwidth allocation and OAM"
+msgstr "动态带宽分配与 OAM"
+
+msgid "Enabled on Hart %d"
+msgstr "已在核心 %d 启用"
+
+msgid "FE / PPE2"
+msgstr "FE / PPE2"
+
+msgid "FQ-CoDel active queue shaping offload"
+msgstr "FQ-CoDel 主动队列整形卸载"
+
+msgid "FW 0x4F4E5055 ready"
+msgstr "固件 0x4F4E5055 就绪"
+
+msgid "GDM / xPON"
+msgstr "GDM / xPON"
+
+msgid "Hardware flow classification"
+msgstr "硬件流分类转发"
+
+msgid "Hart Self-Test"
+msgstr "核心自检"
+
+msgid "MAC Ingress"
+msgstr "MAC 入口"
+
+msgid "MAP-E, DS-Lite, and IPv6 encapsulation"
+msgstr "MAP-E、DS-Lite 与 IPv6 隧道封装"
+
+msgid "Mailbox 256 × 256 ring"
+msgstr "邮箱 256 × 256 环形队列"
+
+msgid "Mailbox Timeouts"
+msgstr "邮箱超时"
+
+msgid "Multicast-to-unicast replication offload"
+msgstr "组播转单播复制卸载"
+
+msgid "NPU Coprocessor"
+msgstr "NPU 协处理器"
+
+msgid "Offload Role Control"
+msgstr "卸载角色控制"
+
+msgid "OpenNPU Cluster"
+msgstr "OpenNPU 集群"
+
+msgid "OpenNPU Datapath Pipeline"
+msgstr "OpenNPU 数据通路管线"
+
+msgid "OpenNPU Mailbox & Diagnostic Telemetry"
+msgstr "OpenNPU 邮箱与诊断遥测"
+
+msgid "OpenNPU RV32 Coprocessor Cluster"
+msgstr "OpenNPU RV32 协处理器集群"
+
+msgid "Optical and Ethernet frames"
+msgstr "光口与以太网报文"
+
+msgid "Power Off"
+msgstr "下电"
+
+msgid "Power Off Hart %d"
+msgstr "关闭核心 %d 电源"
+
+msgid "Power On"
+msgstr "上电"
+
+msgid "Power On Hart %d"
+msgstr "开启核心 %d 电源"
+
+msgid "QDMA / Host"
+msgstr "QDMA / 主控"
+
+msgid "Reset Hart %d"
+msgstr "重置核心 %d"
+
+msgid "Reset Hart %d now? Active offloaded sessions on this core will re-initialize."
+msgstr "现在重置核心 %d 吗？该核心上的活跃卸载会话将重新初始化。"
+
+msgid "Role"
+msgstr "角色"
+
+msgid "Run Test"
+msgstr "运行自检"
+
+msgid "SQM / Cake"
+msgstr "SQM / Cake"
+
+msgid "SW Path"
+msgstr "软件路径"
+
+msgid "Sampling rate"
+msgstr "正在采样速率"
+
+msgid "State"
+msgstr "状态"
+
+msgid "Toggle OpenNPU coprocessor roles across assigned RV32 harts"
+msgstr "在分配的 RV32 核心间切换 OpenNPU 协处理器卸载角色"
+
+msgid "Tunnel Encap"
+msgstr "隧道封装"
+
+msgid "Unavailable without Wi-Fi profile"
+msgstr "无 Wi-Fi 配置时不可用"
+
+msgid "WFO Bridge"
+msgstr "WFO 桥接"
+
+msgid "Wi-Fi hardware offload RX / WED path"
+msgstr "Wi-Fi 硬件卸载接收 / WED 通路"
+
+msgid "ticks"
+msgstr "次"
+
+msgid "xPON DBA"
+msgstr "xPON DBA"
+
+msgid "SQM Uplink"
+msgstr "上行 SQM (WAN)"
+
+msgid "SQM Downlink"
+msgstr "下行 SQM (LAN)"
+
+msgid "Tunnel Decap"
+msgstr "隧道解封"
+
+msgid "DPI & Audit"
+msgstr "L7 DPI 与审计聚合"
+
+msgid "TR-471 Speedtest"
+msgstr "TR-471 测速"
+
+msgid "L7 SNI, HTTP, P2P classification and audit aggregation"
+msgstr "L7 SNI、HTTP、P2P 分类与审计聚合"
+
+msgid "VXLAN, SRv6, and MAP-T decapsulation"
+msgstr "VXLAN、SRv6 与 MAP-T 隧道解封"
+
+msgid "LAN FQ-CoDel active queue shaping offload"
+msgstr "LAN 侧 FQ-CoDel 主动队列整形卸载"
+
+msgid "VXLAN, SRv6, and MAP-T encapsulation"
+msgstr "VXLAN、SRv6 与 MAP-T 隧道封装"
+
+msgid "WAN FQ-CoDel active queue shaping offload"
+msgstr "WAN 侧 FQ-CoDel 主动队列整形卸载"
+
+msgid "Wi-Fi WFO"
+msgstr "Wi-Fi WFO"
+
+msgid "RV32 Micro-App Live Counters"
+msgstr "RV32 微应用实时遥测"
+
+msgid "Live per-hart offload telemetry from airoha-soc-ctl npu app-stats"
+msgstr "来自 airoha-soc-ctl npu app-stats 的每核心微应用实时计数器"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Processed"
+msgstr "已处理"
+
+msgid "Secondary"
+msgstr "次级计数"
+
+msgid "Drops / Errors"
+msgstr "丢包 / 错误"
+
+msgid "Live Detail"
+msgstr "实时明细"
+
+msgid "No RV32 micro-app counters reported."
+msgstr "暂未上报 RV32 微应用实时计数器。"
+
+msgid "Active"
+msgstr "运行中"
+
+msgid "Idle"
+msgstr "空闲"
+
+msgid "State %s"
+msgstr "状态 %s"
+
+msgid "UL"
+msgstr "上行"
+
+msgid "DL"
+msgstr "下行"
+
+msgid "Encap"
+msgstr "封装"
+
+msgid "Decap"
+msgstr "解封"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Standby"
+msgstr "待机"
+
+msgid "SNI %s · HTTP %s · P2P %s · Rules %s · Audit %s/%s"
+msgstr "SNI %s · HTTP %s · P2P %s · 规则 %s · 审计 %s/%s"
+
+msgid "%s · Qlen %s · Flows %s · AQM %s · Ring %s · Deq %s"
+msgstr "%s · 队列 %s · 流 %s · AQM 丢包 %s · 环丢包 %s · 出队 %s"
+
+msgid "%s · Enc %s · Dec %s · Err(MTU %s / Fmt %s / Room %s)"
+msgstr "%s · 封装 %s · 解封 %s · 错误(MTU %s / 格式 %s / 空间 %s)"
+
+msgid "%s · Seq %s"
+msgstr "%s · 序号 %s"
+
+msgid "Demand %s · Grant %s · LMG Free %s"
+msgstr "请求 %s · 授权 %s · 空闲 LMG %s"
+
+msgid "DPI Offload Self-Test"
+msgstr "DPI 协处理器自检"
+
+msgid "Run DPI Self-Test"
+msgstr "运行 DPI 协处理器自检"
+
+msgid "Running DPI self-test..."
+msgstr "正在执行 DPI 协处理器自检..."
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "PASS"
+msgstr "通过"
+
+msgid "FAIL"
+msgstr "失败"
+
+msgid "COMPLETED"
+msgstr "已完成"
+
+msgid "READY"
 msgstr "就绪"
 
-msgid "unavailable"
-msgstr "不可用"
+msgid "OFFLINE"
+msgstr "离线"
 
-msgid "unexpected value"
-msgstr "数值不符"
+msgid "DPI offload proc interface not detected (/proc/airoha_dpi/npu_offload)."
+msgstr "未检测到 DPI 卸载接口（/proc/airoha_dpi/npu_offload）。"
 
-msgid "xPON DBA and OAM"
-msgstr "xPON DBA 与 OAM"
+msgid "Self-test trigger failed"
+msgstr "自检触发失败"
+
+msgid "DPI self-test completed"
+msgstr "DPI 协处理器自检已完成"
+
+msgid "Cluster Load"
+msgstr "集群平均负载"
+
+msgid "Core Load"
+msgstr "核心占用率"
+
+msgid "Watchdog OK"
+msgstr "看门狗活跃"
+
+msgid "Watchdog Stalled"
+msgstr "看门狗告警"
+
+msgid "Stopped"
+msgstr "已停机"
+
+msgid "%d/%d watchdogs active"
+msgstr "%d/%d 核心看门狗活跃"
+
+msgid "Load %s"
+msgstr "集群负载 %s"
+
+msgid "Timeouts %s · 256×256 ring"
+msgstr "超时 %s · 256×256 槽位"
+
+msgid "Watchdog heartbeat: %s"
+msgstr "看门狗心跳：%s"
+
+msgid "Not Run"
+msgstr "未运行"

@@ -48,6 +48,7 @@
 #include "airoha_bosa_hw.h"
 #include "airoha_soc_bus_export.h"
 #include "airoha_netlink_uapi.h"
+#include "airoha_npu_export.h"
 
 #define NPU_SLOT_SIZE		256U
 #define NPU_SLOT_COUNT		256U
@@ -56,6 +57,7 @@
 #define NPU_BOOT_TIMEOUT_US	2000000U
 #define NPU_DEFAULT_MISS_LIMIT	5U
 #define NPU_SHMEM_OFF_WIFI_PROFILE	0x7c
+#define NPU_SHMEM_OFF_BUSY_PCT_X10	0x380U
 
 /* Local host->NPU mailbox opcodes understood by the future NPU firmware. */
 #define NPU_OP_SET_ROLE		0x0001U
@@ -75,6 +77,7 @@ struct npu_hart {
 	u8 role;
 	u32 heartbeat;
 	u32 last_hb;
+	u32 busy_pct_x10;
 	u32 stall;
 	u32 faults;
 	u32 restarts;
@@ -98,6 +101,7 @@ struct airoha_npu {
 
 	phys_addr_t fw_phys;
 	resource_size_t fw_size;
+	resource_size_t fw_map_len;
 	struct mutex lock;		/* serializes netlink state changes */
 	struct mutex mbox_lock[AIROHA_NPU_MAX_HARTS]; /* serializes MBQ per hart */
 	struct delayed_work wdt_work;
@@ -180,9 +184,11 @@ static void npu_slot_free(struct airoha_npu *np, int idx)
  * the arg word to MBQ_CTRL3, and MBQ_CTRL2 is incremented last so the
  * hardware kick only fires after the payload and arg are visible.
  */
-static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
-			 u32 opcode, const void *payload, u32 len,
-			 u32 *ret_status)
+static int npu_mbox_send_rx(struct airoha_npu *np, unsigned int hart,
+			    u8 func_id, u32 opcode,
+			    const void *tx_payload, u32 tx_len,
+			    void *rx_payload, u32 rx_cap, u32 *rx_len,
+			    u32 *ret_status)
 {
 	struct airoha_npu_mbox_slot *slot;
 	union airoha_npu_mbox_arg arg = { .raw = 0 };
@@ -191,9 +197,9 @@ static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
 	u32 seq, val;
 	int idx, ret;
 
-	if (hart >= np->info.active_harts)
+	if (!np || hart >= np->info.active_harts)
 		return -EINVAL;
-	if (len > sizeof(slot->payload))
+	if (tx_len > sizeof(slot->payload))
 		return -EMSGSIZE;
 
 	mutex_lock(&np->mbox_lock[hart]);
@@ -210,9 +216,9 @@ static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
 	slot->cmd_opcode = opcode;
 	seq = ++np->kick_seq[hart];
 	slot->seq_cookie = seq;
-	slot->payload_bytes = len;
-	if (payload && len)
-		memcpy(slot->payload, payload, len);
+	slot->payload_bytes = tx_len;
+	if (tx_payload && tx_len)
+		memcpy(slot->payload, tx_payload, tx_len);
 	addr = np->slots_dma + (dma_addr_t)idx * NPU_SLOT_SIZE;
 	np->mbox_kicks++;
 	spin_unlock_irqrestore(&np->slot_lock, flags);
@@ -224,7 +230,7 @@ static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
 	/* coherent memory -> device ordering before the doorbell */
 	dma_wmb();
 	iowrite32(lower_32_bits(addr), np->mbox + AIROHA_NPU_MBQ_CTRL0(hart));
-	iowrite32(len, np->mbox + AIROHA_NPU_MBQ_CTRL1(hart));
+	iowrite32(tx_len, np->mbox + AIROHA_NPU_MBQ_CTRL1(hart));
 	iowrite32(arg.raw, np->mbox + AIROHA_NPU_MBQ_CTRL3(hart));
 	wmb();
 	iowrite32(seq, np->mbox + AIROHA_NPU_MBQ_CTRL2(hart));
@@ -247,8 +253,22 @@ static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
 					     "hart %u mailbox cookie mismatch (%u != %u)\n",
 					     hart, slot->seq_cookie, seq);
 			ret = -EPROTO;
-		} else if (ret_status) {
-			*ret_status = (val >> 2) & 0x7U;
+		} else {
+			u32 resp_len = slot->payload_bytes;
+
+			if (rx_len)
+				*rx_len = resp_len;
+			if (rx_payload && rx_cap) {
+				u32 copy_len = min_t(u32, resp_len,
+						     (u32)sizeof(slot->payload));
+
+				copy_len = min_t(u32, copy_len, rx_cap);
+				if (copy_len)
+					memcpy(rx_payload, slot->payload,
+					       copy_len);
+			}
+			if (ret_status)
+				*ret_status = (val >> 2) & 0x7U;
 		}
 	}
 	if (!ret)
@@ -257,6 +277,46 @@ static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
 	mutex_unlock(&np->mbox_lock[hart]);
 	return ret ? (ret == -EPROTO ? -EPROTO : -ETIMEDOUT) : 0;
 }
+
+static int npu_mbox_send(struct airoha_npu *np, unsigned int hart, u8 func_id,
+			 u32 opcode, const void *payload, u32 len,
+			 u32 *ret_status)
+{
+	return npu_mbox_send_rx(np, hart, func_id, opcode, payload, len,
+				NULL, 0, NULL, ret_status);
+}
+
+int airoha_npu_mbox_rpc(unsigned int hart, u8 func_id, u32 opcode,
+			const void *tx_payload, u32 tx_len,
+			void *rx_payload, u32 rx_cap, u32 *rx_len,
+			u32 *ret_status)
+{
+	struct airoha_npu *np = READ_ONCE(g_npu);
+
+	if (!np || hart >= np->info.active_harts)
+		return -ENODEV;
+	if (!np->harts[hart].online || !np->harts[hart].clock_on)
+		return -ENODEV;
+	return npu_mbox_send_rx(np, hart, func_id, opcode, tx_payload, tx_len,
+				rx_payload, rx_cap, rx_len, ret_status);
+}
+EXPORT_SYMBOL_GPL(airoha_npu_mbox_rpc);
+
+int airoha_npu_find_hart_by_role(u32 role)
+{
+	struct airoha_npu *np = READ_ONCE(g_npu);
+	unsigned int h;
+
+	if (!np)
+		return -ENODEV;
+	for (h = 0; h < np->info.active_harts; h++) {
+		if (np->harts[h].online && np->harts[h].clock_on &&
+		    np->harts[h].role == role)
+			return (int)h;
+	}
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(airoha_npu_find_hart_by_role);
 
 /* ---------------------------------------------------------------------- */
 /* Hart lifecycle                                                         */
@@ -442,12 +502,16 @@ static void npu_wdt_work(struct work_struct *work)
 
 	for (h = 0; h < np->info.active_harts; h++) {
 		struct npu_hart *hart = &np->harts[h];
-		u32 hb;
+		u32 hb, bp;
 
-		if (!hart->online || !hart->clock_on)
+		if (!hart->online || !hart->clock_on) {
+			hart->busy_pct_x10 = 0;
 			continue;
+		}
 		hb = ioread32(np->shared + (h << 2));
 		hart->heartbeat = hb;
+		bp = ioread32(np->shared + NPU_SHMEM_OFF_BUSY_PCT_X10 + (h << 2));
+		hart->busy_pct_x10 = min_t(u32, bp, 1000U);
 		if (hb != hart->last_hb) {
 			hart->last_hb = hb;
 			hart->stall = 0;
@@ -547,6 +611,16 @@ static const struct nla_policy npu_policy[AIROHA_NPU_A_MAX + 1] = {
 	[AIROHA_NPU_A_READY_MAGIC] = { .type = NLA_U32 },
 	[AIROHA_NPU_A_FIRMWARE_BYTES] = { .type = NLA_U32 },
 	[AIROHA_NPU_A_WIFI_PROFILE] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_STAT_PROCESSED] = { .type = NLA_U64 },
+	[AIROHA_NPU_A_STAT_SECONDARY] = { .type = NLA_U64 },
+	[AIROHA_NPU_A_STAT_DROPS] = { .type = NLA_U64 },
+	[AIROHA_NPU_A_STAT_AUX0] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_STAT_AUX1] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_STAT_AUX2] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_STAT_AUX3] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_STAT_AUX4] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_STAT_AUX5] = { .type = NLA_U32 },
+	[AIROHA_NPU_A_BUSY_PCT_X10] = { .type = NLA_U32 },
 };
 
 static struct genl_family airoha_npu_genl_family;
@@ -562,6 +636,14 @@ static int npu_get_harts_dumpit(struct sk_buff *skb, struct netlink_callback *cb
 
 	for (; idx < np->info.active_harts; idx++) {
 		struct npu_hart *h = &np->harts[idx];
+		u32 hb = h->heartbeat;
+		u32 bp = 0;
+
+		if (h->online && h->clock_on) {
+			hb = ioread32(np->shared + (idx << 2));
+			bp = ioread32(np->shared + NPU_SHMEM_OFF_BUSY_PCT_X10 + (idx << 2));
+			bp = min_t(u32, bp, 1000U);
+		}
 
 		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
 				  cb->nlh->nlmsg_seq, &airoha_npu_genl_family,
@@ -572,8 +654,9 @@ static int npu_get_harts_dumpit(struct sk_buff *skb, struct netlink_callback *cb
 		    nla_put_u32(skb, AIROHA_NPU_A_ROLE, h->role) ||
 		    nla_put_u8(skb, AIROHA_NPU_A_ONLINE, h->online) ||
 		    nla_put_u8(skb, AIROHA_NPU_A_CLOCK_ON, h->clock_on) ||
-		    nla_put_u32(skb, AIROHA_NPU_A_HEARTBEAT, h->heartbeat) ||
-		    nla_put_u32(skb, AIROHA_NPU_A_FAULTS, h->faults)) {
+		    nla_put_u32(skb, AIROHA_NPU_A_HEARTBEAT, hb) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_FAULTS, h->faults) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_BUSY_PCT_X10, bp)) {
 			genlmsg_cancel(skb, hdr);
 			break;
 		}
@@ -590,11 +673,14 @@ static const struct {
 } npu_plugins[] = {
 	{ "wfo_rx", AIROHA_MFUNC_WIFI, AIROHA_NPU_ROLE_WFO_RX },
 	{ "wfo_tx", AIROHA_MFUNC_WIFI, AIROHA_NPU_ROLE_WFO_TX },
-	{ "tunnel", AIROHA_MFUNC_TUNNEL, AIROHA_NPU_ROLE_TUNNEL },
 	{ "dba", AIROHA_MFUNC_DBA, AIROHA_NPU_ROLE_DBA },
-	{ "tr471", AIROHA_MFUNC_TR471, AIROHA_NPU_ROLE_TR471 },
+	{ "tunnel", AIROHA_MFUNC_TUNNEL, AIROHA_NPU_ROLE_TUNNEL },
+	{ "tunnel_decap", AIROHA_MFUNC_TUNNEL, AIROHA_NPU_ROLE_TUNNEL_DECAP },
 	{ "m2u", AIROHA_MFUNC_M2U, AIROHA_NPU_ROLE_M2U },
 	{ "sqm", AIROHA_MFUNC_SQM, AIROHA_NPU_ROLE_SQM },
+	{ "sqm_dl", AIROHA_MFUNC_SQM, AIROHA_NPU_ROLE_SQM_DL },
+	{ "dpi", AIROHA_MFUNC_DPI, AIROHA_NPU_ROLE_DPI },
+	{ "tr471", AIROHA_MFUNC_TR471, AIROHA_NPU_ROLE_TR471 },
 };
 
 static int npu_get_plugins_dumpit(struct sk_buff *skb, struct netlink_callback *cb)
@@ -674,7 +760,7 @@ static int npu_set_role_doit(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	hart = nla_get_u32(info->attrs[AIROHA_NPU_A_HART]);
 	role = nla_get_u32(info->attrs[AIROHA_NPU_A_ROLE]);
-	if (hart >= np->info.active_harts || role > AIROHA_NPU_ROLE_TR471)
+	if (hart >= np->info.active_harts || role > AIROHA_NPU_ROLE_MAX)
 		return -EINVAL;
 	if (!np->wifi_profile &&
 	    (role == AIROHA_NPU_ROLE_WFO_RX ||
@@ -789,6 +875,181 @@ static int npu_get_mailbox_stats_doit(struct sk_buff *skb,
 	return genlmsg_reply(msg, info);
 }
 
+static int npu_get_app_stats_dumpit(struct sk_buff *skb,
+				    struct netlink_callback *cb)
+{
+	struct airoha_npu *np = READ_ONCE(g_npu);
+	unsigned int idx = cb->args[0];
+
+	if (!np)
+		return -ENODEV;
+
+	for (; idx < np->info.active_harts; idx++) {
+		struct npu_hart *h = &np->harts[idx];
+		const char *app_name = NULL;
+		u64 processed = 0, secondary = 0, drops = 0;
+		u32 aux[6] = { 0 };
+		u32 rx_len = 0, ret_status = 0, role, state;
+		void *hdr;
+		int rc = -ENODEV;
+
+		if (!h->online || !h->clock_on)
+			continue;
+
+		role = h->role;
+		switch (role) {
+		case AIROHA_NPU_ROLE_DPI: {
+			struct airoha_npu_dpi_stats st;
+
+			memset(&st, 0, sizeof(st));
+			app_name = "dpi";
+			rc = npu_mbox_send_rx(np, idx, AIROHA_MFUNC_DPI,
+					      AIROHA_NPU_DPI_CMD_GET_STATS,
+					      NULL, 0, &st, sizeof(st),
+					      &rx_len, &ret_status);
+			if (rc == 0 && ret_status == 1 && rx_len >= sizeof(st)) {
+				processed = st.pkts_classified;
+				secondary = st.rule_matches;
+				drops = st.parse_errors;
+				aux[0] = st.tls_sni_hits;
+				aux[1] = st.http_host_hits;
+				aux[2] = st.p2p_bt_hits;
+				aux[3] = st.active_rules;
+				aux[4] = st.audit_events_in;
+				aux[5] = st.audit_buckets_active;
+			}
+			break;
+		}
+		case AIROHA_NPU_ROLE_SQM:
+		case AIROHA_NPU_ROLE_SQM_DL: {
+			struct airoha_npu_sqm_stats st;
+
+			memset(&st, 0, sizeof(st));
+			app_name = (role == AIROHA_NPU_ROLE_SQM_DL) ?
+				   "sqm_dl" : "sqm_ul";
+			rc = npu_mbox_send_rx(np, idx, AIROHA_MFUNC_SQM,
+					      AIROHA_NPU_SQM_CMD_GET_STATS,
+					      NULL, 0, &st, sizeof(st),
+					      &rx_len, &ret_status);
+			if (rc == 0 && ret_status == 1 && rx_len >= sizeof(st)) {
+				processed = st.enqueued;
+				secondary = st.emitted;
+				drops = st.total_drops;
+				aux[0] = st.queue_len;
+				aux[1] = st.aqm_drops;
+				aux[2] = st.flow_queues;
+				aux[3] = st.direction;
+				aux[4] = st.dequeued;
+				aux[5] = st.drop_ring;
+			}
+			break;
+		}
+		case AIROHA_NPU_ROLE_TUNNEL:
+		case AIROHA_NPU_ROLE_TUNNEL_DECAP: {
+			struct airoha_npu_tunnel_stats st;
+
+			memset(&st, 0, sizeof(st));
+			app_name = (role == AIROHA_NPU_ROLE_TUNNEL_DECAP) ?
+				   "tunnel_decap" : "tunnel_encap";
+			rc = npu_mbox_send_rx(np, idx, AIROHA_MFUNC_TUNNEL,
+					      AIROHA_NPU_TUN_CMD_GET_STATS,
+					      NULL, 0, &st, sizeof(st),
+					      &rx_len, &ret_status);
+			if (rc == 0 && ret_status == 1 && rx_len >= sizeof(st)) {
+				if (role == AIROHA_NPU_ROLE_TUNNEL_DECAP) {
+					processed = st.decap_ok;
+					secondary = st.encap_ok;
+				} else {
+					processed = st.encap_ok;
+					secondary = st.decap_ok;
+				}
+				drops = (u64)st.mtu_errors + st.fmt_errors +
+					st.room_errors;
+				aux[0] = st.encap_ok;
+				aux[1] = st.decap_ok;
+				aux[2] = st.mtu_errors;
+				aux[3] = st.fmt_errors;
+				aux[4] = st.room_errors;
+				aux[5] = st.direction;
+			}
+			break;
+		}
+		case AIROHA_NPU_ROLE_M2U: {
+			u32 words[16];
+
+			memset(words, 0, sizeof(words));
+			app_name = "m2u";
+			rc = npu_mbox_send_rx(np, idx, AIROHA_MFUNC_M2U, 0U,
+					      NULL, 0, words, sizeof(words),
+					      &rx_len, &ret_status);
+			if (rc == 0 && ret_status == 1 &&
+			    rx_len >= sizeof(words)) {
+				processed = words[3];
+				secondary = words[6];
+				drops = (u64)words[4] + words[5];
+				aux[0] = words[1];
+				aux[1] = words[2];
+				aux[2] = words[4];
+				aux[3] = words[5];
+			}
+			break;
+		}
+		case AIROHA_NPU_ROLE_DBA: {
+			u32 words[16];
+
+			memset(words, 0, sizeof(words));
+			app_name = "dba";
+			rc = npu_mbox_send_rx(np, idx, AIROHA_MFUNC_DBA, 2U,
+					      NULL, 0, words, sizeof(words),
+					      &rx_len, &ret_status);
+			if (rc == 0 && ret_status == 1 &&
+			    rx_len >= sizeof(words)) {
+				processed = words[4];
+				secondary = words[5];
+				drops = 0;
+				aux[0] = words[6];
+				aux[1] = words[7];
+				aux[2] = words[8];
+				aux[3] = words[9];
+				aux[4] = words[3];
+			}
+			break;
+		}
+		default:
+			continue;
+		}
+
+		state = (rc == 0 && ret_status == 1) ? 1U : 2U;
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &airoha_npu_genl_family,
+				  NLM_F_MULTI, AIROHA_NPU_CMD_GET_APP_STATS);
+		if (!hdr)
+			break;
+		if (nla_put_u32(skb, AIROHA_NPU_A_HART, idx) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_ROLE, role) ||
+		    nla_put_string(skb, AIROHA_NPU_A_APP_NAME, app_name) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_APP_STATE, state) ||
+		    nla_put_u64_64bit(skb, AIROHA_NPU_A_STAT_PROCESSED,
+				      processed, AIROHA_NPU_A_UNSPEC) ||
+		    nla_put_u64_64bit(skb, AIROHA_NPU_A_STAT_SECONDARY,
+				      secondary, AIROHA_NPU_A_UNSPEC) ||
+		    nla_put_u64_64bit(skb, AIROHA_NPU_A_STAT_DROPS,
+				      drops, AIROHA_NPU_A_UNSPEC) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_STAT_AUX0, aux[0]) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_STAT_AUX1, aux[1]) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_STAT_AUX2, aux[2]) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_STAT_AUX3, aux[3]) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_STAT_AUX4, aux[4]) ||
+		    nla_put_u32(skb, AIROHA_NPU_A_STAT_AUX5, aux[5])) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+		genlmsg_end(skb, hdr);
+	}
+	cb->args[0] = idx;
+	return skb->len;
+}
+
 static const struct genl_ops npu_genl_ops[] = {
 	{
 		.cmd = AIROHA_NPU_CMD_GET_HARTS,
@@ -819,6 +1080,11 @@ static const struct genl_ops npu_genl_ops[] = {
 		.cmd = AIROHA_NPU_CMD_GET_MAILBOX_STATS,
 		.flags = GENL_ADMIN_PERM,
 		.doit = npu_get_mailbox_stats_doit,
+	},
+	{
+		.cmd = AIROHA_NPU_CMD_GET_APP_STATS,
+		.flags = GENL_ADMIN_PERM,
+		.dumpit = npu_get_app_stats_dumpit,
 	},
 };
 
@@ -887,6 +1153,25 @@ static void soc_mmio_release(struct soc_mmio_view *v)
 		airoha_soc_bus_put(v->bus);
 }
 
+static u32 airoha_soc_canonical_family(u32 raw)
+{
+	switch (raw) {
+	case 0x000eU:
+	case 0x7581U:
+		return 0x7581U;
+	case 0x7583U:
+		return 0x7583U;
+	case 0x7552U:
+		return 0x7552U;
+	case 0U:
+		return of_machine_is_compatible("airoha,en7583") ? 0x7583U :
+		       of_machine_is_compatible("airoha,en7552") ? 0x7552U :
+		       0x7581U;
+	default:
+		return raw;
+	}
+}
+
 static int airoha_soc_get_caps_doit(struct sk_buff *skb,
 				    struct genl_info *info)
 {
@@ -897,13 +1182,11 @@ static int airoha_soc_get_caps_doit(struct sk_buff *skb,
 	u8 has_ppe2, has_fttr;
 
 	if (np) {
-		family = np->chip_family ? np->chip_family : 0x7581U;
+		family = airoha_soc_canonical_family(np->chip_family);
 		revision = np->chip_revision;
 		harts = np->info.active_harts;
 	} else {
-		family = of_machine_is_compatible("airoha,en7583") ? 0x7583U :
-			 of_machine_is_compatible("airoha,en7552") ? 0x7552U :
-			 0x7581U;
+		family = airoha_soc_canonical_family(0);
 		revision = 0;
 		harts = (family == 0x7583U) ? 6U : (family == 0x7552U) ? 2U : 8U;
 	}
@@ -1252,6 +1535,7 @@ static int npu_map_pages(struct airoha_npu *np, struct platform_device *pdev)
 	np->fw_area = devm_ioremap(&pdev->dev, np->fw_phys, l2_len);
 	if (!np->fw_area)
 		return -ENOMEM;
+	np->fw_map_len = l2_len;
 	np->shared = devm_ioremap(&pdev->dev, AIROHA_NPU_SHARED_SRAM_BASE,
 				  AIROHA_NPU_SHARED_SRAM_SIZE);
 	np->cluster = devm_ioremap(&pdev->dev, AIROHA_NPU_CLUSTER_BASE, 0x1000);
@@ -1271,10 +1555,12 @@ static int npu_load_firmware(struct airoha_npu *np)
 	ret = request_firmware_direct(&fw, rv32_firmware, np->dev);
 	if (ret)
 		return ret;
-	if (fw->size > np->info.l2_size) {
+	if (fw->size > np->info.l2_size || fw->size > np->fw_map_len) {
 		release_firmware(fw);
 		return -E2BIG;
 	}
+	memset_io(np->fw_area, 0, min_t(size_t, np->fw_map_len, np->info.l2_size));
+	wmb();
 	memcpy_toio(np->fw_area, fw->data, fw->size);
 	np->fw_bytes = fw->size;
 	release_firmware(fw);
@@ -1371,7 +1657,17 @@ static int npu_probe(struct platform_device *pdev)
 	npu_wake_slaves_locked(np);
 	mutex_unlock(&np->lock);
 
-	np->harts[0].role = AIROHA_NPU_ROLE_SUPERVISOR;
+	usleep_range(2000, 3000);
+	for (i = 0; i < np->info.active_harts; i++) {
+		u32 role = ioread32(np->shared + 0x80U + (i << 2));
+
+		if (role > AIROHA_NPU_ROLE_MAX)
+			role = (i == 0) ? AIROHA_NPU_ROLE_SUPERVISOR :
+					  AIROHA_NPU_ROLE_OFF;
+		if (i == 0 && role == AIROHA_NPU_ROLE_OFF)
+			role = AIROHA_NPU_ROLE_SUPERVISOR;
+		np->harts[i].role = (u8)role;
+	}
 
 	platform_set_drvdata(pdev, np);
 	WRITE_ONCE(g_npu, np);

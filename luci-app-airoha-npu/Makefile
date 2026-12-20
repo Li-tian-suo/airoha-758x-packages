@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-airoha-npu
 LUCI_TITLE:=LuCI Airoha NPU cockpit
 LUCI_DESCRIPTION:=OpenNPU RV32 6/8-hart dashboard with role switching, single-hart reset and self-test and idle-core clock and power savings
-LUCI_DEPENDS:=@TARGET_airoha +luci-base +rpcd-mod-ucode +airoha-soc-ctl
+LUCI_DEPENDS:=@TARGET_airoha +luci-base +luci-lib-airoha-ui +rpcd-mod-ucode +airoha-soc-ctl
 LUCI_PKGARCH:=all
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Airoha Open SoC Enablement Stack

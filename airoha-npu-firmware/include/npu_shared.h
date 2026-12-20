@@ -166,7 +166,10 @@ struct npu_shared {
     volatile uint32_t last_mepc[NPU_HARTS_MAX];       /* 0x0140 */
     volatile uint32_t apps_count[NPU_HARTS_MAX];      /* 0x0160 */
     struct npu_notify_q notify_q[NPU_HARTS_MAX];      /* 0x0180..0x037f */
-    uint8_t pad0[0x0400 - 0x0380];
+    volatile uint32_t busy_pct_x10[NPU_HARTS_MAX];      /* 0x0380..0x039f: 0..1000 (0.0%..100.0%) */
+    volatile uint32_t busy_cycles_last[NPU_HARTS_MAX];  /* 0x03a0..0x03bf */
+    volatile uint32_t total_cycles_last[NPU_HARTS_MAX]; /* 0x03c0..0x03df */
+    uint8_t pad0[0x0400 - 0x03e0];
 
     /* --- DBA tables --- */
     struct npu_dba_waterline dba_wl[NPU_DBA_TCONTS];  /* 0x0400..0x05ff */
@@ -196,6 +199,9 @@ _Static_assert(offsetof(struct npu_shared, boot_sync) == 0x006c, "ABI");
 _Static_assert(offsetof(struct npu_shared, magic) == 0x0070, "ABI");
 _Static_assert(offsetof(struct npu_shared, role_id) == 0x0080, "ABI");
 _Static_assert(offsetof(struct npu_shared, notify_q) == 0x0180, "ABI");
+_Static_assert(offsetof(struct npu_shared, busy_pct_x10) == 0x0380, "ABI");
+_Static_assert(offsetof(struct npu_shared, busy_cycles_last) == 0x03a0, "ABI");
+_Static_assert(offsetof(struct npu_shared, total_cycles_last) == 0x03c0, "ABI");
 _Static_assert(offsetof(struct npu_shared, dba_wl) == 0x0400, "ABI");
 _Static_assert(offsetof(struct npu_shared, dba_rep) == 0x0600, "ABI");
 _Static_assert(offsetof(struct npu_shared, dba_ctrl) == 0x0a00, "ABI");
@@ -226,7 +232,11 @@ enum npu_role_id { /* matches enum airoha_npu_role in airoha_netlink_uapi.h */
     NPU_ROLE_M2U = 6,
     NPU_ROLE_SQM = 7,
     NPU_ROLE_TR471 = 8,
+    NPU_ROLE_DPI = 9,
     NPU_ROLE_CUSTOM = 9,
+    NPU_ROLE_SQM_DL = 10,
+    NPU_ROLE_TUNNEL_DECAP = 11,
 };
+#define NPU_ROLE_MAX NPU_ROLE_TUNNEL_DECAP
 
 #endif /* NPU_SHARED_H */

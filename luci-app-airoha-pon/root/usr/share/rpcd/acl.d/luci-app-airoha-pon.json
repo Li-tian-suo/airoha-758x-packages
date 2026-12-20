@@ -1,6 +1,6 @@
 {
 	"luci-app-airoha-pon": {
-		"description": "Grant access to the Airoha xPON cockpit, identity, diagnostics, and CPU frequency panels",
+		"description": "Grant access to the Airoha xPON status, hardware identity, line configuration, diagnostics, and CPU frequency panels",
 		"read": {
 			"ubus": {
 				"luci.airoha-pon": [
@@ -8,14 +8,17 @@
 					"optical",
 					"identity",
 					"diagnostics",
-					"cpufreq"
+					"cpufreq",
+					"ppeFlows"
 				]
 			},
 			"uci": [
 				"airoha-xpon",
 				"airoha-oamd",
 				"airoha-omcid",
-				"airoha_cpufreq"
+				"airoha_cpufreq",
+				"firewall",
+				"network"
 			]
 		},
 		"write": {
@@ -26,7 +29,9 @@
 					"setTxDisable",
 					"setOamd",
 					"setIdentity",
-					"setCpufreq"
+					"setCpufreq",
+					"backupFactory",
+					"backupFactoryChunk"
 				]
 			},
 			"uci": [

@@ -48,6 +48,16 @@ _npu_boot_entry:
     j       .Lbss_loop
 .Lbss_done:
     fence   rw, rw
+    la      t0, __bss_start
+    andi    t0, t0, -32
+    la      t2, __bss_end
+.Lbss_flush_loop:
+    bgeu    t0, t2, .Lbss_flush_done
+    .word   0xFC028073                  /* dcache clean+inv line (rs1 = t0) */
+    addi    t0, t0, 32
+    j       .Lbss_flush_loop
+.Lbss_flush_done:
+    fence   rw, rw
     li      t3, NPU_BOOT_MAGIC
     li      t0, NPU_SHMEM_BOOT_SYNC
     sw      t3, 0(t0)

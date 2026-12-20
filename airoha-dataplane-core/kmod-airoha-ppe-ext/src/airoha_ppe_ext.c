@@ -481,6 +481,15 @@ static int ppe_hw_init(struct airoha_ppe *np)
 	/* Mirror default 1500B MTU across all PPEs (WAN gets +16B PPPoE/QinQ). */
 	ppe_sync_mtu(np, AIROHA_FP_GDMA1, 1500U, false);
 	ppe_sync_mtu(np, AIROHA_FP_GDMA2, 1500U, true);
+	if (np->is_an7581) {
+		/*
+		 * GDMA3 uses MTU slot 3 (0x308[29:16]) consistently in both
+		 * airoha_foe_hw.h and mainline airoha_ppe.c. GDMA4 is omitted
+		 * until airoha-soc-specs reconciles AIROHA_FP_GDMA4 (9) vs
+		 * mainline REG_PPE_MTU index 7.
+		 */
+		ppe_sync_mtu(np, AIROHA_FP_GDMA3, 1500U, false);
+	}
 	return 0;
 }
 
@@ -1266,6 +1275,8 @@ static int ppe_probe(struct platform_device *pdev)
 	if (np->cooperative) {
 		ppe_sync_mtu(np, AIROHA_FP_GDMA1, 1500U, false);
 		ppe_sync_mtu(np, AIROHA_FP_GDMA2, 1500U, true);
+		if (np->is_an7581)
+			ppe_sync_mtu(np, AIROHA_FP_GDMA3, 1500U, false);
 	}
 
 	WRITE_ONCE(g_ppe, np);
