@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Device Tree fragment for Brightspeed / Gemtek XG2010G (Airoha AN7581 / EN7581)
+ * single-line FXS/POTS interface (Skyworks/Silicon Labs Si32192-A-FM1 via
+ * EN7581 PCM1 / ISI-SPI wrapper).
+ *
+ * Board topology note:
+ *   The XG2010G populates a single physical Si32192-A-FM1 SLIC; both RJ11
+ *   jacks on the enclosure are wired in parallel to that single analog line.
+ *
+ * Include this fragment from the board DTS after defining &scuclk, &chip_scu,
+ * and &airoha_pinctrl (providing &pcm_spi_pins for pcm_spi + pcm_spi_cs1).
+ */
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&{/soc} {
+	fxs0: fxs@1fbd0000 {
+		compatible = "airoha,en7581-fxs-si32192";
+		reg = <0x0 0x1fbd0000 0x0 0x1000>,
+		      <0x0 0x1fbd1000 0x0 0x1000>;
+		reg-names = "pcm", "isi";
+		interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
+		airoha,scu = <&scuclk>;
+		airoha,chip-scu = <&chip_scu>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pcm_spi_pins>;
+		airoha,pcm-iface-ctrl = <0xf5051306>;
+		silabs,pcm-tx-slot-bit = <0>;
+		silabs,pcm-rx-slot-bit = <1>;
+		status = "okay";
+	};
+};

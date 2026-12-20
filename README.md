@@ -34,6 +34,7 @@ that fixes known NPU/PPE/PCS defects and exports a read-only SoC bus handle.
 | `airoha-npu-wfo/` | Kite/Eagle RRO/WED descriptor plugin and mt76-facing kernel glue |
 | `airoha-dataplane-core/` | `kmod-airoha-npu`, `kmod-airoha-ifc-qos`, `kmod-airoha-ppe-ext` |
 | `airoha-crypto-eip93/` | `kmod-airoha-eip93` Linux Crypto API driver |
+| `airoha-fxs/` | Zero-blob `kmod-airoha-en7581-fxs` (Si32192 ROM DSP), `airoha-fxs-tools`, `airoha-fxs-h248` (`fxs-h248d`), `airoha-fxs-sip` (`fxs-sipd`), and `airoha-fxs-v90d` (`fxs-v90d`) |
 | `airoha-xpon-drv/` | `kmod-airoha-bosa`, `kmod-airoha-pon-phy`, `kmod-airoha-xpon` |
 | `airoha-pon-control/` | Rust `airoha-omcid`, C11 `airoha-oamd` and `airoha-soc-ctl` |
 | `luci-app-airoha-*` | PON, NPU, QoS, IPTV, multi-WAN, PON bridge and FTTR cockpits |

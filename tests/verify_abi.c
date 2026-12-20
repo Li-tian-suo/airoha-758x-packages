@@ -17,6 +17,8 @@
 #include "airoha_bosa_hw.h"
 #include "airoha_eip93_hw.h"
 #include "airoha_pon_phy_hw.h"
+#include "airoha_en7581_pcm_hw.h"
+#include "si3219x_hw.h"
 
 _Static_assert(sizeof(struct airoha_foe_entry) == 80, "FOE entry size");
 _Static_assert(offsetof(struct airoha_foe_ipv4_hnapt, info_blk2) == 0x10, "IPv4 iblk2");
@@ -66,6 +68,13 @@ _Static_assert(AIROHA_QDMA_EGRESS_RATE_CFG == 0x11c0U, "QDMA egress rate");
 _Static_assert(AIROHA_GPON_MAC_TX_DONE_BITS == ((1U << 9) | (1U << 31)), "GPON TX done");
 _Static_assert(AIROHA_EPON_MAC_TX_DONE_BITS == ((1U << 26) | (1U << 28)), "EPON TX done");
 _Static_assert(AIROHA_XGPON_TX_DONE_BITS == ((1U << 15) | (1U << 31)), "XGPON TX done");
+_Static_assert(AIROHA_PCM_VOIP_BASE == 0x1fbd0000UL, "PCM1 VoIP base");
+_Static_assert(AIROHA_SPI_IRQ_PCM == 27, "PCM1 GIC SPI 27");
+_Static_assert(sizeof(struct en7581_pcm_desc) == 12, "EN7581 PCM Gen2 desc size");
+_Static_assert(EN7581_PCM_RING_CFG_GEN2 == 0x3fu, "EN7581 PCM Gen2 ring cfg");
+_Static_assert((EN7581_PCM_IFACE_CTRL_DEFAULT & EN7581_PCM_IFACE_BIT17_SILENCE_BUG) == 0,
+	       "EN7581 PCM_IFACE_CTRL bit 17 must stay clear");
+_Static_assert(SI3219X_DCDC_ERRATUM_0604_VAL == 0x00700000u, "Si32192 ROM erratum 0x0604");
 
 int main(void)
 {
@@ -107,6 +116,16 @@ int main(void)
 		return 1;
 	}
 	printf("[PASS] WAN selector and PON PHY hole guards\n");
+	{
+		__u8 ram_bytes[4];
+		si3219x_ram_pack_bytes(SI3219X_RAM_SCRATCH_PATTERN, ram_bytes);
+		if (en7581_pcm_dma_addr_to_reg(0xc0001000ULL) != 0xc0001000u ||
+		    si3219x_ram_unpack_bytes(ram_bytes) != SI3219X_RAM_SCRATCH_PATTERN) {
+			fprintf(stderr, "[FAIL] EN7581 PCM 32-bit DMA / Si32192 RAM codec guard\n");
+			return 1;
+		}
+	}
+	printf("[PASS] EN7581 PCM Gen2 12B desc & Si32192 RAM ABI\n");
 	printf("[PASS] Generic Netlink ABI event size = %zu B\n",
 	       sizeof(struct airoha_nl_event));
 	printf("[PASS] IFC slot invariant            = %u VIP + %u user = %u\n",

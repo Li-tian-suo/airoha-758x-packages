@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Kbuild definition for the clean-room Airoha EN7581 / Si32192 FXS module.
+
+obj-m := airoha-en7581-fxs.o
+
+airoha-en7581-fxs-y := \
+	airoha_en7581_isi.o \
+	airoha_en7581_pcm.o \
+	airoha_si3219x.o \
+	airoha_fxs_main.o
+
+ccflags-y += -I$(src)/../include -I$(src)/../../../airoha-soc-specs/include -Wall -Werror
