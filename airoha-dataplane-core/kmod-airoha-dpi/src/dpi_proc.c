@@ -199,6 +199,13 @@ static int status_show(struct seq_file *m, void *v)
 		seq_printf(m, "hw_acnt_g0_slots=%u\n", hw_g0);
 		seq_printf(m, "hw_acnt_g2_slots=%u\n", hw_g2);
 	}
+	seq_printf(m, "ext_acnt_supported=1\n");
+	seq_printf(m, "cdm4_bypass_flows=%lld\n",
+		   atomic64_read(&dpi_cdm4_bypass_flows));
+	seq_printf(m, "ext_acnt_pkts=%lld\n",
+		   atomic64_read(&dpi_ext_acnt_pkts));
+	seq_printf(m, "ext_acnt_bytes=%lld\n",
+		   atomic64_read(&dpi_ext_acnt_bytes));
 	seq_printf(m, "active_group_rates=%u\n", dpi_active_group_rate_count());
 	seq_printf(m, "active_host_limits=%d\n", atomic_read(&dpi_host_lim_count));
 	seq_printf(m, "blocked_dom_rules=%u\n", n_bdoms);
@@ -1242,11 +1249,11 @@ static int group_stats_show(struct seq_file *m, void *v)
 		strscpy(label, e->label, sizeof(label));
 		ul_kbps = e->ul_kbps;
 		dl_kbps = e->dl_kbps;
-		ul_pkts = e->ul_pkts;
-		ul_bytes = e->ul_bytes;
+		ul_pkts = e->ul_pkts + e->ext_ul_pkts;
+		ul_bytes = e->ul_bytes + e->ext_ul_bytes;
 		ul_drops = e->ul_drops;
-		dl_pkts = e->dl_pkts;
-		dl_bytes = e->dl_bytes;
+		dl_pkts = e->dl_pkts + e->ext_dl_pkts;
+		dl_bytes = e->dl_bytes + e->ext_dl_bytes;
 		dl_drops = e->dl_drops;
 		spin_unlock_bh(&e->lock);
 
@@ -1542,10 +1549,10 @@ static int hw_hosts_show(struct seq_file *m, void *v)
 		if (!snap[i].used)
 			continue;
 
-		ul_pkts = snap[i].cpu_ul_pkts;
-		ul_bytes = snap[i].cpu_ul_bytes;
-		dl_pkts = snap[i].cpu_dl_pkts;
-		dl_bytes = snap[i].cpu_dl_bytes;
+		ul_pkts = snap[i].cpu_ul_pkts + snap[i].ext_ul_pkts;
+		ul_bytes = snap[i].cpu_ul_bytes + snap[i].ext_ul_bytes;
+		dl_pkts = snap[i].cpu_dl_pkts + snap[i].ext_dl_pkts;
+		dl_bytes = snap[i].cpu_dl_bytes + snap[i].ext_dl_bytes;
 
 		if (hw_g2) {
 			u64 hw_pkts = 0, hw_bytes = 0;

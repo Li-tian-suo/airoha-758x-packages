@@ -2420,3 +2420,315 @@ msgstr "在线"
 
 msgid "unassigned"
 msgstr "未分配"
+
+msgid "256×256 SRAM mailbox sideband offload"
+msgstr "256×256 SRAM 邮箱旁路协处理"
+
+msgid "64-Slot TCAM"
+msgstr "64 槽 TCAM"
+
+msgid "8 VIP (Ring 15) · 56 Policy"
+msgstr "8 VIP 笼槽（Ring 15）· 56 策略槽"
+
+msgid "AN7581 Dual-PPE (PPE1 %s + PPE2 %s SRAM + %s DRAM, %s total) offloads BND entries at line rate with zero CPU overhead. Group and host traffic is metered by QDMA0/1 64-bit ACNT_G0/G2 hardware counters without closed NPU flow-stats relay; UNB entries are hardware learning candidates."
+msgstr "AN7581 双 PPE（PPE1 %s + PPE2 %s SRAM + %s DRAM，共 %s）对 BND 表项执行零 CPU 开销线速硬件卸载。分组与终端流量由 QDMA0/1 64-bit ACNT_G0/G2 硬件计数器计量（无需闭源 NPU 流统计转发）；UNB 表项为硬件学习候选流。"
+
+msgid "Airoha AN7581 Frame Engine Hardware Acceleration"
+msgstr "Airoha AN7581 Frame Engine 硬件加速架构"
+
+msgid "Bulk"
+msgstr "批量流量"
+
+msgid "CDM1/CDM2 DMA Slow Path"
+msgstr "CDM1/CDM2 DMA 慢路径"
+
+msgid "CDM1/CDM2 Slow-path TX"
+msgstr "CDM1/CDM2 慢路径 TX"
+
+msgid "CPU Slow Path & First-Packet Learning (CDM1/2)"
+msgstr "CPU 慢路径与首包学习（CDM1/2）"
+
+msgid "CPU · Cortex-A53 ×4 · Netfilter / L7"
+msgstr "CPU · Cortex-A53 ×4 · Netfilter / L7 首包识别"
+
+msgid "DRAM %s"
+msgstr "DRAM %s"
+
+msgid "Download"
+msgstr "下载"
+
+msgid "Downstream Fast Path: %s → PSE → IFC → PPE1/2 (Rewrite) → QDMA0 (ACNT) → LAN"
+msgstr "下行快路径：%s → PSE → IFC → PPE1/2（改写）→ QDMA0（ACNT）→ LAN"
+
+msgid "Downstream Fast Path: PON → PSE → IFC → PPE2 (Rewrite) → QDMA0 (ACNT) → LAN"
+msgstr "下行快路径：PON → PSE → IFC → PPE2（改写）→ QDMA0（ACNT）→ LAN"
+
+msgid "Dual-PPE Engine"
+msgstr "Dual-PPE 查表与改写"
+
+msgid "EIP-93 Hardware Crypto Engine"
+msgstr "EIP-93 硬件加密引擎"
+
+msgid "EIP-93 KAT Abnormal"
+msgstr "EIP-93 KAT 异常"
+
+msgid "EIP-93 KAT Passed"
+msgstr "EIP-93 KAT 通过"
+
+msgid "EIP-93 Present"
+msgstr "EIP-93 已就绪"
+
+msgid "Enc %s · Dec %s"
+msgstr "加密 %s · 解密 %s"
+
+msgid "FE PSE 16K Shared-Buffer Switch Fabric"
+msgstr "FE PSE 16K 共享缓冲交换矩阵"
+
+msgid "FE_VIP protection · Queue/priority tag"
+msgstr "FE_VIP 保护 · 队列/优先级标记"
+
+msgid "First-packet classification & policy · Slow path"
+msgstr "首包识别与策略下发 · 慢路径"
+
+msgid "Game"
+msgstr "游戏"
+
+msgid "Group %d"
+msgstr "分组 %d"
+
+msgid "Groups %d/%d · Hosts %d/%d"
+msgstr "分组 %d/%d · 终端 %d/%d"
+
+msgid "HW Queues, IFC & Crypto"
+msgstr "硬件队列、IFC 与加密引擎"
+
+msgid "Hardware accounting inactive"
+msgstr "硬件计量未激活"
+
+msgid "IFC Classifier"
+msgstr "IFC 入口流分类"
+
+msgid "IPTV"
+msgstr "IPTV"
+
+msgid "Ingress"
+msgstr "入口"
+
+msgid "KAT Abnormal"
+msgstr "KAT 异常"
+
+msgid "KAT Unknown"
+msgstr "KAT 未知"
+
+msgid "Live Video"
+msgstr "视频直播"
+
+msgid "Lookup / Rewrite"
+msgstr "查表 / 改写"
+
+msgid "Mobile Game"
+msgstr "手游"
+
+msgid "OpenNPU 8-Hart / EIP-93 Sideband Offload"
+msgstr "OpenNPU 8-Hart / EIP-93 旁路加速"
+
+msgid "P2P"
+msgstr "P2P 下载"
+
+msgid "PC Game"
+msgstr "端游"
+
+msgid "PON (GDM2)"
+msgstr "PON (GDM2)"
+
+msgid "PPE1 %s · PPE2 %s · DRAM %s"
+msgstr "PPE1 %s · PPE2 %s · DRAM %s"
+
+msgid "PPE1 + PPE2 · NAT / PPPoE / VLAN / L2B"
+msgstr "PPE1 + PPE2 · NAT / PPPoE / VLAN / L2B"
+
+msgid "PPE1 SRAM %s"
+msgstr "PPE1 SRAM %s"
+
+msgid "PPE2 SRAM %s"
+msgstr "PPE2 SRAM %s"
+
+msgid "Program Dual-PPE + QDMA ACNT"
+msgstr "下发流表至 Dual-PPE + QDMA ACNT"
+
+msgid "Q0 %s · Q1 %s free"
+msgstr "Q0 %s · Q1 %s 空闲"
+
+msgid "QDMA 64-bit ACNT"
+msgstr "QDMA 64-bit ACNT"
+
+msgid "QDMA 64-bit HW Accounting"
+msgstr "QDMA 64-bit 硬件计量"
+
+msgid "QDMA HW Accounting"
+msgstr "QDMA 硬件计量"
+
+msgid "QDMA Queue / DSCP"
+msgstr "QDMA 队列 / DSCP"
+
+msgid "QDMA0 4Ch×8Q (Eth) · QDMA1 (xPON/VIP)"
+msgstr "QDMA0 4Ch×8Q（以太网）· QDMA1（xPON/VIP）"
+
+msgid "QDMA0 4Ch×8Q (LAN) · QDMA1 32T×8Q (PON)"
+msgstr "QDMA0 4Ch×8Q（LAN）· QDMA1 32T×8Q（PON）"
+
+msgid "QDMA0/1 & ACNT"
+msgstr "QDMA0/1 调度与计量"
+
+msgid "Schedule / TX"
+msgstr "调度 / 出队"
+
+msgid "State / Engine"
+msgstr "状态 / 引擎层"
+
+msgid "Streaming"
+msgstr "流媒体"
+
+msgid "Timeouts %d"
+msgstr "超时 %d"
+
+msgid "Traffic Audit"
+msgstr "流量审计"
+
+msgid "UNB %s learning · %s SRAM + %s DRAM"
+msgstr "UNB %s 学习中 · %s SRAM + %s DRAM"
+
+msgid "Upstream Fast Path: LAN → PSE → IFC → PPE1/2 (Rewrite) → QDMA0 (ACNT) → %s"
+msgstr "上行快路径：LAN → PSE → IFC → PPE1/2（改写）→ QDMA0（ACNT）→ %s"
+
+msgid "Upstream Fast Path: LAN → PSE → IFC → PPE1/2 (Rewrite) → QDMA1 (T-CONT/ACNT) → PON"
+msgstr "上行快路径：LAN → PSE → IFC → PPE1/2（改写）→ QDMA1（T-CONT/ACNT）→ PON"
+
+msgid "Video"
+msgstr "视频"
+
+msgid "VoIP"
+msgstr "VoIP"
+
+msgid "WAN (%s)"
+msgstr "WAN（%s）"
+
+msgid "Web"
+msgstr "网页"
+
+msgid "flow pkts"
+msgstr "流包"
+
+msgid "↑ %s (%s pkts) · ↓ %s (%s pkts) · Groups %d/%d · Hosts %d/%d"
+msgstr "↑ %s（%s 包）· ↓ %s（%s 包）· 分组 %d/%d · 终端 %d/%d"
+
+msgid "256×256 SRAM mailbox · Dispatched by CPU · Sideband offload only (does not control PPE)"
+msgstr "256×256 SRAM 邮箱 · 由 CPU 调度 · 仅旁路协处理（不控制 PPE）"
+
+msgid "256×256 SRAM mailbox · NPU-assisted PPE & WFO offload"
+msgstr "256×256 SRAM 邮箱 · NPU 协同 PPE 与 WFO 卸载"
+
+msgid "BND %s"
+msgstr "已绑定 %s"
+
+msgid "CDM1/CDM2 Slow-path RX"
+msgstr "CDM1/CDM2 慢路径 RX"
+
+msgid "CPU Control Plane: Direct PPE1/2 FOE & aging · First-packet learning (CDM1/2)"
+msgstr "CPU 控制面：直控 PPE1/2 流表与老化 · 首包学习（CDM1/2）"
+
+msgid "CPU Direct-Program PPE1/2 + QDMA ACNT"
+msgstr "CPU 直控下发 PPE1/2 + QDMA ACNT"
+
+msgid "CPU · Cortex-A53 ×4 · Netfilter / Control Plane"
+msgstr "CPU · Cortex-A53 ×4 · Netfilter / 控制面"
+
+msgid "CPU-Controlled Dual-PPE (Standalone)"
+msgstr "CPU 直控双 PPE（独立模式）"
+
+msgid "DRAM %s · UNB %s"
+msgstr "DRAM %s · UNB %s"
+
+msgid "Direct Dual-PPE Control (Standalone) · First-packet learning · OpenNPU dispatch"
+msgstr "直控双 PPE（独立模式）· 首包学习 · 调度 OpenNPU"
+
+msgid "Downstream Fast Path: %s → PSE → IFC → PPE1 (8K SRAM) → QDMA0 (ACNT) → LAN (PPE2 reserved for GDM2/PON)"
+msgstr "下行快路径：%s → PSE → IFC → PPE1（8K SRAM）→ QDMA0（ACNT）→ LAN（PPE2 预留给 GDM2/PON）"
+
+msgid "Downstream Fast Path: %s → PSE → IFC → PPE2 (8K SRAM) → QDMA0 (ACNT) → LAN"
+msgstr "下行快路径：%s → PSE → IFC → PPE2（8K SRAM）→ QDMA0（ACNT）→ LAN"
+
+msgid "Downstream Fast Path: PON → PSE → IFC → PPE2 (8K SRAM) → QDMA0 (ACNT) → LAN"
+msgstr "下行快路径：PON → PSE → IFC → PPE2（8K SRAM）→ QDMA0（ACNT）→ LAN"
+
+msgid "Dual-PPE (NPU-Assisted)"
+msgstr "双 PPE（NPU 协同）"
+
+msgid "Dual-PPE Engines"
+msgstr "Dual-PPE 双查表引擎"
+
+msgid "HW WAN Ingress (%s) · Downstream Line-Rate"
+msgstr "硬件 WAN 入口（%s）· 下行线速"
+
+msgid "Idle"
+msgstr "空闲"
+
+msgid "Ingress Classify"
+msgstr "入口分类"
+
+msgid "Ingress GDM Split"
+msgstr "入口 GDM 分流"
+
+msgid "LAN + %s Eth-WAN Bidirectional (%s)"
+msgstr "LAN + %s 以太网 WAN 双向（%s）"
+
+msgid "LAN Ingress (%s) · Upstream / Intra-LAN"
+msgstr "LAN 入口（%s）· 上行 / 内网互通"
+
+msgid "NPU-assisted PPE · First-packet learning & policy"
+msgstr "NPU 协同 PPE · 首包学习与策略"
+
+msgid "PON Ingress (GDM2) · Downstream Line-Rate"
+msgstr "PON 入口（GDM2）· 下行线速"
+
+msgid "Reserved for GDM2 (pon0) · Idle on Eth-WAN"
+msgstr "预留给 GDM2（pon0）· 以太网 WAN 下空闲"
+
+msgid "Schedule / ACNT"
+msgstr "调度 / 计量"
+
+msgid "Shared DRAM Overflow (%s)"
+msgstr "共享 DRAM 溢出表（%s）"
+
+msgid "Sideband Offload: OpenNPU 8-Hart (mailbox, not inline with PPE) · EIP-93 Crypto"
+msgstr "旁路卸载：OpenNPU 8-Hart（邮箱通信，不串联 PPE）· EIP-93 加密"
+
+msgid "Symmetric lookup & rewrite · NAT / PPPoE / VLAN / L2B"
+msgstr "对称查表与改写 · NAT / PPPoE / VLAN / L2B"
+
+msgid "Upstream Fast Path: LAN → PSE → IFC → PPE1 (8K SRAM) → QDMA0 (ACNT) → %s"
+msgstr "上行快路径：LAN → PSE → IFC → PPE1（8K SRAM）→ QDMA0（ACNT）→ %s"
+
+msgid "Upstream Fast Path: LAN → PSE → IFC → PPE1 (8K SRAM) → QDMA1 (T-CONT/ACNT) → PON"
+msgstr "上行快路径：LAN → PSE → IFC → PPE1（8K SRAM）→ QDMA1（T-CONT/ACNT）→ PON"
+
+msgid "CDM4 bypasses QDMA ACNT"
+msgstr "CDM4 绕过 QDMA ACNT"
+
+msgid "LAN + Wi-Fi (%s · CDM4)"
+msgstr "LAN + Wi-Fi（%s · CDM4）"
+
+msgid "PON → Wi-Fi (WFO)"
+msgstr "PON → Wi-Fi（WFO）"
+
+msgid "Symmetric lookup & rewrite · NAT / PPPoE / VLAN / L2B / WFO"
+msgstr "对称查表与改写 · NAT / PPPoE / VLAN / L2B / WFO"
+
+msgid "WAN → Wi-Fi (WFO)"
+msgstr "WAN → Wi-Fi（WFO）"
+
+msgid "WFO CDM4 %s"
+msgstr "WFO CDM4 %s"
+
+msgid "WFO/Ext %s (%s pkts)"
+msgstr "WFO/扩展 %s（%s 包）"

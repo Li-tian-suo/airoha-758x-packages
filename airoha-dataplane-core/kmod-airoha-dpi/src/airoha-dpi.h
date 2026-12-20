@@ -322,6 +322,10 @@ struct dpi_group_entry {
 	u64 dl_pkts;
 	u64 dl_bytes;
 	u64 dl_drops;
+	u64 ext_ul_pkts;
+	u64 ext_ul_bytes;
+	u64 ext_dl_pkts;
+	u64 ext_dl_bytes;
 };
 
 struct dpi_host_limit_entry {
@@ -349,6 +353,10 @@ struct dpi_hw_host_entry {
 	u64 cpu_ul_bytes;
 	u64 cpu_dl_pkts;
 	u64 cpu_dl_bytes;
+	u64 ext_ul_pkts;
+	u64 ext_ul_bytes;
+	u64 ext_dl_pkts;
+	u64 ext_dl_bytes;
 };
 
 #define DPI_P2P_STUN		BIT(0)	/* RFC 5389 STUN magic 0x2112A442 observed */
@@ -436,6 +444,10 @@ extern atomic_t dpi_host_lim_count;
 
 extern spinlock_t dpi_hw_hosts_lock;
 extern struct dpi_hw_host_entry dpi_hw_hosts[DPI_HW_HOST_SLOTS];
+
+extern atomic64_t dpi_ext_acnt_pkts;
+extern atomic64_t dpi_ext_acnt_bytes;
+extern atomic64_t dpi_cdm4_bypass_flows;
 
 extern spinlock_t dpi_audit_lock;
 extern struct dpi_audit_event *dpi_audit_ring;

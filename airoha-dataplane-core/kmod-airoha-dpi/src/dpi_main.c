@@ -90,6 +90,10 @@ atomic_t dpi_host_lim_count = ATOMIC_INIT(0);
 DEFINE_SPINLOCK(dpi_hw_hosts_lock);
 struct dpi_hw_host_entry dpi_hw_hosts[DPI_HW_HOST_SLOTS];
 
+atomic64_t dpi_ext_acnt_pkts = ATOMIC64_INIT(0);
+atomic64_t dpi_ext_acnt_bytes = ATOMIC64_INIT(0);
+atomic64_t dpi_cdm4_bypass_flows = ATOMIC64_INIT(0);
+
 static u32 dpi_acnt_g0_slots;
 static u32 dpi_acnt_g1_slots;
 static u32 dpi_acnt_g2_slots;
@@ -1280,6 +1284,10 @@ static int dpi_hw_host_get_or_alloc_locked(const u8 *mac)
 	dpi_hw_hosts[i].cpu_ul_bytes = 0;
 	dpi_hw_hosts[i].cpu_dl_pkts = 0;
 	dpi_hw_hosts[i].cpu_dl_bytes = 0;
+	dpi_hw_hosts[i].ext_ul_pkts = 0;
+	dpi_hw_hosts[i].ext_ul_bytes = 0;
+	dpi_hw_hosts[i].ext_dl_pkts = 0;
+	dpi_hw_hosts[i].ext_dl_bytes = 0;
 	if (READ_ONCE(dpi_acnt_g2_slots) >= 126U) {
 		dpi_hw_acnt_clear_all(2, (u16)i);
 		dpi_hw_acnt_clear_all(2, (u16)(DPI_HW_HOST_SLOTS + (u32)i));
@@ -1350,6 +1358,10 @@ void dpi_hw_hosts_reset_counters(void)
 		dpi_hw_hosts[i].cpu_ul_bytes = 0;
 		dpi_hw_hosts[i].cpu_dl_pkts = 0;
 		dpi_hw_hosts[i].cpu_dl_bytes = 0;
+		dpi_hw_hosts[i].ext_ul_pkts = 0;
+		dpi_hw_hosts[i].ext_ul_bytes = 0;
+		dpi_hw_hosts[i].ext_dl_pkts = 0;
+		dpi_hw_hosts[i].ext_dl_bytes = 0;
 	}
 	if (dpi_hw_acnt_g2_active()) {
 		for (i = 0; i < (u16)(DPI_HW_HOST_SLOTS * 2U); i++)
@@ -1379,6 +1391,10 @@ void dpi_group_clear_all(void)
 		e->dl_pkts = 0;
 		e->dl_bytes = 0;
 		e->dl_drops = 0;
+		e->ext_ul_pkts = 0;
+		e->ext_ul_bytes = 0;
+		e->ext_dl_pkts = 0;
+		e->ext_dl_bytes = 0;
 		spin_unlock_bh(&e->lock);
 	}
 	atomic_set(&dpi_rate_grp_mask, 0);
@@ -1418,6 +1434,10 @@ void dpi_group_reset_counters(void)
 		e->dl_pkts = 0;
 		e->dl_bytes = 0;
 		e->dl_drops = 0;
+		e->ext_ul_pkts = 0;
+		e->ext_ul_bytes = 0;
+		e->ext_dl_pkts = 0;
+		e->ext_dl_bytes = 0;
 		spin_unlock_bh(&e->lock);
 	}
 	dpi_hw_acnt_clear_g0_all();
@@ -3933,6 +3953,50 @@ static void dpi_gc_fn(struct work_struct *work)
 }
 
 #ifdef AIROHA_SOC_BUS_HAS_ACNT
+static bool dpi_mac_is_blocked_check(const u8 *mac)
+{
+	bool blocked;
+
+	if (!mac || READ_ONCE(dpi_blocked_mac_count) == 0)
+		return false;
+
+	spin_lock_bh(&dpi_flow_lock);
+	blocked = (dpi_find_blocked_mac_locked(mac) != NULL);
+	spin_unlock_bh(&dpi_flow_lock);
+	return blocked;
+}
+
+static bool dpi_host_has_rate_limit(const u8 *mac, bool is_ul)
+{
+	const struct dpi_host_limit_entry *h;
+	bool limited = false;
+
+	if (!mac || !atomic_read(&dpi_host_lim_count))
+		return false;
+
+	spin_lock_bh(&dpi_host_lim_lock);
+	h = dpi_host_lim_find_locked(mac);
+	if (h)
+		limited = is_ul ? (h->up_kbps > 0) : (h->down_kbps > 0);
+	spin_unlock_bh(&dpi_host_lim_lock);
+	return limited;
+}
+
+static bool dpi_grp_has_dir_rate_limit(u8 grp, bool is_ul)
+{
+	struct dpi_group_entry *e;
+	bool limited;
+
+	if (!dpi_grp_is_rate_limited(grp))
+		return false;
+
+	e = &dpi_groups[grp];
+	spin_lock_bh(&e->lock);
+	limited = is_ul ? (e->ul_kbps > 0) : (e->dl_kbps > 0);
+	spin_unlock_bh(&e->lock);
+	return limited;
+}
+
 static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 				  struct airoha_acnt_target *out)
 {
@@ -3943,10 +4007,19 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 	u8 grp = DPI_AUDIT_GRP_OTHER;
 	u8 mac[ETH_ALEN];
 	bool has_mac = false;
+	bool flow_blocked = false;
+
+	if (!out)
+		return;
 
 	out->acnt_g0 = AIROHA_ACNT_G0_DISABLED;
 	out->acnt_g1 = AIROHA_ACNT_G1_DISABLED;
 	out->acnt_g2 = AIROHA_ACNT_G2_DISABLED;
+	out->flags = 0;
+	out->resolved_grp = 0;
+	out->resolved_is_ul = 0;
+	out->resolved_has_mac = 0;
+	memset(out->resolved_mac, 0, ETH_ALEN);
 
 	if (!q || (q->family != AF_INET && q->family != AF_INET6))
 		return;
@@ -3991,6 +4064,7 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 				grp = (fe->audit_grp >= 1 &&
 				       fe->audit_grp <= DPI_AUDIT_GRP_MAX) ?
 				      fe->audit_grp : DPI_AUDIT_GRP_OTHER;
+				flow_blocked = !!(fe->flags & DPI_FFLAG_ANY_BLOCKED);
 				if (fe->has_mac) {
 					ether_addr_copy(mac, fe->lan_mac);
 					has_mac = true;
@@ -4001,20 +4075,95 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 		nf_ct_put(ct);
 	}
 
-	if (READ_ONCE(dpi_acnt_g0_slots) >= 62U)
-		out->acnt_g0 = is_ul ? (u8)(grp - 1U) : (u8)(31U + grp - 1U);
-	if (has_mac && READ_ONCE(dpi_acnt_g2_slots) >= 126U) {
-		int hslot = dpi_hw_host_get_or_alloc_slot(mac);
+	if (!is_ul && !has_mac && is_valid_ether_addr(q->dst_mac)) {
+		ether_addr_copy(mac, q->dst_mac);
+		has_mac = true;
+	}
 
-		if (hslot >= 0)
-			out->acnt_g2 = is_ul ? (u8)hslot :
-				       (u8)(DPI_HW_HOST_SLOTS + (u32)hslot);
+	out->resolved_grp = grp;
+	out->resolved_is_ul = is_ul ? 1 : 0;
+	if (has_mac) {
+		out->resolved_has_mac = 1;
+		ether_addr_copy(out->resolved_mac, mac);
+	}
+
+	if (flow_blocked || (has_mac && dpi_mac_is_blocked_check(mac))) {
+		out->flags |= AIROHA_ACNT_TGT_BYPASS_OFFLOAD;
+		return;
+	}
+
+	if (q->egress_type == AIROHA_ACNT_EGRESS_CDM4) {
+		if (dpi_grp_has_dir_rate_limit(grp, is_ul) ||
+		    (has_mac && dpi_host_has_rate_limit(mac, is_ul))) {
+			out->flags |= AIROHA_ACNT_TGT_BYPASS_OFFLOAD;
+			atomic64_inc(&dpi_cdm4_bypass_flows);
+			return;
+		}
+		if (has_mac)
+			dpi_hw_host_get_or_alloc_slot(mac);
+		return;
+	}
+
+	if (q->egress_type == AIROHA_ACNT_EGRESS_QDMA) {
+		if (READ_ONCE(dpi_acnt_g0_slots) >= 62U)
+			out->acnt_g0 = is_ul ? (u8)(grp - 1U) : (u8)(31U + grp - 1U);
+		if (has_mac && READ_ONCE(dpi_acnt_g2_slots) >= 126U) {
+			int hslot = dpi_hw_host_get_or_alloc_slot(mac);
+
+			if (hslot >= 0)
+				out->acnt_g2 = is_ul ? (u8)hslot :
+					       (u8)(DPI_HW_HOST_SLOTS + (u32)hslot);
+		}
+	}
+}
+
+static void dpi_acnt_report_ext_delta(const struct airoha_acnt_ext_delta *d)
+{
+	if (!d || (!d->packets && !d->bytes))
+		return;
+
+	atomic64_add(d->packets, &dpi_ext_acnt_pkts);
+	atomic64_add(d->bytes, &dpi_ext_acnt_bytes);
+
+	if (d->audit_grp >= 1 && d->audit_grp <= DPI_AUDIT_GRP_MAX) {
+		struct dpi_group_entry *e = &dpi_groups[d->audit_grp];
+
+		spin_lock_bh(&e->lock);
+		if (d->is_ul) {
+			e->ext_ul_pkts += d->packets;
+			e->ext_ul_bytes += d->bytes;
+		} else {
+			e->ext_dl_pkts += d->packets;
+			e->ext_dl_bytes += d->bytes;
+		}
+		spin_unlock_bh(&e->lock);
+	}
+
+	if (d->has_mac && is_valid_ether_addr(d->lan_mac)) {
+		int slot;
+
+		spin_lock_bh(&dpi_hw_hosts_lock);
+		slot = dpi_hw_host_get_or_alloc_locked(d->lan_mac);
+		if (slot >= 0) {
+			struct dpi_hw_host_entry *h = &dpi_hw_hosts[slot];
+
+			if (d->is_ul) {
+				h->ext_ul_pkts += d->packets;
+				h->ext_ul_bytes += d->bytes;
+			} else {
+				h->ext_dl_pkts += d->packets;
+				h->ext_dl_bytes += d->bytes;
+			}
+			h->last_jiffies = jiffies;
+		}
+		spin_unlock_bh(&dpi_hw_hosts_lock);
 	}
 }
 
 static struct airoha_acnt_dp_ops dpi_acnt_ops = {
 	.abi_version = AIROHA_ACNT_DP_ABI_VERSION,
 	.resolve_flow = dpi_acnt_resolve_flow,
+	.report_ext_delta = dpi_acnt_report_ext_delta,
 };
 #endif
 

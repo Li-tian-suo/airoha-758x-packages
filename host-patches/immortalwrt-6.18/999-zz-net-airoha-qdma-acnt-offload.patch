@@ -9,7 +9,10 @@ Fix default FOE disabled sentinels (PORT_AG = 0x7ff, meter = 0xffff),
 preserve meter bypass bits (0x1ff) when assigning ACNT_G2, set disabled
 ACNT sentinels on CPU slow-path TX descriptors, export an RCU-protected
 flow accounting callback and counter access helpers on airoha_soc_bus,
-and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
+add MT7996 Wi-Fi 7 WFO (FE_PSE_PORT_CDM4) query awareness, targeted
+per-flow hardware offload bypass, external hardware accounting delta
+reporting via airoha_acnt_report_ext_delta(), and expose non-zero
+counters at /sys/kernel/debug/ppe/acnt.
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
@@ -308,7 +311,19 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
  static_assert(sizeof(struct airoha_foe_entry) == PPE_ENTRY_SIZE);
  
  struct airoha_foe_stats {
-@@ -623,6 +629,13 @@
+@@ -572,6 +578,11 @@
+ 	u16 br_vid;
+ 	bool br_refresh_src;
+ 	bool br_refresh_dst;
++	u8 acnt_audit_grp;
++	u8 acnt_is_ul;
++	u8 acnt_egress_type;
++	u8 acnt_has_mac;
++	u8 acnt_lan_mac[ETH_ALEN];
+ 	unsigned long ingress_stamp;
+ 	unsigned long no_hw_since;
+ 
+@@ -623,6 +634,13 @@
  	struct airoha_queue q_rx[AIROHA_NUM_RX_RING];
  
  	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
@@ -322,7 +337,7 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
  };
  
  enum airoha_dev_flags {
-@@ -842,5 +855,10 @@
+@@ -842,5 +860,10 @@
  void airoha_soc_bus_rx_notify(struct sk_buff *skb, u32 meta0, u32 meta1);
  int airoha_soc_bus_register(struct airoha_eth *eth);
  void airoha_soc_bus_unregister(struct airoha_eth *eth);
@@ -377,16 +392,25 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
  		/* setting smac_id to 0xf instruct the hw to keep original
  		 * source mac address
  		 */
-@@ -1361,6 +1366,80 @@
+@@ -1361,6 +1366,118 @@
  	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
  }
  
-+static void airoha_ppe_apply_acnt_target(struct airoha_eth *eth,
-+					 struct airoha_foe_entry *hwe,
-+					 int offload_type, u8 l4proto,
-+					 const struct airoha_flow_data *data,
-+					 int ingress_ifindex,
-+					 int egress_ifindex)
++struct airoha_acnt_flow_meta {
++	u8 audit_grp;
++	u8 is_ul;
++	u8 egress_type;
++	u8 has_mac;
++	u8 lan_mac[ETH_ALEN];
++};
++
++static int airoha_ppe_apply_acnt_target(struct airoha_eth *eth,
++					struct airoha_foe_entry *hwe,
++					int offload_type, u8 l4proto,
++					const struct airoha_flow_data *data,
++					int ingress_ifindex,
++					int egress_ifindex,
++					struct airoha_acnt_flow_meta *meta)
 +{
 +	struct airoha_acnt_target tgt = {
 +		.acnt_g0 = AIROHA_ACNT_G0_DISABLED,
@@ -397,38 +421,65 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
 +	u32 g0_cap = 63, g1_cap = 31, g2_cap = 127;
 +	struct airoha_acnt_dp_ops *ops;
 +	u32 *ib2_p, *meter_p, port_ag;
++	u8 pse_port, egress_type;
++	u16 etype;
 +
 +	if (offload_type == PPE_PKT_TYPE_IPV4_HNAPT) {
 +		ib2_p = &hwe->ipv4.ib2;
 +		meter_p = &hwe->ipv4.l2.meter;
++		etype = hwe->ipv4.l2.common.etype;
 +		q.family = AF_INET;
 +		q.v4.saddr = data->v4.src_addr;
 +		q.v4.daddr = data->v4.dst_addr;
 +	} else if (offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
 +		ib2_p = &hwe->ipv6.ib2;
 +		meter_p = &hwe->ipv6.meter;
++		etype = hwe->ipv6.l2.etype;
 +		q.family = AF_INET6;
 +		q.v6.saddr = data->v6.src_addr;
 +		q.v6.daddr = data->v6.dst_addr;
 +	} else {
-+		return;
++		return 0;
 +	}
 +
-+	if (!(*ib2_p & AIROHA_FOE_IB2_PSE_QOS) ||
-+	    FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2_p) == FE_PSE_PORT_CDM4)
-+		return;
++	pse_port = FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, *ib2_p);
++	if (pse_port == FE_PSE_PORT_CDM4) {
++		egress_type = AIROHA_ACNT_EGRESS_CDM4;
++		q.wdma_band = FIELD_GET(AIROHA_FOE_IB2_NBQ, *ib2_p);
++		q.wdma_wcid = FIELD_GET(AIROHA_FOE_MAC_WDMA_WCID, etype);
++	} else if (*ib2_p & AIROHA_FOE_IB2_PSE_QOS) {
++		egress_type = AIROHA_ACNT_EGRESS_QDMA;
++	} else {
++		return 0;
++	}
 +
 +	q.proto = l4proto;
++	q.egress_type = egress_type;
++	q.pse_port = pse_port;
 +	q.sport = data->src_port;
 +	q.dport = data->dst_port;
 +	q.ingress_ifindex = ingress_ifindex;
 +	q.egress_ifindex = egress_ifindex;
++	ether_addr_copy(q.dst_mac, data->eth.h_dest);
 +
 +	rcu_read_lock();
 +	ops = airoha_get_acnt_dp_ops();
 +	if (ops && ops->resolve_flow)
 +		ops->resolve_flow(&q, &tgt);
 +	rcu_read_unlock();
++
++	if (tgt.flags & AIROHA_ACNT_TGT_BYPASS_OFFLOAD)
++		return -EOPNOTSUPP;
++
++	meta->audit_grp = tgt.resolved_grp;
++	meta->is_ul = tgt.resolved_is_ul;
++	meta->egress_type = q.egress_type;
++	meta->has_mac = tgt.resolved_has_mac;
++	if (tgt.resolved_has_mac)
++		ether_addr_copy(meta->lan_mac, tgt.resolved_mac);
++
++	if (egress_type != AIROHA_ACNT_EGRESS_QDMA)
++		return 0;
 +
 +	if (airoha_qdma_acnt_get_caps(eth, &g0_cap, &g1_cap, &g2_cap)) {
 +		tgt.acnt_g0 = AIROHA_ACNT_G0_DISABLED;
@@ -453,24 +504,82 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
 +	*meter_p = (*meter_p & AIROHA_FOE_TUNNEL_MTU) |
 +		   FIELD_PREP(AIROHA_FOE_ACNT_GRP3, tgt.acnt_g2 & 0x7f) |
 +		   AIROHA_FOE_METER_BYPASS;
++
++	return 0;
 +}
 +
  static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
  					   struct flow_cls_offload *f)
  {
-@@ -1564,6 +1643,12 @@
+@@ -1375,6 +1492,7 @@
+ 	int err, i, offload_type;
+ 	u32 egress_dev_idx = 0;
+ 	bool br_refresh_src = false, br_refresh_dst = false;
++	struct airoha_acnt_flow_meta acnt_meta = {};
+ 	u16 br_vid = 0;
+ 	u16 addr_type = 0;
+ 
+@@ -1564,6 +1682,17 @@
  		airoha_ppe_foe_entry_set_ipv6_tuple(&hwe, &data);
  	}
  
 +	if (offload_type == PPE_PKT_TYPE_IPV4_HNAPT ||
-+	    offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
-+		airoha_ppe_apply_acnt_target(eth, &hwe, offload_type, l4proto,
-+					     &data, meta.key->ingress_ifindex,
-+					     (int)egress_dev_idx);
++	    offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
++		err = airoha_ppe_apply_acnt_target(eth, &hwe, offload_type,
++						   l4proto, &data,
++						   meta.key->ingress_ifindex,
++						   (int)egress_dev_idx,
++						   &acnt_meta);
++		if (err)
++			return err;
++	}
 +
  	flow_action_for_each(i, act, &rule->action) {
  		if (act->id != FLOW_ACTION_MANGLE)
  			continue;
+@@ -1610,6 +1739,11 @@
+ 		ether_addr_copy(e->br_h_source, data.eth.h_source);
+ 	if (br_refresh_dst)
+ 		ether_addr_copy(e->br_h_dest, data.eth.h_dest);
++	e->acnt_audit_grp = acnt_meta.audit_grp;
++	e->acnt_is_ul = acnt_meta.is_ul;
++	e->acnt_egress_type = acnt_meta.egress_type;
++	e->acnt_has_mac = acnt_meta.has_mac;
++	ether_addr_copy(e->acnt_lan_mac, acnt_meta.lan_mac);
+ 	e->ingress_stamp = jiffies;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+@@ -1732,10 +1866,28 @@
+ 
+ 	if (e->hash != 0xffff) {
+ 		struct airoha_foe_stats64 stats = {};
++		u64 dpkts, dbytes;
+ 
+ 		airoha_ppe_foe_entry_get_stats(eth->ppe, e->hash, &stats);
+-		f->stats.pkts += (stats.packets - e->stats.packets);
+-		f->stats.bytes += (stats.bytes - e->stats.bytes);
++		dpkts = stats.packets - e->stats.packets;
++		dbytes = stats.bytes - e->stats.bytes;
++		f->stats.pkts += dpkts;
++		f->stats.bytes += dbytes;
++		if ((dpkts || dbytes) &&
++		    e->acnt_egress_type == AIROHA_ACNT_EGRESS_CDM4 &&
++		    (e->acnt_audit_grp || e->acnt_has_mac)) {
++			struct airoha_acnt_ext_delta delta = {
++				.audit_grp = e->acnt_audit_grp,
++				.is_ul = e->acnt_is_ul,
++				.egress_type = e->acnt_egress_type,
++				.has_mac = e->acnt_has_mac,
++				.packets = dpkts,
++				.bytes = dbytes,
++			};
++
++			ether_addr_copy(delta.lan_mac, e->acnt_lan_mac);
++			airoha_acnt_report_ext_delta(&delta);
++		}
+ 		e->stats = stats;
+ 	}
+ 
 --- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
 @@ -4,6 +4,7 @@
@@ -578,7 +687,7 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
  #define LMGR_SRAM_MODE_MASK		BIT(30)
 --- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
 +++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
-@@ -349,3 +349,142 @@
+@@ -349,3 +349,164 @@
  	return rcu_dereference(airoha_soc_bus.wfo_dp_ops);
  }
  EXPORT_SYMBOL_GPL(airoha_get_wfo_dp_ops);
@@ -625,6 +734,28 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
 +	return rcu_dereference(airoha_soc_bus.acnt_dp_ops);
 +}
 +EXPORT_SYMBOL_GPL(airoha_get_acnt_dp_ops);
++
++int airoha_acnt_report_ext_delta(const struct airoha_acnt_ext_delta *delta)
++{
++	struct airoha_acnt_dp_ops *ops;
++	int ret = -ENODEV;
++
++	if (!delta)
++		return -EINVAL;
++	if (!delta->packets && !delta->bytes)
++		return 0;
++
++	rcu_read_lock();
++	ops = airoha_get_acnt_dp_ops();
++	if (ops && ops->report_ext_delta) {
++		ops->report_ext_delta(delta);
++		ret = 0;
++	}
++	rcu_read_unlock();
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_acnt_report_ext_delta);
 +
 +int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots, u32 *g2_slots)
 +{
@@ -723,32 +854,46 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
 +EXPORT_SYMBOL_GPL(airoha_qdma_acnt_clear_all);
 --- a/include/linux/airoha_soc_bus.h
 +++ b/include/linux/airoha_soc_bus.h
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,8 @@
  #include <linux/skbuff.h>
  #include <linux/rcupdate.h>
  #include <linux/errno.h>
++#include <linux/bits.h>
 +#include <linux/in6.h>
  
  #define AIROHA_SOC_BUS_ABI_VERSION 0x20261217U
  
-@@ -42,6 +43,44 @@
+@@ -42,6 +44,73 @@
  #define AIROHA_SOC_BUS_HAS_WFO_STUB 1
  #define AIROHA_WFO_DP_ABI_VERSION 0x20261219U
  
 +#define AIROHA_SOC_BUS_HAS_ACNT 1
-+#define AIROHA_ACNT_DP_ABI_VERSION 0x20261221U
++#define AIROHA_ACNT_DP_ABI_VERSION 0x20261222U
 +
 +#define AIROHA_ACNT_G0_DISABLED 0x3fU
 +#define AIROHA_ACNT_G1_DISABLED 0x1fU
 +#define AIROHA_ACNT_G2_DISABLED 0x7fU
 +
++#define AIROHA_ACNT_TGT_BYPASS_OFFLOAD BIT(0)
++
++enum airoha_acnt_egress_type {
++	AIROHA_ACNT_EGRESS_QDMA  = 0,
++	AIROHA_ACNT_EGRESS_CDM4  = 1,
++	AIROHA_ACNT_EGRESS_OTHER = 2,
++};
++
 +struct airoha_acnt_flow_query {
 +	u8 family; /* AF_INET or AF_INET6 */
 +	u8 proto;  /* IPPROTO_TCP or IPPROTO_UDP */
++	u8 egress_type; /* enum airoha_acnt_egress_type */
++	u8 pse_port; /* FE_PSE_PORT_* */
 +	__be16 sport; /* pre-NAT ingress source port */
 +	__be16 dport; /* pre-NAT ingress dest port */
 +	int ingress_ifindex;
 +	int egress_ifindex;
++	u8 wdma_band;
++	u8 dst_mac[6];
++	u16 wdma_wcid;
 +	union {
 +		struct {
 +			__be32 saddr;
@@ -765,18 +910,34 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
 +	u8 acnt_g0; /* 0..62 (0..14 on AN7552), or 0x3f disabled */
 +	u8 acnt_g1; /* 0..30, or 0x1f disabled */
 +	u8 acnt_g2; /* 0..126, or 0x7f disabled */
++	u8 flags;   /* AIROHA_ACNT_TGT_* */
++	u8 resolved_grp; /* 1..31 or 0 if unresolved */
++	u8 resolved_is_ul; /* 1 = UL, 0 = DL */
++	u8 resolved_has_mac; /* 1 = resolved_mac valid */
++	u8 resolved_mac[6];
++};
++
++struct airoha_acnt_ext_delta {
++	u8 audit_grp;   /* 1..31 or 0 if host-only */
++	u8 is_ul;       /* 1 = UL, 0 = DL */
++	u8 egress_type; /* enum airoha_acnt_egress_type */
++	u8 has_mac;     /* 1 = lan_mac valid */
++	u8 lan_mac[6];
++	u64 packets;
++	u64 bytes;
 +};
 +
 +struct airoha_acnt_dp_ops {
 +	u32 abi_version;
 +	void (*resolve_flow)(const struct airoha_acnt_flow_query *q,
 +			     struct airoha_acnt_target *out);
++	void (*report_ext_delta)(const struct airoha_acnt_ext_delta *delta);
 +};
 +
  enum airoha_wfo_backend_family {
  	AIROHA_WFO_BACKEND_NONE    = 0,
  	AIROHA_WFO_BACKEND_GENERIC = 1,
-@@ -114,6 +153,9 @@
+@@ -114,6 +183,9 @@
  
  	/* RCU-protected WFO dataplane stub. Read via airoha_get_wfo_dp_ops(). */
  	struct airoha_wfo_dp_ops __rcu *wfo_dp_ops;
@@ -786,13 +947,14 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
  };
  
  #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)
-@@ -129,6 +171,17 @@
+@@ -129,6 +201,18 @@
  void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops);
  struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void);
  
 +int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
 +void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
 +struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void);
++int airoha_acnt_report_ext_delta(const struct airoha_acnt_ext_delta *delta);
 +
 +int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots, u32 *g2_slots);
 +int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx, u64 *packets,
@@ -804,7 +966,7 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
  #else
  
  static inline const struct airoha_soc_bus_export *airoha_soc_bus_get(void)
-@@ -168,6 +221,48 @@
+@@ -168,6 +252,54 @@
  	return NULL;
  }
  
@@ -820,6 +982,12 @@ and expose non-zero counters at /sys/kernel/debug/ppe/acnt.
 +static inline struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void)
 +{
 +	return NULL;
++}
++
++static inline int
++airoha_acnt_report_ext_delta(const struct airoha_acnt_ext_delta *delta)
++{
++	return -ENODEV;
 +}
 +
 +static inline int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots,

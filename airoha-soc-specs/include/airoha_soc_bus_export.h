@@ -12,6 +12,7 @@
 #include <linux/skbuff.h>
 #include <linux/rcupdate.h>
 #include <linux/errno.h>
+#include <linux/bits.h>
 #include <linux/in6.h>
 
 #include "airoha_xpon_contract.h"
@@ -19,19 +20,32 @@
 
 #define AIROHA_SOC_BUS_HAS_WFO_STUB 1
 #define AIROHA_SOC_BUS_HAS_ACNT 1
-#define AIROHA_ACNT_DP_ABI_VERSION 0x20261221U
+#define AIROHA_ACNT_DP_ABI_VERSION 0x20261222U
 
 #define AIROHA_ACNT_G0_DISABLED 0x3fU
 #define AIROHA_ACNT_G1_DISABLED 0x1fU
 #define AIROHA_ACNT_G2_DISABLED 0x7fU
 
+#define AIROHA_ACNT_TGT_BYPASS_OFFLOAD BIT(0)
+
+enum airoha_acnt_egress_type {
+	AIROHA_ACNT_EGRESS_QDMA  = 0,
+	AIROHA_ACNT_EGRESS_CDM4  = 1,
+	AIROHA_ACNT_EGRESS_OTHER = 2,
+};
+
 struct airoha_acnt_flow_query {
 	u8 family; /* AF_INET or AF_INET6 */
 	u8 proto;  /* IPPROTO_TCP or IPPROTO_UDP */
+	u8 egress_type; /* enum airoha_acnt_egress_type */
+	u8 pse_port; /* FE_PSE_PORT_* */
 	__be16 sport; /* pre-NAT ingress source port */
 	__be16 dport; /* pre-NAT ingress dest port */
 	int ingress_ifindex;
 	int egress_ifindex;
+	u8 wdma_band;
+	u8 dst_mac[6];
+	u16 wdma_wcid;
 	union {
 		struct {
 			__be32 saddr;
@@ -48,12 +62,28 @@ struct airoha_acnt_target {
 	u8 acnt_g0; /* 0..62 (0..14 on AN7552), or 0x3f disabled */
 	u8 acnt_g1; /* 0..30, or 0x1f disabled */
 	u8 acnt_g2; /* 0..126, or 0x7f disabled */
+	u8 flags;   /* AIROHA_ACNT_TGT_* */
+	u8 resolved_grp; /* 1..31 or 0 if unresolved */
+	u8 resolved_is_ul; /* 1 = UL, 0 = DL */
+	u8 resolved_has_mac; /* 1 = resolved_mac valid */
+	u8 resolved_mac[6];
+};
+
+struct airoha_acnt_ext_delta {
+	u8 audit_grp;   /* 1..31 or 0 if host-only */
+	u8 is_ul;       /* 1 = UL, 0 = DL */
+	u8 egress_type; /* enum airoha_acnt_egress_type */
+	u8 has_mac;     /* 1 = lan_mac valid */
+	u8 lan_mac[6];
+	u64 packets;
+	u64 bytes;
 };
 
 struct airoha_acnt_dp_ops {
 	u32 abi_version;
 	void (*resolve_flow)(const struct airoha_acnt_flow_query *q,
 			     struct airoha_acnt_target *out);
+	void (*report_ext_delta)(const struct airoha_acnt_ext_delta *delta);
 };
 
 #define AIROHA_SOC_BUS_ABI_VERSION 0x20261217U
@@ -121,6 +151,7 @@ struct airoha_wfo_dp_ops *airoha_get_wfo_dp_ops(void);
 int airoha_register_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
 void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops);
 struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void);
+int airoha_acnt_report_ext_delta(const struct airoha_acnt_ext_delta *delta);
 
 int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots, u32 *g2_slots);
 int airoha_qdma_acnt_read(u8 qdma_idx, u8 grp, u16 idx, u64 *packets,
@@ -187,6 +218,13 @@ static inline void airoha_unregister_acnt_dp_ops(struct airoha_acnt_dp_ops *ops)
 static inline struct airoha_acnt_dp_ops *airoha_get_acnt_dp_ops(void)
 {
 	return NULL;
+}
+
+static inline int
+airoha_acnt_report_ext_delta(const struct airoha_acnt_ext_delta *delta)
+{
+	(void)delta;
+	return -ENODEV;
 }
 
 static inline int airoha_qdma_acnt_caps(u32 *g0_slots, u32 *g1_slots,

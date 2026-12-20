@@ -806,6 +806,10 @@ function read_offload_flags() {
 
 const PPE_BIND_PATH = '/sys/kernel/debug/ppe/bind';
 const PPE_ENTRIES_PATH = '/sys/kernel/debug/ppe/entries';
+const PPE_ACNT_PATH = '/sys/kernel/debug/ppe/acnt';
+const DPI_GROUP_STATS_PATH = '/proc/airoha_dpi/group_stats';
+const DPI_HW_HOSTS_PATH = '/proc/airoha_dpi/hw_hosts';
+const DPI_STATUS_PATH = '/proc/airoha_dpi/status';
 const PPE_SRAM_DEFAULT = 8192;
 const PPE_SRAM_DUAL_DEFAULT = 16384;
 const PPE_DRAM_DEFAULT = 16384;
@@ -824,7 +828,7 @@ const PPE_PORT_NAMES = {
 	'4': 'PPE1',
 	'5': 'CDM2 (CPU)',
 	'6': 'CDM3 (CPU)',
-	'7': 'CDM4 (CPU)',
+	'7': 'CDM4 (Wi-Fi WFO)',
 	'8': 'PPE2',
 	'9': 'GDM4',
 	'10': 'CDM5 (CPU)',
@@ -1054,11 +1058,382 @@ function orig_is_router_outbound(orig, wan_ip) {
 	return src == wip && dst != wip;
 }
 
+function parse_kv_tokens(line) {
+	const kv = {};
+	for (let tok in split(line, /\s+/)) {
+		if (!length(tok)) continue;
+		const eq = index(tok, '=');
+		if (eq > 0)
+			kv[substr(tok, 0, eq)] = substr(tok, eq + 1);
+	}
+	return kv;
+}
+
+function read_of_be32(path) {
+	try {
+		const raw = readfile(path);
+		if (raw == null || length(raw) < 4)
+			return null;
+		return (ord(raw, 0) * 16777216) + (ord(raw, 1) * 65536) + (ord(raw, 2) * 256) + ord(raw, 3);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function read_of_compatible(of_dir) {
+	const out = [];
+	try {
+		const raw = readfile(of_dir + '/compatible');
+		if (raw == null || !length(raw))
+			return out;
+		let cur = '';
+		for (let i = 0; i < length(raw); i++) {
+			const b = ord(raw, i);
+			if (b == 0) {
+				if (length(cur)) push(out, lc(cur));
+				cur = '';
+			}
+			else {
+				cur += chr(b);
+			}
+		}
+		if (length(cur)) push(out, lc(cur));
+	}
+	catch (e) {}
+	return out;
+}
+
+function read_of_nbq(base, dev, gdm, is_xg2010) {
+	if (gdm == 'GDM2')
+		return null;
+
+	let of_dir = null;
+	if (access(base + '/of_node', 'r'))
+		of_dir = base + '/of_node';
+	else if (access(base + '/device/of_node', 'r'))
+		of_dir = base + '/device/of_node';
+
+	if (of_dir != null) {
+		const nbq_prop = read_of_be32(of_dir + '/airoha,nbq');
+		if (nbq_prop != null && nbq_prop >= 0 && nbq_prop <= 31)
+			return nbq_prop;
+
+		const of_link = lc(readlink(of_dir) ?? '');
+		const compat = read_of_compatible(of_dir);
+		let is_port_child = false;
+		for (let c in compat) {
+			if (c == 'airoha,eth-port') {
+				is_port_child = true;
+				break;
+			}
+		}
+		if (!is_port_child &&
+		    (match(of_link, /ethernet@[0-9]+\/port@/) || match(of_link, /switch@.*\/port@/)))
+			is_port_child = true;
+
+		if (is_port_child) {
+			const reg = read_of_be32(of_dir + '/reg');
+			if (reg != null && reg >= 0 && reg <= 31)
+				return reg;
+		}
+
+		const pid = read_of_be32(of_dir + '/airoha,port-id');
+		if (pid != null && pid >= 0 && pid <= 31)
+			return pid;
+	}
+
+	if (gdm == 'GDM4') {
+		if (dev == 'lan1') return 0;
+		if (dev == 'lan3') return 1;
+		return is_xg2010 ? 0 : null;
+	}
+	if (gdm == 'GDM3') {
+		if (is_xg2010 || dev == 'lan2') return 5;
+		return 4;
+	}
+	if (gdm == 'GDM1') {
+		if (dev == 'lan4') return 4;
+		return null;
+	}
+	return null;
+}
+
+function read_qdma_acnt() {
+	const out = {
+		available: false,
+		hw_acnt: false,
+		g0_cap: 0,
+		g1_cap: 0,
+		g2_cap: 0,
+		qdma0_ready: false,
+		qdma1_ready: false,
+		qdma0_pkts: 0,
+		qdma0_bytes: 0,
+		qdma1_pkts: 0,
+		qdma1_bytes: 0,
+		ul_pkts: 0,
+		ul_bytes: 0,
+		dl_pkts: 0,
+		dl_bytes: 0,
+		active_groups: 0,
+		total_groups: 31,
+		active_hosts: 0,
+		max_hosts: 63,
+		ext_acnt_supported: false,
+		cdm4_bypass_flows: 0,
+		ext_acnt_pkts: 0,
+		ext_acnt_bytes: 0,
+		g0_slots: {},
+		grp_labels: {}
+	};
+
+	let has_debugfs = false;
+	let caps_ok = false;
+	let dbg_ul_pkts = 0;
+	let dbg_ul_bytes = 0;
+	let dbg_dl_pkts = 0;
+	let dbg_dl_bytes = 0;
+
+	try {
+		const acnt_txt = readfile(PPE_ACNT_PATH);
+		if (acnt_txt != null && length(trim(acnt_txt)) > 0) {
+			has_debugfs = true;
+			out.available = true;
+			for (let raw in split(acnt_txt, /\r?\n/)) {
+				const s = trim(raw);
+				if (!length(s)) continue;
+				if (substr(s, 0, 5) == 'caps ') {
+					const kv = parse_kv_tokens(substr(s, 5));
+					const g0 = as_int(kv.g0);
+					const g1 = as_int(kv.g1);
+					const g2 = as_int(kv.g2);
+					const st = as_int(kv.status);
+					if (g0 != null && g0 >= 0) out.g0_cap = g0;
+					if (g1 != null && g1 >= 0) out.g1_cap = g1;
+					if (g2 != null && g2 >= 0) out.g2_cap = g2;
+					if (st == 0 && out.g0_cap > 0) caps_ok = true;
+				}
+				else if (match(s, /^qdma([01])\s+/)) {
+					const qm = match(s, /^qdma([01])\s+/);
+					const qid = int(qm[1]);
+					const kv = parse_kv_tokens(substr(s, length(qm[0])));
+					const ready = (kv.ready == '1');
+					if (qid == 0) out.qdma0_ready = ready;
+					else if (qid == 1) out.qdma1_ready = ready;
+					if (ready) out.hw_acnt = true;
+				}
+				else if (substr(s, 0, 5) == 'qdma=') {
+					const kv = parse_kv_tokens(s);
+					if (!('packets' in kv) && !('bytes' in kv))
+						continue;
+					const qid = as_int(kv.qdma);
+					const grp = as_int(kv.grp);
+					const idx = as_int(kv.idx);
+					if (qid == null || grp == null || idx == null)
+						continue;
+					if (grp != 0)
+						continue;
+					const pkts = as_int(kv.packets) ?? 0;
+					const bytes = as_int(kv.bytes) ?? 0;
+					if (qid == 0) {
+						out.qdma0_pkts += pkts;
+						out.qdma0_bytes += bytes;
+					}
+					else if (qid == 1) {
+						out.qdma1_pkts += pkts;
+						out.qdma1_bytes += bytes;
+					}
+					if (idx >= 0 && idx <= 30) {
+						dbg_ul_pkts += pkts;
+						dbg_ul_bytes += bytes;
+					}
+					else if (idx >= 31 && idx <= 61) {
+						dbg_dl_pkts += pkts;
+						dbg_dl_bytes += bytes;
+					}
+					const sk = '' + idx;
+					if (!(sk in out.g0_slots))
+						out.g0_slots[sk] = { packets: 0, bytes: 0 };
+					out.g0_slots[sk].packets += pkts;
+					out.g0_slots[sk].bytes += bytes;
+				}
+			}
+			if (caps_ok)
+				out.hw_acnt = true;
+		}
+	}
+	catch (e) {}
+
+	let gs_ul_pkts = 0;
+	let gs_ul_bytes = 0;
+	let gs_dl_pkts = 0;
+	let gs_dl_bytes = 0;
+
+	try {
+		const gs_txt = readfile(DPI_GROUP_STATS_PATH);
+		if (gs_txt != null && length(trim(gs_txt)) > 0) {
+			out.available = true;
+			for (let raw in split(gs_txt, /\r?\n/)) {
+				const s = trim(raw);
+				if (!length(s)) continue;
+				if (substr(s, 0, 7) == 'engine=') {
+					const kv = parse_kv_tokens(s);
+					if (kv.hw_acnt == '1' || kv.engine == 'airoha_qdma_acnt')
+						out.hw_acnt = true;
+					const grps = as_int(kv.groups);
+					if (grps != null && grps > 0)
+						out.total_groups = grps;
+				}
+				else if (substr(s, 0, 4) == 'grp=') {
+					const kv = parse_kv_tokens(s);
+					const g = as_int(kv.grp);
+					if (g == null || g < 1 || g > 31)
+						continue;
+					const label = as_string(kv.label);
+					if (label != null && label != '-')
+						out.grp_labels['' + g] = label;
+					const ul_p = as_int(kv.ul_pkts) ?? 0;
+					const ul_b = as_int(kv.ul_bytes) ?? 0;
+					const dl_p = as_int(kv.dl_pkts) ?? 0;
+					const dl_b = as_int(kv.dl_bytes) ?? 0;
+					gs_ul_pkts += ul_p;
+					gs_ul_bytes += ul_b;
+					gs_dl_pkts += dl_p;
+					gs_dl_bytes += dl_b;
+					if ((ul_b + dl_b) > 0)
+						out.active_groups++;
+					if (!has_debugfs) {
+						if (ul_p > 0 || ul_b > 0)
+							out.g0_slots['' + (g - 1)] = { packets: ul_p, bytes: ul_b };
+						if (dl_p > 0 || dl_b > 0)
+							out.g0_slots['' + (g + 30)] = { packets: dl_p, bytes: dl_b };
+					}
+				}
+			}
+		}
+	}
+	catch (e) {}
+
+	if (has_debugfs) {
+		out.ul_pkts = dbg_ul_pkts;
+		out.ul_bytes = dbg_ul_bytes;
+		out.dl_pkts = dbg_dl_pkts;
+		out.dl_bytes = dbg_dl_bytes;
+	}
+	else {
+		out.ul_pkts = gs_ul_pkts;
+		out.ul_bytes = gs_ul_bytes;
+		out.dl_pkts = gs_dl_pkts;
+		out.dl_bytes = gs_dl_bytes;
+	}
+
+	try {
+		const hh_txt = readfile(DPI_HW_HOSTS_PATH);
+		if (hh_txt != null && length(trim(hh_txt)) > 0) {
+			out.available = true;
+			let hdr_count = 0;
+			let row_count = 0;
+			let active_rows = 0;
+			for (let raw in split(hh_txt, /\r?\n/)) {
+				const s = trim(raw);
+				if (!length(s)) continue;
+				if (substr(s, 0, 7) == 'engine=') {
+					const kv = parse_kv_tokens(s);
+					if (kv.hw_acnt == '1')
+						out.hw_acnt = true;
+					const mh = as_int(kv.max);
+					if (mh != null && mh > 0)
+						out.max_hosts = mh;
+					const cnt = as_int(kv.count);
+					if (cnt != null && cnt >= 0)
+						hdr_count = cnt;
+				}
+				else if (substr(s, 0, 5) == 'slot=') {
+					const kv = parse_kv_tokens(s);
+					row_count++;
+					const ul_b = as_int(kv.ul_bytes) ?? 0;
+					const dl_b = as_int(kv.dl_bytes) ?? 0;
+					if ((ul_b + dl_b) > 0)
+						active_rows++;
+				}
+			}
+			out.active_hosts = (row_count > 0) ? active_rows : hdr_count;
+		}
+	}
+	catch (e) {}
+
+	try {
+		const st_txt = readfile(DPI_STATUS_PATH);
+		if (st_txt != null && length(trim(st_txt)) > 0) {
+			for (let raw in split(st_txt, /\r?\n/)) {
+				const s = trim(raw);
+				if (!length(s)) continue;
+				const kv = parse_kv_tokens(s);
+				if ('ext_acnt_supported' in kv)
+					out.ext_acnt_supported = (as_bool(kv.ext_acnt_supported) === true);
+				if ('cdm4_bypass_flows' in kv) {
+					const v = as_int(kv.cdm4_bypass_flows);
+					if (v != null && v >= 0) out.cdm4_bypass_flows = v;
+				}
+				if ('ext_acnt_pkts' in kv) {
+					const v = as_int(kv.ext_acnt_pkts);
+					if (v != null && v >= 0) out.ext_acnt_pkts = v;
+				}
+				if ('ext_acnt_bytes' in kv) {
+					const v = as_int(kv.ext_acnt_bytes);
+					if (v != null && v >= 0) out.ext_acnt_bytes = v;
+				}
+			}
+		}
+	}
+	catch (e) {}
+
+	if (!has_debugfs && out.hw_acnt) {
+		if (out.g0_cap == 0) out.g0_cap = 63;
+		if (out.g1_cap == 0) out.g1_cap = 31;
+		if (out.g2_cap == 0) out.g2_cap = 127;
+	}
+
+	return out;
+}
+
+function public_qdma_acnt(info) {
+	if (!info) return null;
+	return {
+		available: info.available,
+		hw_acnt: info.hw_acnt,
+		g0_cap: info.g0_cap,
+		g1_cap: info.g1_cap,
+		g2_cap: info.g2_cap,
+		qdma0_ready: info.qdma0_ready,
+		qdma1_ready: info.qdma1_ready,
+		qdma0_pkts: info.qdma0_pkts,
+		qdma0_bytes: info.qdma0_bytes,
+		qdma1_pkts: info.qdma1_pkts,
+		qdma1_bytes: info.qdma1_bytes,
+		ul_pkts: info.ul_pkts,
+		ul_bytes: info.ul_bytes,
+		dl_pkts: info.dl_pkts,
+		dl_bytes: info.dl_bytes,
+		active_groups: info.active_groups,
+		total_groups: info.total_groups,
+		active_hosts: info.active_hosts,
+		max_hosts: info.max_hosts,
+		ext_acnt_supported: info.ext_acnt_supported === true,
+		cdm4_bypass_flows: info.cdm4_bypass_flows ?? 0,
+		ext_acnt_pkts: info.ext_acnt_pkts ?? 0,
+		ext_acnt_bytes: info.ext_acnt_bytes ?? 0
+	};
+}
+
 function detect_port_gdm_map() {
 	const map = {};
 	const idx_to_dev = {};
 	const dirs = glob('/sys/class/net/*') ?? [];
 	const all_devs = [];
+	const bname = lc(read_trimmed('/tmp/sysinfo/board_name') ?? '');
+	const is_xg2010 = (index(bname, 'xg2010') >= 0);
 
 	for (let base in dirs) {
 		const parts = split(base, '/');
@@ -1073,16 +1448,16 @@ function detect_port_gdm_map() {
 		const target = lc(of_link + ' ' + dev_link);
 
 		if (dev == 'pon0' || index(target, '1fb60000') >= 0) {
-			map[dev] = { pse_port: 2, gdm: 'GDM2' };
+			map[dev] = { pse_port: 2, gdm: 'GDM2', nbq: null };
 		}
 		else if (match(target, /ethernet@4([^0-9]|$)/)) {
-			map[dev] = { pse_port: 9, gdm: 'GDM4' };
+			map[dev] = { pse_port: 9, gdm: 'GDM4', nbq: read_of_nbq(base, dev, 'GDM4', is_xg2010) };
 		}
 		else if (match(target, /ethernet@3([^0-9]|$)/)) {
-			map[dev] = { pse_port: 3, gdm: 'GDM3' };
+			map[dev] = { pse_port: 3, gdm: 'GDM3', nbq: read_of_nbq(base, dev, 'GDM3', is_xg2010) };
 		}
 		else if (match(target, /ethernet@1([^0-9]|$)/) || index(target, 'switch@') >= 0 || dev == 'eth0') {
-			map[dev] = { pse_port: 1, gdm: 'GDM1' };
+			map[dev] = { pse_port: 1, gdm: 'GDM1', nbq: read_of_nbq(base, dev, 'GDM1', is_xg2010) };
 		}
 	}
 
@@ -1095,10 +1470,15 @@ function detect_port_gdm_map() {
 			const ifindex = as_int(read_trimmed(base + '/ifindex'));
 			if (iflink != null && iflink != ifindex) {
 				const parent = idx_to_dev['' + iflink];
-				if (parent && (parent in map))
-					map[dev] = { pse_port: map[parent].pse_port, gdm: map[parent].gdm };
-				else if (parent == 'eth0')
-					map[dev] = { pse_port: 1, gdm: 'GDM1' };
+				if (parent && (parent in map)) {
+					const p_nbq = (map[parent].nbq != null)
+						? map[parent].nbq
+						: read_of_nbq(base, dev, map[parent].gdm, is_xg2010);
+					map[dev] = { pse_port: map[parent].pse_port, gdm: map[parent].gdm, nbq: p_nbq };
+				}
+				else if (parent == 'eth0') {
+					map[dev] = { pse_port: 1, gdm: 'GDM1', nbq: read_of_nbq(base, dev, 'GDM1', is_xg2010) };
+				}
 			}
 		}
 	}
@@ -1235,6 +1615,7 @@ function detect_active_wan_and_lan(gdm_map) {
 			is_pon: is_pon,
 			pse_port: ginfo ? ginfo.pse_port : null,
 			gdm: ginfo ? ginfo.gdm : null,
+			nbq: ginfo ? ginfo.nbq : null,
 			in_flowtable: in_ft,
 			in_wan_zone: (best_name in wan_zone_nets),
 			wan_pse_shared: false
@@ -1261,13 +1642,14 @@ function detect_active_wan_and_lan(gdm_map) {
 			is_pon: is_pon,
 			pse_port: ginfo ? ginfo.pse_port : null,
 			gdm: ginfo ? ginfo.gdm : null,
+			nbq: ginfo ? ginfo.nbq : null,
 			in_flowtable: in_ft,
 			in_wan_zone: ('wan' in wan_zone_nets),
 			wan_pse_shared: false
 		};
 	}
 
-	const wan_base = active_wan ? strip_vlan_suffix(active_wan.device) : null;
+	const wan_base = active_wan ? (strip_vlan_suffix(active_wan.device) ?? active_wan.device) : null;
 	const lan_devices = [];
 	const brifs = glob('/sys/class/net/br-lan/brif/*') ?? [];
 	for (let bp in brifs) {
@@ -1287,11 +1669,40 @@ function detect_active_wan_and_lan(gdm_map) {
 		const linfo = (ldev in gdm_map) ? gdm_map[ldev] : ((lbase != null && (lbase in gdm_map)) ? gdm_map[lbase] : null);
 		if (!linfo) continue;
 		lan_pse_set['' + linfo.pse_port] = linfo.gdm;
-		if (active_wan && active_wan.pse_port != null && linfo.pse_port == active_wan.pse_port) {
-			const l_op = read_trimmed('/sys/class/net/' + ldev + '/operstate');
-			const l_car = read_trimmed('/sys/class/net/' + ldev + '/carrier');
-			if (l_car == '1' || l_op == 'up')
-				wan_pse_shared = true;
+		if (active_wan && active_wan.pse_port != null && linfo.pse_port == active_wan.pse_port)
+			wan_pse_shared = true;
+	}
+
+	const port_by_pse_nbq = {};
+	const gdm_devs = keys(gdm_map);
+	sort(gdm_devs);
+	for (let dev in gdm_devs) {
+		if (index(dev, '.') >= 0) continue;
+		const info = gdm_map[dev];
+		if (!info || info.pse_port == null) continue;
+		const is_wan = (active_wan != null) && (
+			dev == active_wan.device ||
+			dev == active_wan.l3_device ||
+			dev == wan_base ||
+			(wan_base == null && active_wan.pse_port != null && info.pse_port == active_wan.pse_port &&
+			 active_wan.nbq != null && info.nbq != null && info.nbq == active_wan.nbq)
+		);
+		if (active_wan && !is_wan && dev != 'eth0' &&
+		    active_wan.pse_port != null && info.pse_port == active_wan.pse_port &&
+		    (active_wan.nbq == null || info.nbq == null || info.nbq != active_wan.nbq)) {
+			wan_pse_shared = true;
+		}
+		if (info.nbq == null) continue;
+		const pk = '' + info.pse_port + ':' + info.nbq;
+		const prev = (pk in port_by_pse_nbq) ? port_by_pse_nbq[pk] : null;
+		if (!prev || is_wan || (prev.device == 'eth0' && dev != 'eth0')) {
+			port_by_pse_nbq[pk] = {
+				device: dev,
+				gdm: info.gdm,
+				nbq: info.nbq,
+				pse_port: info.pse_port,
+				is_wan: is_wan
+			};
 		}
 	}
 	if (active_wan)
@@ -1300,11 +1711,12 @@ function detect_active_wan_and_lan(gdm_map) {
 	return {
 		active_wan: active_wan,
 		lan_devices: lan_devices,
-		lan_pse_set: lan_pse_set
+		lan_pse_set: lan_pse_set,
+		port_by_pse_nbq: port_by_pse_nbq
 	};
 }
 
-function parse_ppe_line(line, sram_cap, topo) {
+function parse_ppe_line(line, sram_cap, topo, acnt_info) {
 	const s = trim(line ?? '');
 	if (!length(s)) return null;
 	const hm = match(s, /^([0-9a-fA-F]+)\s+(\S+)\s+(.+)$/);
@@ -1331,7 +1743,30 @@ function parse_ppe_line(line, sram_cap, topo) {
 
 	const eff_sram_cap = (sram_cap != null && sram_cap > 0) ? sram_cap : PPE_SRAM_DEFAULT;
 	const type_str = length(type_parts) ? join(' ', type_parts) : 'UNKNOWN';
-	const tier = (slot_num < eff_sram_cap) ? 'SRAM' : 'DRAM';
+	let ppe_unit = 'PPE1';
+	let tier = 'SRAM';
+	if (eff_sram_cap >= 16384) {
+		if (slot_num < 8192) {
+			ppe_unit = 'PPE1';
+			tier = 'SRAM';
+		}
+		else if (slot_num < eff_sram_cap) {
+			ppe_unit = 'PPE2';
+			tier = 'SRAM';
+		}
+		else {
+			ppe_unit = 'DRAM';
+			tier = 'DRAM';
+		}
+	}
+	else if (slot_num < eff_sram_cap) {
+		ppe_unit = 'PPE1';
+		tier = 'SRAM';
+	}
+	else {
+		ppe_unit = 'DRAM';
+		tier = 'DRAM';
+	}
 	const orig = kv.orig ?? null;
 	const is_bound = (state == 'BND');
 
@@ -1344,6 +1779,16 @@ function parse_ppe_line(line, sram_cap, topo) {
 	let pse_port = null;
 	let pse_port_name = 'Learning (CPU)';
 	let dir = 'learn';
+	let nbq = null;
+	let egress_dev = null;
+	let qdma_id = null;
+	let acnt_g0 = null;
+	let acnt_g1 = null;
+	let acnt_grp = null;
+	let acnt_dir = null;
+	let acnt_label = null;
+	let acnt_pkts = null;
+	let acnt_bytes = null;
 	let shaper_id = 0;
 	let channel = null;
 	let qid = null;
@@ -1353,11 +1798,16 @@ function parse_ppe_line(line, sram_cap, topo) {
 	let nat = false;
 	let etype_out = null;
 	let vlan_out = null;
+	let wfo_offload = false;
+	let wdma_band = null;
+	let wdma_wcid = null;
+	let wdma_bss = null;
 
 	if (is_bound) {
 		const ib1 = parse_hex_int(kv.ib1) ?? 0;
 		const ib2 = parse_hex_int(kv.ib2) ?? 0;
-		const data_val = parse_hex_int(kv.data) ?? 0;
+		const raw_data_val = parse_hex_int(kv.data);
+		const data_val = raw_data_val ?? 0;
 
 		if (type_str == 'IPv4 5T' || type_str == 'IPv6 5T' || type_str == 'DS-LITE')
 			l4 = ((ib1 & 0x40000000) != 0) ? 'UDP' : 'TCP';
@@ -1366,11 +1816,28 @@ function parse_ppe_line(line, sram_cap, topo) {
 		vlan_layer = (ib1 >> 16) & 0xf;
 
 		dscp = (ib2 >> 24) & 0xff;
+		const raw_g1 = (ib2 >> 19) & 0x1f;
+		const raw_g0 = (ib2 >> 13) & 0x3f;
+		acnt_g1 = (raw_g1 < 31) ? raw_g1 : null;
+		acnt_g0 = (raw_g0 < 62) ? raw_g0 : null;
+		if (acnt_g0 != null) {
+			acnt_grp = (acnt_g0 < 31) ? (acnt_g0 + 1) : (acnt_g0 - 30);
+			acnt_dir = (acnt_g0 < 31) ? 'up' : 'down';
+			acnt_label = (acnt_info && acnt_info.grp_labels)
+				? (acnt_info.grp_labels['' + acnt_grp] ?? null) : null;
+			const g0_stat = (acnt_info && acnt_info.g0_slots)
+				? acnt_info.g0_slots['' + acnt_g0] : null;
+			acnt_pkts = g0_stat ? g0_stat.packets : null;
+			acnt_bytes = g0_stat ? g0_stat.bytes : null;
+		}
 		pse_qos = (ib2 & 0x00000200) != 0;
 		pse_port = (ib2 >> 5) & 0xf;
+		nbq = ib2 & 0x1f;
+		qdma_id = (pse_port == 2) ? 1 : 0;
 		const pk = '' + pse_port;
 
-		shaper_id = (data_val >> 16) & 0xff;
+		const raw_shaper = (data_val >> 16) & 0xff;
+		shaper_id = (raw_shaper < 0x7f) ? raw_shaper : 0;
 		channel = (data_val >> 11) & 0x1f;
 		qid = (data_val >> 8) & 0x07;
 		dpi = (data_val & 0x00000080) != 0;
@@ -1387,14 +1854,50 @@ function parse_ppe_line(line, sram_cap, topo) {
 		const wan_pse = (wan && wan.pse_port != null) ? wan.pse_port : null;
 		const wan_pse_shared = (wan && wan.wan_pse_shared === true);
 		const lan_pse_set = (topo && topo.lan_pse_set) ? topo.lan_pse_set : { '1': 'GDM1' };
+		const port_by_pse_nbq = (topo && topo.port_by_pse_nbq) ? topo.port_by_pse_nbq : {};
+		const pnbq_key = pk + ':' + nbq;
+		const nbq_match = (pnbq_key in port_by_pse_nbq) ? port_by_pse_nbq[pnbq_key] : null;
 		const is_snat = is_snat_rewrite(orig, new_tuple);
 		const is_lan_out = orig_is_lan_to_nonlan(orig);
 		const is_router_out = orig_is_router_outbound(orig, wan ? wan.ip : null);
 
-		if (wan_pse != null && pse_port == wan_pse) {
+		if (pse_port == 2) {
+			dir = 'up';
+			egress_dev = (nbq_match && nbq_match.device) ? nbq_match.device : 'pon0';
+			pse_port_name = 'GDM2 T-CONT' + nbq + ' (' + egress_dev + ')';
+		}
+		else if (pse_port == 7) {
+			wfo_offload = true;
+			qdma_id = null;
+			dir = 'down';
+			wdma_band = nbq;
+			const etype_num = (etype_out != null) ? parse_hex_int(etype_out) : null;
+			if (etype_num != null) {
+				wdma_wcid = etype_num & 0x7ff;
+				if (wdma_band == null)
+					wdma_band = (etype_num >> 11) & 1;
+			}
+			if (raw_data_val != null)
+				wdma_bss = (raw_data_val >> 24) & 0xff;
+			egress_dev = 'wlan' + (wdma_band ?? 0);
+			pse_port_name = 'CDM4 Band' + (wdma_band ?? 0) + (wdma_wcid != null ? (' WCID ' + wdma_wcid) : '') + ' (Wi-Fi WFO)';
+		}
+		else if (nbq_match) {
+			egress_dev = nbq_match.device;
+			if (nbq_match.is_wan) {
+				dir = 'up';
+				pse_port_name = nbq_match.gdm + ' NBQ' + nbq + ' (' + egress_dev + ' · WAN)';
+			}
+			else {
+				dir = 'down';
+				pse_port_name = nbq_match.gdm + ' NBQ' + nbq + ' (' + egress_dev + ' · LAN)';
+			}
+		}
+		else if (wan_pse != null && pse_port == wan_pse) {
 			const wgdm = wan.gdm ?? (PPE_PORT_NAMES[pk] ?? ('PORT ' + pse_port));
 			if (!wan_pse_shared || is_snat || is_lan_out || is_router_out) {
 				dir = 'up';
+				egress_dev = wan.device;
 				pse_port_name = wgdm + ' (WAN · ' + wan.device + ')';
 			}
 			else if (pk in lan_pse_set) {
@@ -1403,16 +1906,18 @@ function parse_ppe_line(line, sram_cap, topo) {
 			}
 			else {
 				dir = 'up';
+				egress_dev = wan.device;
 				pse_port_name = wgdm + ' (WAN · ' + wan.device + ')';
 			}
+		}
+		else if (pse_port == 1) {
+			dir = 'down';
+			egress_dev = 'lan4';
+			pse_port_name = 'GDM1 (Switch)';
 		}
 		else if (pk in lan_pse_set) {
 			dir = 'down';
 			pse_port_name = lan_pse_set[pk] + ' (LAN)';
-		}
-		else if (pse_port == 2) {
-			dir = 'up';
-			pse_port_name = 'GDM2 (PON)';
 		}
 		else {
 			dir = 'other';
@@ -1423,6 +1928,7 @@ function parse_ppe_line(line, sram_cap, topo) {
 	return {
 		slot: slot_hex,
 		slot_num: slot_num,
+		ppe_unit: ppe_unit,
 		tier: tier,
 		state: state,
 		type: type_str,
@@ -1437,9 +1943,19 @@ function parse_ppe_line(line, sram_cap, topo) {
 		bytes: as_number(kv.bytes) ?? 0,
 		dir: dir,
 		pse_port: pse_port,
+		nbq: nbq,
+		egress_dev: egress_dev,
+		qdma_id: qdma_id,
 		pse_port_name: pse_port_name,
 		pse_qos: pse_qos,
 		dscp: dscp,
+		acnt_g0: acnt_g0,
+		acnt_g1: acnt_g1,
+		acnt_grp: acnt_grp,
+		acnt_dir: acnt_dir,
+		acnt_label: acnt_label,
+		acnt_pkts: acnt_pkts,
+		acnt_bytes: acnt_bytes,
 		shaper_id: shaper_id,
 		channel: channel,
 		qid: qid,
@@ -1447,7 +1963,11 @@ function parse_ppe_line(line, sram_cap, topo) {
 		dpi: dpi,
 		tunnel: tunnel,
 		tunnel_decap: tunnel_decap,
-		vlan_layer: vlan_layer
+		vlan_layer: vlan_layer,
+		wfo_offload: wfo_offload,
+		wdma_band: wdma_band,
+		wdma_wcid: wdma_wcid,
+		wdma_bss: wdma_bss
 	};
 }
 
@@ -1455,7 +1975,20 @@ function new_ppe_dir_bucket() {
 	return { flows: 0, packets: 0, bytes: 0, ipv4: 0, ipv6: 0, l2b: 0, other: 0 };
 }
 
-function read_ppe_paths(ppe_data, topo, ppe2_hint) {
+function detect_ppe_control_mode() {
+	try {
+		const drv = replace(trim(readlink('/sys/bus/platform/devices/1e800000.npu/driver') ?? ''), /\/+$/, '');
+		if (length(drv)) {
+			const parts = split(drv, '/');
+			if (parts[length(parts) - 1] == 'airoha-npu')
+				return 'npu_assisted';
+		}
+	}
+	catch (e) {}
+	return 'cpu_standalone';
+}
+
+function read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info) {
 	const is_dual_ppe = (ppe_data && ppe_data.ppe2_present != null)
 		? (ppe_data.ppe2_present === true)
 		: (ppe2_hint === true);
@@ -1472,15 +2005,22 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint) {
 		bind_total: 0,
 		all_total: 0,
 		sram_bound: 0,
+		ppe1_sram_bound: 0,
+		ppe2_sram_bound: 0,
 		dram_bound: 0,
+		wfo_bound: 0,
 		sram_capacity: sram_cap,
+		ppe1_sram_capacity: sram_cap >= 16384 ? 8192 : sram_cap,
+		ppe2_sram_capacity: sram_cap >= 16384 ? (sram_cap - 8192) : 0,
 		dram_capacity: dram_cap,
 		total_capacity: total_cap,
+		control_mode: detect_ppe_control_mode(),
 		upstream: new_ppe_dir_bucket(),
 		downstream: new_ppe_dir_bucket(),
 		other_dir: new_ppe_dir_bucket(),
 		protocols: { ipv4: 0, ipv6: 0, l2b: 0, pppoe: 0, dslite: 0, '6rd': 0, tunnel: 0, dpi: 0, nat: 0 },
-		queues: {}
+		queues: {},
+		channels: {}
 	};
 
 	let fp = null;
@@ -1490,11 +2030,17 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint) {
 			out.available = true;
 			let line = null;
 			while ((line = fp.read('line')) != null && length(line) > 0) {
-				const e = parse_ppe_line(line, sram_cap, topo);
+				const e = parse_ppe_line(line, sram_cap, topo, acnt_info);
 				if (!e || e.state != 'BND') continue;
 				out.bind_total++;
-				if (e.tier == 'SRAM') out.sram_bound++;
-				else out.dram_bound++;
+				if (e.tier == 'SRAM') {
+					out.sram_bound++;
+					if (e.ppe_unit == 'PPE2') out.ppe2_sram_bound++;
+					else out.ppe1_sram_bound++;
+				}
+				else {
+					out.dram_bound++;
+				}
 
 				const bucket = (e.dir == 'up') ? out.upstream
 					: ((e.dir == 'down') ? out.downstream : out.other_dir);
@@ -1531,13 +2077,24 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint) {
 				if (e.dpi) out.protocols.dpi++;
 				if (e.nat) out.protocols.nat++;
 
-				if (e.qid != null) {
-					const qk = '' + e.qid;
-					if (!(qk in out.queues))
-						out.queues[qk] = { qid: e.qid, flows: 0, packets: 0, bytes: 0 };
-					out.queues[qk].flows++;
-					out.queues[qk].packets += e.packets;
-					out.queues[qk].bytes += e.bytes;
+				if (e.wfo_offload === true) {
+					out.wfo_bound++;
+				}
+				else {
+					if (e.qid != null) {
+						const qk = '' + e.qid;
+						if (!(qk in out.queues))
+							out.queues[qk] = { qid: e.qid, flows: 0, packets: 0, bytes: 0 };
+						out.queues[qk].flows++;
+						out.queues[qk].packets += e.packets;
+						out.queues[qk].bytes += e.bytes;
+					}
+					if (e.channel != null) {
+						const ck = '' + e.channel;
+						if (!(ck in out.channels))
+							out.channels[ck] = { channel: e.channel, flows: 0 };
+						out.channels[ck].flows++;
+					}
 				}
 			}
 			fp.close();
@@ -1574,12 +2131,14 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint) {
 function overview() {
 	const gdm_map = detect_port_gdm_map();
 	const topo = detect_active_wan_and_lan(gdm_map);
+	const acnt_info = read_qdma_acnt();
 	const ports = read_net_ports();
 	for (let p in ports) {
 		const gi = gdm_map[p.device];
 		if (gi) {
 			p.gdm = gi.gdm;
 			p.pse_port = gi.pse_port;
+			p.nbq = gi.nbq;
 		}
 	}
 
@@ -1594,7 +2153,8 @@ function overview() {
 		eip93: read_eip93(),
 		board: read_board_factory(),
 		release: read_release_desc(),
-		firewall: read_offload_flags()
+		firewall: read_offload_flags(),
+		qdma_acnt: public_qdma_acnt(acnt_info)
 	};
 
 	if (!res.cli) {
@@ -1613,7 +2173,7 @@ function overview() {
 	const ppe2_hint = (ppe_data && ppe_data.ppe2_present != null)
 		? (ppe_data.ppe2_present === true)
 		: ((res.caps.ok && res.caps.data && res.caps.data.ppe2 != null) ? (res.caps.data.ppe2 === true) : true);
-	res.ppe_paths = read_ppe_paths(ppe_data, topo, ppe2_hint);
+	res.ppe_paths = read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info);
 	res.recovery = read_recovery();
 	res.oamd = read_oamd_cfg();
 	res.omci = read_omci_info();
@@ -2879,14 +3439,18 @@ function ppe_entry_matches_proto(e, proto) {
 	if (proto == 'pppoe') return e.pppoe === true;
 	if (proto == 'nat') return e.nat === true;
 	if (proto == 'dpi') return e.dpi === true;
+	if (proto == 'wfo') return e.wfo_offload === true;
 	return false;
 }
 
 function ppe_entry_matches_filter(e, filter) {
 	if (!length(filter)) return true;
+	if ((filter == 'wfo' || filter == 'cdm4') && e.wfo_offload === true)
+		return true;
 	const fields = [
 		e.slot, e.orig, e.new_tuple, e.type, e.l4,
-		e.pse_port_name, e.eth, e.state, e.tier
+		e.pse_port_name, e.egress_dev, e.ppe_unit, e.acnt_label,
+		e.eth, e.state, e.tier
 	];
 	for (let val in fields) {
 		if (val != null && index(lc('' + val), filter) >= 0)
@@ -2909,6 +3473,8 @@ function ppe_flows(req) {
 
 	const gdm_map = detect_port_gdm_map();
 	const topo = detect_active_wan_and_lan(gdm_map);
+	const acnt_info = read_qdma_acnt();
+	const qdma_acnt = public_qdma_acnt(acnt_info);
 	const ppe_res = wrap_run(['ppe', 'overview'], norm_ppe);
 	const ppe_data = ppe_res.ok ? ppe_res.data : null;
 	const is_dual = (ppe_data && ppe_data.ppe2_present != null) ? (ppe_data.ppe2_present === true) : true;
@@ -2936,7 +3502,7 @@ function ppe_flows(req) {
 			available = true;
 			let line = null;
 			while ((line = fp.read('line')) != null && length(line) > 0) {
-				const e = parse_ppe_line(line, sram_cap, topo);
+				const e = parse_ppe_line(line, sram_cap, topo, acnt_info);
 				if (!e) continue;
 				total_scanned++;
 				if (e.state == 'BND') bind_count++;
@@ -2967,6 +3533,7 @@ function ppe_flows(req) {
 				dram_capacity: dram_cap,
 				total_capacity: total_cap,
 				active_wan: topo.active_wan,
+				qdma_acnt: qdma_acnt,
 				truncated: false,
 				entries: []
 			};
@@ -2984,6 +3551,7 @@ function ppe_flows(req) {
 		dram_capacity: dram_cap,
 		total_capacity: total_cap,
 		active_wan: topo.active_wan,
+		qdma_acnt: qdma_acnt,
 		truncated: total_matched > length(entries),
 		entries: entries
 	};
