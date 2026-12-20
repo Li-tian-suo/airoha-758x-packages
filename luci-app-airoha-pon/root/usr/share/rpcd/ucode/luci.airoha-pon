@@ -6,7 +6,7 @@
 
 'use strict';
 
-import { popen, access, open, unlink, glob } from 'fs';
+import { popen, access, open, unlink, glob, readfile, rename } from 'fs';
 import { cursor } from 'uci';
 
 const CLI_PATHS = [
@@ -657,6 +657,389 @@ function set_oamd(req) {
 	}
 }
 
+const VENDOR_PROFILES = ['auto', 'huawei', 'zte', 'nokia', 'bell', 'generic'];
+const EIP93_SYS_DIR = '/sys/bus/platform/devices/1fb70000.crypto';
+
+function read_trimmed(path) {
+	try {
+		const raw = readfile(path);
+		return raw == null ? null : trim(raw);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function read_board_factory() {
+	const out = { model: null, board_name: null, macs: {} };
+	try {
+		const raw = readfile('/etc/board.json');
+		if (!raw)
+			return { ok: false, error: '/etc/board.json unavailable' };
+		const b = json(raw);
+		if (type(b) != 'object' || b == null)
+			return { ok: false, error: 'invalid /etc/board.json' };
+		if (type(b.model) == 'object' && b.model != null) {
+			out.model = as_string(b.model.name);
+			out.board_name = as_string(b.model.id);
+		}
+		if (type(b.network) == 'object' && b.network != null) {
+			for (let k, v in b.network) {
+				if (type(v) == 'object' && v != null && v.macaddr)
+					out.macs[k] = as_string(v.macaddr);
+			}
+		}
+		return { ok: true, data: out };
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to read /etc/board.json' };
+	}
+}
+
+function read_thermals() {
+	const out = [];
+	const zones = glob('/sys/class/thermal/thermal_zone*') ?? [];
+	for (let z in zones) {
+		const parts = split(z, '/');
+		const name = parts[length(parts) - 1];
+		const ty = read_trimmed(z + '/type');
+		const raw_t = read_trimmed(z + '/temp');
+		const t_num = as_number(raw_t);
+		push(out, {
+			zone: name,
+			type: ty,
+			temp_c: t_num != null ? t_num / 1000 : null
+		});
+	}
+	return out;
+}
+
+function read_hwmon() {
+	const out = [];
+	const dirs = glob('/sys/class/hwmon/hwmon*') ?? [];
+	for (let d in dirs) {
+		const chip = read_trimmed(d + '/name') ?? 'hwmon';
+		for (let pat in ['/temp*_input', '/in*_input', '/curr*_input']) {
+			const files = glob(d + pat) ?? [];
+			for (let f in files) {
+				const parts = split(f, '/');
+				const fname = parts[length(parts) - 1];
+				const prefix = replace(fname, /_input$/, '');
+				const label = read_trimmed(d + '/' + prefix + '_label') ?? prefix;
+				const raw_v = as_number(read_trimmed(f));
+				if (raw_v == null)
+					continue;
+				let val = raw_v, unit = '';
+				if (substr(prefix, 0, 4) == 'temp') { val = raw_v / 1000; unit = '°C'; }
+				else if (substr(prefix, 0, 2) == 'in') { val = raw_v / 1000; unit = 'V'; }
+				else if (substr(prefix, 0, 4) == 'curr') { val = raw_v; unit = 'mA'; }
+				push(out, { chip: chip, label: label, value: val, unit: unit });
+			}
+		}
+	}
+	return out;
+}
+
+function read_eip93() {
+	if (!access(EIP93_SYS_DIR, 'r'))
+		return { ok: false, error: 'EIP-93 sysfs node not present' };
+	const kat_raw = read_trimmed(EIP93_SYS_DIR + '/kat_passed');
+	return {
+		ok: true,
+		data: {
+			path: EIP93_SYS_DIR,
+			kat_passed: kat_raw != null ? as_bool(kat_raw) : null,
+			ops_enc: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_enc')),
+			ops_dec: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_dec')),
+			timeouts: as_number(read_trimmed(EIP93_SYS_DIR + '/timeouts'))
+		}
+	};
+}
+
+function identity() {
+	const omci = read_omci_info();
+	const extra = {};
+	const ov_path = (omci.ok && omci.data.identity_override) ? omci.data.identity_override : '/etc/airoha/omci-identity.conf';
+	let password_in_file = false;
+	try {
+		const raw = readfile(ov_path);
+		if (raw != null) {
+			for (let rline in split(raw, /\r?\n/)) {
+				const line = trim(rline);
+				if (!length(line) || substr(line, 0, 1) == '#')
+					continue;
+				const eq = index(line, '=');
+				if (eq <= 0)
+					continue;
+				const k = trim(substr(line, 0, eq));
+				const v = trim(substr(line, eq + 1));
+				if (k == 'password' && length(v))
+					password_in_file = true;
+				else if ((k == 'mac' || k == 'reg_id') && length(v))
+					extra[k] = v;
+			}
+		}
+	}
+	catch (e) {}
+
+	if (omci.ok && omci.data.identity) {
+		for (let k, v in extra)
+			omci.data.identity[k] = v;
+		omci.data.password_present = password_in_file;
+	}
+
+	return {
+		cli: cli_path(),
+		factory: read_board_factory(),
+		auth: cli_path() ? wrap_run(['xpon', 'auth'], norm_auth) : { ok: false, error: 'airoha-soc-ctl is not installed' },
+		omci: omci,
+		available_profiles: VENDOR_PROFILES
+	};
+}
+
+function set_identity(req) {
+	const a = req.args ?? {};
+	const vendor_profile = as_string(a.vendor_profile);
+	const vendor_id = trim('' + (a.vendor_id ?? ''));
+	const vendor_name = trim('' + (a.vendor_name ?? ''));
+	const serial_hex = lc(trim('' + (a.serial_hex ?? '')));
+	const equipment_id = trim('' + (a.equipment_id ?? ''));
+	const version = trim('' + (a.version ?? ''));
+	const loid = trim('' + (a.loid ?? ''));
+	const reg_id = trim('' + (a.reg_id ?? ''));
+	const mac = lc(trim('' + (a.mac ?? '')));
+	const bosa_vendor = trim('' + (a.bosa_vendor ?? ''));
+
+	if (vendor_profile != null) {
+		let ok_p = false;
+		for (let p in VENDOR_PROFILES)
+			if (p == vendor_profile) ok_p = true;
+		if (!ok_p)
+			return { ok: false, error: 'invalid vendor_profile' };
+	}
+	if (vendor_id != '' && !match(vendor_id, /^[A-Za-z0-9]{4}$/))
+		return { ok: false, error: 'vendor_id must be 4 alphanumeric characters (e.g. HWTC)' };
+	if (vendor_name != '' && (length(vendor_name) > 64 || match(vendor_name, /[\x00-\x1f\x7f]/)))
+		return { ok: false, error: 'invalid vendor_name' };
+	if (serial_hex != '' && !match(serial_hex, /^[0-9a-f]{16}$/))
+		return { ok: false, error: 'serial_hex must be 16 hexadecimal digits' };
+	if (equipment_id != '' && (length(equipment_id) > 20 || match(equipment_id, /[\x00-\x1f\x7f]/)))
+		return { ok: false, error: 'equipment_id must be at most 20 printable characters' };
+	if (version != '' && (length(version) > 32 || match(version, /[\x00-\x1f\x7f]/)))
+		return { ok: false, error: 'invalid version' };
+	if (loid != '' && (length(loid) > 64 || match(loid, /[\x00-\x1f\x7f]/)))
+		return { ok: false, error: 'invalid loid' };
+	if (reg_id != '' && (!match(reg_id, /^[0-9]+$/) || as_int(reg_id) < 0 || as_int(reg_id) > 4294967295))
+		return { ok: false, error: 'reg_id must be an integer between 0 and 4294967295' };
+	if (mac != '' && !match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/))
+		return { ok: false, error: 'mac must be aa:bb:cc:dd:ee:ff' };
+	if (bosa_vendor != '' && (length(bosa_vendor) > 32 || match(bosa_vendor, /[\x00-\x1f\x7f]/)))
+		return { ok: false, error: 'invalid bosa_vendor' };
+
+	let ov_path = '/etc/airoha/omci-identity.conf';
+	try {
+		const u = cursor();
+		if (u && u.load('airoha-omcid')) {
+			ov_path = as_string(u.get('airoha-omcid', 'main', 'identity_override')) ?? ov_path;
+			if (vendor_profile != null) {
+				u.set('airoha-omcid', 'main', 'vendor_profile', vendor_profile);
+				u.commit('airoha-omcid');
+			}
+		}
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to update airoha-omcid vendor_profile' };
+	}
+
+	/* Preserve any existing secret password line verbatim without exposing it */
+	let preserved_lines = [];
+	try {
+		const existing = readfile(ov_path);
+		if (existing != null) {
+			for (let rline in split(existing, /\r?\n/)) {
+				const line = trim(rline);
+				if (match(line, /^password\s*=/))
+					push(preserved_lines, line);
+			}
+		}
+	}
+	catch (e) {}
+
+	let out_lines = ['# SPDX-License-Identifier: GPL-2.0-only', '# Managed by LuCI Airoha PON Identity tab'];
+	const kv_pairs = [
+		['vendor_id', vendor_id],
+		['vendor_name', vendor_name],
+		['serial_hex', serial_hex],
+		['equipment_id', equipment_id],
+		['version', version],
+		['loid', loid],
+		['reg_id', reg_id],
+		['mac', mac],
+		['bosa_vendor', bosa_vendor]
+	];
+	for (let pair in kv_pairs)
+		if (pair[1] != '')
+			push(out_lines, pair[0] + '=' + pair[1]);
+	for (let pl in preserved_lines)
+		push(out_lines, pl);
+
+	const tmp_path = ov_path + '.tmp';
+	const af = open(tmp_path, 'w', 0600);
+	if (!af)
+		return { ok: false, error: 'failed to write ' + tmp_path };
+	af.write(join('\n', out_lines) + '\n');
+	af.close();
+	if (!rename(tmp_path, ov_path)) {
+		unlink(tmp_path);
+		return { ok: false, error: 'failed to atomically replace ' + ov_path };
+	}
+
+	return { ok: true, path: ov_path, vendor_profile: vendor_profile };
+}
+
+function diagnostics() {
+	const cli = cli_path();
+	const res = {
+		cli: cli,
+		eip93: read_eip93(),
+		recovery: read_recovery(),
+		thermals: read_thermals(),
+		hwmon: read_hwmon()
+	};
+
+	if (!cli) {
+		res.error = 'airoha-soc-ctl is not installed';
+		return res;
+	}
+
+	res.caps = wrap_run(['caps'], norm_caps);
+	res.fe = run_cli(['fe', 'status']);
+	res.pcs = run_cli(['pcs']);
+	res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);
+	res.bosa = wrap_run(['xpon', 'bosa'], norm_bosa);
+	res.qdma = run_cli(['qdma', 'queues']);
+
+	return res;
+}
+
+function read_cpufreq_state() {
+	const policies = [];
+	const dirs = glob('/sys/devices/system/cpu/cpufreq/policy*') ?? [];
+	for (let d in dirs) {
+		const parts = split(d, '/');
+		const name = parts[length(parts) - 1];
+		const avail_gov_raw = read_trimmed(d + '/scaling_available_governors') ?? '';
+		const avail_freq_raw = read_trimmed(d + '/scaling_available_frequencies') ?? '';
+		const govs = [];
+		for (let g in split(avail_gov_raw, /\s+/))
+			if (length(g)) push(govs, g);
+		const freqs = [];
+		for (let f in split(avail_freq_raw, /\s+/)) {
+			const n = as_int(f);
+			if (n != null && n > 0) push(freqs, n);
+		}
+		push(policies, {
+			policy: name,
+			governor: read_trimmed(d + '/scaling_governor'),
+			available_governors: govs,
+			available_frequencies: freqs,
+			cur_khz: as_int(read_trimmed(d + '/scaling_cur_freq')) ?? as_int(read_trimmed(d + '/cpuinfo_cur_freq')),
+			min_khz: as_int(read_trimmed(d + '/scaling_min_freq')),
+			max_khz: as_int(read_trimmed(d + '/scaling_max_freq')),
+			hw_min_khz: as_int(read_trimmed(d + '/cpuinfo_min_freq')),
+			hw_max_khz: as_int(read_trimmed(d + '/cpuinfo_max_freq'))
+		});
+	}
+
+	let cfg = { enabled: false, governor: 'schedutil', min_freq: '', max_freq: '', fixed_freq: '', rate_limit_us: '100000' };
+	try {
+		const u = cursor();
+		if (u && u.load('airoha_cpufreq')) {
+			const m = u.get_all('airoha_cpufreq', 'main') || {};
+			cfg.enabled = (m.enabled ?? '0') == '1';
+			cfg.governor = '' + (m.governor ?? 'schedutil');
+			cfg.min_freq = '' + (m.min_freq ?? '');
+			cfg.max_freq = '' + (m.max_freq ?? '');
+			cfg.fixed_freq = '' + (m.fixed_freq ?? '');
+			cfg.rate_limit_us = '' + (m.rate_limit_us ?? '100000');
+		}
+	}
+	catch (e) {}
+
+	return {
+		ok: true,
+		policies: policies,
+		thermals: read_thermals(),
+		config: cfg
+	};
+}
+
+function set_cpufreq(req) {
+	const a = req.args ?? {};
+	const enabled = (as_int(a.enabled) ?? 0) != 0;
+	const governor = trim('' + (a.governor ?? 'schedutil'));
+	const min_freq = trim('' + (a.min_freq ?? ''));
+	const max_freq = trim('' + (a.max_freq ?? ''));
+	const fixed_freq = trim('' + (a.fixed_freq ?? ''));
+	const rate_limit_us = trim('' + (a.rate_limit_us ?? '100000'));
+
+	if (!match(governor, /^[A-Za-z0-9_-]{1,32}$/))
+		return { ok: false, error: 'invalid governor name' };
+	for (let fv in [min_freq, max_freq, fixed_freq])
+		if (fv != '' && !match(fv, /^[0-9]+$/))
+			return { ok: false, error: 'frequency must be kHz integer or empty' };
+	if (!match(rate_limit_us, /^[0-9]+$/) || as_int(rate_limit_us) < 1000)
+		return { ok: false, error: 'rate_limit_us must be >= 1000' };
+	if (min_freq != '' && max_freq != '' && as_int(min_freq) > as_int(max_freq))
+		return { ok: false, error: 'min_freq cannot exceed max_freq' };
+
+	/* Validate against policy0 sysfs when present */
+	const p0 = '/sys/devices/system/cpu/cpufreq/policy0';
+	if (enabled && access(p0 + '/scaling_available_governors', 'r')) {
+		const ag = read_trimmed(p0 + '/scaling_available_governors') ?? '';
+		let gov_ok = false;
+		for (let g in split(ag, /\s+/))
+			if (g == governor) gov_ok = true;
+		if (!gov_ok)
+			return { ok: false, error: 'governor not supported by kernel: ' + governor };
+	}
+	if (enabled && access(p0 + '/scaling_available_frequencies', 'r')) {
+		const af = read_trimmed(p0 + '/scaling_available_frequencies') ?? '';
+		const freqs = split(af, /\s+/);
+		for (let fv in [min_freq, max_freq, fixed_freq]) {
+			if (fv == '') continue;
+			let f_ok = false;
+			for (let f in freqs)
+				if (f == fv) f_ok = true;
+			if (!f_ok)
+				return { ok: false, error: 'frequency not in scaling_available_frequencies: ' + fv };
+		}
+	}
+
+	try {
+		const u = cursor();
+		u.load('airoha_cpufreq');
+		u.set('airoha_cpufreq', 'main', 'cpufreq');
+		u.set('airoha_cpufreq', 'main', 'enabled', enabled ? '1' : '0');
+		u.set('airoha_cpufreq', 'main', 'governor', governor);
+		u.set('airoha_cpufreq', 'main', 'min_freq', min_freq);
+		u.set('airoha_cpufreq', 'main', 'max_freq', max_freq);
+		u.set('airoha_cpufreq', 'main', 'fixed_freq', fixed_freq);
+		u.set('airoha_cpufreq', 'main', 'rate_limit_us', rate_limit_us);
+		u.commit('airoha_cpufreq');
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to save /etc/config/airoha_cpufreq' };
+	}
+
+	if (enabled && access('/etc/init.d/airoha-cpufreq', 'x')) {
+		system(['/etc/init.d/airoha-cpufreq', 'enable']);
+		system(['/etc/init.d/airoha-cpufreq', 'reload']);
+	}
+
+	return { ok: true, enabled: enabled, governor: governor, min_freq: min_freq, max_freq: max_freq, fixed_freq: fixed_freq };
+}
+
 return {
 	'luci.airoha-pon': {
 		overview: {
@@ -664,6 +1047,15 @@ return {
 		},
 		optical: {
 			call: optical
+		},
+		identity: {
+			call: identity
+		},
+		diagnostics: {
+			call: diagnostics
+		},
+		cpufreq: {
+			call: read_cpufreq_state
 		},
 		setMode: {
 			args: { mode: 0 },
@@ -680,6 +1072,19 @@ return {
 		setOamd: {
 			args: { oui: '111111', loid_pad: 'right', equipment_id: '' },
 			call: set_oamd
+		},
+		setIdentity: {
+			args: {
+				vendor_profile: 'auto',
+				vendor_id: '', vendor_name: '', serial_hex: '',
+				equipment_id: '', version: '', loid: '', reg_id: '',
+				mac: '', bosa_vendor: ''
+			},
+			call: set_identity
+		},
+		setCpufreq: {
+			args: { enabled: 0, governor: 'schedutil', min_freq: '', max_freq: '', fixed_freq: '', rate_limit_us: '100000' },
+			call: set_cpufreq
 		}
 	}
 };

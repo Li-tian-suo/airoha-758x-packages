@@ -1,10 +1,16 @@
 {
 	"luci-app-airoha-qos-v2": {
-		"description": "Grant access to the Airoha QoS v2 cockpit",
+		"description": "Grant access to the Airoha QoS v2 multi-tab cockpit, DPI limits, host accounting, audit export, and scheduler",
 		"read": {
 			"ubus": {
 				"luci.airoha-qos-v2": [
-					"overview"
+					"overview",
+					"appCatalog",
+					"qosStats",
+					"hostStatus",
+					"auditEvents",
+					"serviceStatus",
+					"scheduleStatus"
 				]
 			}
 		},
@@ -13,8 +19,18 @@
 				"luci.airoha-qos-v2": [
 					"setDpi",
 					"delDpi",
+					"saveAppRule",
 					"setWrr",
-					"setShaper"
+					"setShaper",
+					"saveGlobal",
+					"saveHost",
+					"delHost",
+					"saveNasConfig",
+					"saveSyslogConfig",
+					"saveSchedule",
+					"delSchedule",
+					"saveAutorate",
+					"serviceAction"
 				]
 			}
 		}

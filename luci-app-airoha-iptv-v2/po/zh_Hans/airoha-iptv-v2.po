@@ -260,3 +260,129 @@ msgstr "不可用"
 
 msgid "xPON DBA and OAM"
 msgstr "xPON DBA 与 OAM"
+
+msgid "Overview & Mode"
+msgstr "概览与模式"
+
+msgid "Unicast Proxy & M3U"
+msgstr "单播代理与 M3U"
+
+msgid "NPU M2U & Groups"
+msgstr "NPU M2U 与组播组"
+
+msgid "Routed (L3 Option 121 + Proxy)"
+msgstr "路由模式（L3 Option 121 + 代理）"
+
+msgid "Bridge (L2 Passthrough + Anti-Flap)"
+msgstr "桥接模式（L2 透传 + 防 MAC 漂移）"
+
+msgid "Single-Wire Fusion (L2 + L3 Hybrid)"
+msgstr "单线复用融合（L2 + L3 混合）"
+
+msgid "Engine & Helper Status"
+msgstr "引擎与辅助组件状态"
+
+msgid "IPTV Mode, VLANs & DHCP Options"
+msgstr "IPTV 模式、VLAN 与 DHCP 选项"
+
+msgid "IPTV mode"
+msgstr "IPTV 模式"
+
+msgid "Uplink L3 interface"
+msgstr "上行 L3 接口"
+
+msgid "Multicast interface"
+msgstr "组播接口"
+
+msgid "Service VLAN ID"
+msgstr "业务 VLAN ID"
+
+msgid "Multicast VLAN ID"
+msgstr "组播 VLAN ID"
+
+msgid "Service bridge port"
+msgstr "业务网桥端口"
+
+msgid "Multicast bridge port"
+msgstr "组播网桥端口"
+
+msgid "Isolated route table ID"
+msgstr "隔离路由表 ID"
+
+msgid "Sync Option 121 to main"
+msgstr "同步 Option 121 至主表"
+
+msgid "Anti-MAC-flap protection"
+msgstr "防 MAC 漂移保护"
+
+msgid "Enabled (Error-1302 guard)"
+msgstr "已启用（Error-1302 防护）"
+
+msgid "Static FDB MAC (optional)"
+msgstr "静态 FDB MAC（可选）"
+
+msgid "omcproxy IGMP proxy"
+msgstr "omcproxy IGMP 代理"
+
+msgid "Enabled (dual-VLAN IGMP proxy)"
+msgstr "已启用（双 VLAN IGMP 代理）"
+
+msgid "DHCP Option 60 (Vendor Class)"
+msgstr "DHCP Option 60（厂商标识）"
+
+msgid "DHCP Option 61 (Client ID)"
+msgstr "DHCP Option 61（客户端 ID）"
+
+msgid "DHCP Option 121 (Classless routes)"
+msgstr "DHCP Option 121（无类静态路由）"
+
+msgid "DHCP Option 249 (MS routes)"
+msgstr "DHCP Option 249（MS 静态路由）"
+
+msgid "Save & apply IPTV mode"
+msgstr "保存并应用 IPTV 模式"
+
+msgid "Active IPTV DHCP Lease & Option 121 Routes"
+msgstr "当前 IPTV DHCP 租约与 Option 121 路由"
+
+msgid "Bridge Port Anti-MAC-Flap State"
+msgstr "网桥端口防 MAC 漂移状态"
+
+msgid "Bridge IGMP Snooping"
+msgstr "网桥 IGMP 侦听"
+
+msgid "Unicast Proxy Engine Selector (4 Engines)"
+msgstr "单播代理引擎选择（4 引擎）"
+
+msgid "Proxy Engine Parameters"
+msgstr "代理引擎参数"
+
+msgid "Live Proxy Telemetry (airoha-iptv-msd)"
+msgstr "实时代理遥测（airoha-iptv-msd）"
+
+msgid "Batch M3U / TXT Playlist Transformer"
+msgstr "批量 M3U / TXT 播放列表转换器"
+
+msgid "Convert M3U / TXT"
+msgstr "转换 M3U / TXT"
+
+msgid "Download .m3u"
+msgstr "下载 .m3u"
+
+msgid "Download .txt"
+msgstr "下载 .txt"
+
+msgid "Publish to router (/playlist.m3u)"
+msgstr "发布到路由器（/playlist.m3u）"
+
+msgid "OpenNPU 0-CPU M2U (Role 6)"
+msgstr "OpenNPU 零 CPU M2U（角色 6）"
+
+msgid "Multicast Group Membership Keeper (airoha-iptv-m2u-joiner)"
+msgstr "组播组成员保持器（airoha-iptv-m2u-joiner）"
+
+msgid "Save & apply group keeper"
+msgstr "保存并应用组播保持器"
+
+msgid "Save & apply proxy"
+msgstr "保存并应用代理"

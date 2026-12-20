@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Airoha IPTV v2 cockpit: hardware 1-to-N multicast (bridge IGMP snooping)
-// and the NPU 0-CPU M2U fusion centre.
+// Airoha IPTV v2 Full Fusion Hub — Overview & Mode tab:
+//   - IPTV mode selector (off / routed / bridge / single_wire)
+//   - VLAN & DHCP Option 60/61/121/249 settings
+//   - Error-1302 bridge anti-MAC-flap protection & static FDB pin
+//   - omcproxy dual-VLAN IGMP proxy orchestration
+//   - Live proxy engine status matrix, DHCP lease, and bridge IGMP snooping table
 
 'use strict';
 'require view';
@@ -20,28 +24,33 @@ var callSetIgmp = rpc.declare({
 	params: ['bridge', 'enabled']
 });
 
-var callSetRole = rpc.declare({
+var callSetFusionConfig = rpc.declare({
 	object: 'luci.airoha-iptv-v2',
-	method: 'setRole',
-	params: ['hart', 'role']
+	method: 'setFusionConfig',
+	params: [
+		'enabled', 'mode',
+		'service_vlan', 'mcast_vlan', 'service_port', 'mcast_port',
+		'iface', 'mcast_iface', 'ip4table',
+		'sync_opt121_main', 'anti_mac_flap', 'static_fdb_mac',
+		'omcproxy_enabled',
+		'dhcp_opt60', 'dhcp_opt61', 'dhcp_opt121', 'dhcp_opt249'
+	]
 });
 
-var callSetMsdConfig = rpc.declare({
-	object: 'luci.airoha-iptv-v2',
-	method: 'setMsdConfig',
-	params: ['enabled', 'mode', 'port', 'iface', 'ring_kb', 'precache_kb', 'fcc_addr']
-});
+var MODE_LABELS = {
+	'off': _('Off'),
+	'routed': _('Routed (L3 Option 121 + Proxy)'),
+	'bridge': _('Bridge (L2 Passthrough + Anti-Flap)'),
+	'single_wire': _('Single-Wire Fusion (L2 + L3 Hybrid)')
+};
 
-var ROLE_LABELS = [
-	_('Off'),
-	_('Supervisor and control'),
-	_('Wi-Fi RX / WED offload'),
-	_('Wi-Fi TX + CoDel'),
-	_('xPON DBA and OAM'),
-	_('Tunnel and IPv6'),
-	_('IPTV M2U / FQ-CoDel'),
-	_('SQM'),
-	_('TR-471 / custom')
+var ENGINE_LIST = [
+	'airoha-iptv-msd',
+	'rtp2httpd',
+	'msd_lite',
+	'udpxy',
+	'omcproxy',
+	'airoha-iptv-m2u-joiner'
 ];
 
 var CSS = [
@@ -77,37 +86,16 @@ var CSS = [
 	'  --ai-accent: #79c0ff;',
 	'  --ai-muted: rgba(200,205,212,0.85);',
 	'}',
-	'.ai-iptv h2, .ai-iptv h3, .ai-iptv h4 {',
-	'  color: inherit !important;',
-	'  background: none !important;',
-	'  border: 0 !important;',
-	'  box-shadow: none !important;',
-	'  text-shadow: none !important;',
-	'  padding: 0 !important;',
-	'  margin: 0 0 8px 0 !important;',
-	'  min-height: 0 !important;',
-	'}',
+	'.ai-iptv h2, .ai-iptv h3, .ai-iptv h4 { color: inherit !important; background: none !important; border: 0 !important; box-shadow: none !important; padding: 0 !important; margin: 0 0 8px 0 !important; }',
 	'.ai-iptv h3.ai-heading { font-size: 1.02em; font-weight: 600; }',
 	'.ai-iptv .ai-section { margin: 0 0 16px 0; }',
-	'.ai-iptv .ai-card {',
-	'  background: var(--ai-card-bg);',
-	'  border: 1px solid var(--ai-card-border);',
-	'  border-radius: 6px;',
-	'  padding: 10px 12px;',
-	'  box-sizing: border-box;',
-	'  min-width: 0;',
-	'}',
+	'.ai-iptv .ai-card { background: var(--ai-card-bg); border: 1px solid var(--ai-card-border); border-radius: 6px; padding: 10px 12px; box-sizing: border-box; min-width: 0; }',
 	'.ai-iptv .ai-summary { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.88em; margin-bottom: 8px; }',
 	'.ai-iptv .ai-summary-item { display: inline-flex; align-items: center; gap: 6px; }',
-	'.ai-iptv .ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }',
-	'.ai-iptv .ai-grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }',
-	'.ai-iptv .ai-kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px 10px; font-variant-numeric: tabular-nums; }',
-	'.ai-iptv .ai-kv-label { font-size: 0.75em; opacity: 0.8; }',
-	'.ai-iptv .ai-kv-value { font-size: 0.98em; font-weight: 600; overflow-wrap: anywhere; }',
-	'.ai-iptv .ai-hart-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }',
-	'.ai-iptv .ai-hart-id { font-size: 1.02em; font-weight: 600; }',
+	'.ai-iptv .ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; }',
+	'.ai-iptv .ai-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 8px 12px; align-items: end; }',
 	'.ai-iptv .ai-metric-label { font-size: 0.78em; opacity: 0.8; margin-bottom: 2px; }',
-	'.ai-iptv .ai-metric-value { font-size: 1.15em; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }',
+	'.ai-iptv .ai-metric-value { font-size: 1.05em; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }',
 	'.ai-iptv .ai-badge { display: inline-block; padding: 0.05em 0.55em; border-radius: 999px; border: 1px solid currentColor; font-size: 0.82em; line-height: 1.5; white-space: nowrap; }',
 	'.ai-iptv .ai-ok { color: var(--ai-ok); }',
 	'.ai-iptv .ai-warn { color: var(--ai-warn); }',
@@ -115,10 +103,10 @@ var CSS = [
 	'.ai-iptv .ai-accent { color: var(--ai-accent); }',
 	'.ai-iptv .ai-muted { color: var(--ai-muted); }',
 	'.ai-iptv .ai-unavailable { color: var(--ai-muted); font-style: italic; font-weight: 400; }',
-	'.ai-iptv .ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }',
-	'.ai-iptv .ai-field { display: flex; flex-direction: column; gap: 3px; min-width: 120px; flex: 0 1 170px; }',
+	'.ai-iptv .ai-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }',
+	'.ai-iptv .ai-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }',
 	'.ai-iptv .ai-field label { font-size: 0.8em; opacity: 0.85; }',
-	'.ai-iptv .ai-input { min-width: 0; max-width: 100%; }',
+	'.ai-iptv .ai-input { width: 100%; min-width: 0; box-sizing: border-box; }',
 	'.ai-iptv .ai-msg { font-size: 0.85em; overflow-wrap: anywhere; }',
 	'.ai-iptv .ai-hint { font-size: 0.82em; opacity: 0.78; margin-top: 6px; }',
 	'.ai-iptv .ai-alert { padding: 10px 12px; border-radius: 6px; border: 1px solid var(--ai-bad); color: var(--ai-bad); margin-bottom: 12px; }',
@@ -127,28 +115,6 @@ var CSS = [
 	'.ai-iptv table.ai-table th, .ai-iptv table.ai-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--ai-card-border); white-space: nowrap; }',
 	'.ai-iptv table.ai-table th { font-size: 0.8em; font-weight: 600; opacity: 0.85; }'
 ].join('\n');
-
-function isNum(v) {
-	return typeof v === 'number' && isFinite(v);
-}
-
-function fmtInt(v) {
-	if (!isNum(v))
-		return null;
-	return String(Math.round(v));
-}
-
-function fmtBytes(v) {
-	if (!isNum(v))
-		return null;
-	var units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-	var i = 0, n = v;
-	while (n >= 1024 && i < units.length - 1) {
-		n = n / 1024;
-		i++;
-	}
-	return (i === 0 ? String(Math.round(n)) : n.toFixed(n >= 100 ? 0 : 1)) + ' ' + units[i];
-}
 
 function fill(node, children) {
 	node.textContent = '';
@@ -176,154 +142,113 @@ function boxErrorText(box) {
 	return _('no data');
 }
 
-function roleLabel(role) {
-	if (role != null && ROLE_LABELS[role])
-		return ROLE_LABELS[role];
-	return null;
-}
-
-function metric(label, value, cls) {
-	return E('div', { 'class': 'ai-card' }, [
-		E('div', { 'class': 'ai-metric-label' }, label),
-		E('div', { 'class': 'ai-metric-value' + (value == null ? ' ai-unavailable' : '') + (cls ? ' ' + cls : '') },
-			value == null ? _('unavailable') : value)
-	]);
+function field(label, input) {
+	return E('div', { 'class': 'ai-field' }, [E('label', {}, label), input]);
 }
 
 return view.extend({
 	render: function() {
-		var prevHb = {};
-		var lastHarts = [];
+		var formLoaded = false;
 
 		var alerts = E('div', {});
-		var summary = E('div', { 'class': 'ai-summary' });
-		var m2uBox = E('div', { 'class': 'ai-grid-cards' });
-		var m2uNote = E('div', { 'class': 'ai-hint' });
-		var roleMsg = E('span', { 'class': 'ai-msg' });
-		var hartsTable = E('div', {});
+		var engineGrid = E('div', { 'class': 'ai-grid' });
+		var leaseSummary = E('div', { 'class': 'ai-summary' });
+		var opt121Box = E('div', {});
+		var guardBox = E('div', {});
 		var bridgesTable = E('div', {});
 		var bridgesMsg = E('span', { 'class': 'ai-msg' });
-		var feCards = E('div', { 'class': 'ai-grid' });
-		var ifcSummary = E('div', { 'class': 'ai-summary' });
-		var ifcTable = E('div', {});
-		var msdSummary = E('div', { 'class': 'ai-summary' });
-		var msdMsg = E('span', { 'class': 'ai-msg' });
-		var msdEnable = E('select', { 'class': 'ai-input cbi-input-select' }, [
-			E('option', { 'value': '0' }, _('Disabled')),
-			E('option', { 'value': '1' }, _('Enabled'))
-		]);
-		var msdPort = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'value': '4088' });
-		var msdIface = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'value': 'iptv' });
-		var msdFcc = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'optional ip:port' });
-		var msdSaveBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-apply' }, _('Apply MSD hub'));
-		var msdLoaded = false;
+		var formMsg = E('span', { 'class': 'ai-msg' });
 
-		var hartSelect = E('select', { 'class': 'ai-input cbi-input-select' });
-		var roleSelect = E('select', { 'class': 'ai-input cbi-input-select' });
-		[0, 6].forEach(function(r) {
-			roleSelect.appendChild(E('option', { 'value': String(r) }, ROLE_LABELS[r]));
-		});
-		var roleBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-apply' }, _('Apply role'));
+		var inMode = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': 'off' }, MODE_LABELS.off),
+			E('option', { 'value': 'routed' }, MODE_LABELS.routed),
+			E('option', { 'value': 'bridge' }, MODE_LABELS.bridge),
+			E('option', { 'value': 'single_wire' }, MODE_LABELS.single_wire)
+		]);
+		var inIface = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'iptv' });
+		var inMcastIface = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'iptv_mcast' });
+		var inSvcVlan = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'e.g. 43' });
+		var inMcastVlan = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'e.g. 45' });
+		var inSvcPort = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'e.g. pon0.43' });
+		var inMcastPort = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'e.g. pon0.45' });
+		var inTable = E('input', { 'type': 'number', 'class': 'ai-input cbi-input-text', 'min': '1', 'max': '252', 'value': '108' });
+		var inSyncMain = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': '1' }, _('Enabled')),
+			E('option', { 'value': '0' }, _('Disabled'))
+		]);
+		var inAntiFlap = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': '1' }, _('Enabled (Error-1302 guard)')),
+			E('option', { 'value': '0' }, _('Disabled'))
+		]);
+		var inStaticFdb = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'aa:bb:cc:dd:ee:ff' });
+		var inOmcproxy = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': '0' }, _('Disabled')),
+			E('option', { 'value': '1' }, _('Enabled (dual-VLAN IGMP proxy)'))
+		]);
+		var inOpt60 = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'e.g. CTCIPTV' });
+		var inOpt61 = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'placeholder': 'optional client ID' });
+		var inOpt121 = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': '1' }, _('Request & install')),
+			E('option', { 'value': '0' }, _('Ignore'))
+		]);
+		var inOpt249 = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': '1' }, _('Request & install')),
+			E('option', { 'value': '0' }, _('Ignore'))
+		]);
+		var saveBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-apply' }, _('Save & apply IPTV mode'));
 
 		function setMsg(node, text, cls) {
 			node.textContent = text || '';
 			node.className = 'ai-msg ' + (cls || 'ai-muted');
 		}
 
-		function field(label, input) {
-			return E('div', { 'class': 'ai-field' }, [E('label', {}, label), input]);
-		}
-
-		function kv(label, valueNode) {
-			return E('div', {}, [
-				E('div', { 'class': 'ai-kv-label' }, label),
-				valueNode
-			]);
-		}
-
-		function valueDiv(v, cls) {
-			if (v == null)
-				return E('div', { 'class': 'ai-kv-value ai-unavailable' }, _('unavailable'));
-			return E('div', { 'class': 'ai-kv-value' + (cls ? ' ' + cls : '') }, v);
-		}
-
-		function isM2u(rec) {
-			if (rec.role === 6)
-				return true;
-			return typeof rec.app === 'string' && /m2u/i.test(rec.app);
-		}
-
-		function renderM2u(rec) {
-			var role = roleLabel(rec.role);
-			var hb = isNum(rec.heartbeat) ? rec.heartbeat : null;
-			var delta = null;
-
-			if (hb != null) {
-				if (prevHb[rec.hart] != null)
-					delta = hb - prevHb[rec.hart];
-				prevHb[rec.hart] = hb;
-			}
-			else {
-				prevHb[rec.hart] = null;
-			}
-
-			var onlineDiv = typeof rec.online === 'boolean'
-				? E('div', { 'class': 'ai-kv-value' }, [badge(rec.online ? _('online') : _('offline'), rec.online ? 'ai-ok' : 'ai-bad')])
-				: valueDiv(null);
-			var clockDiv = typeof rec.clock_on === 'boolean'
-				? E('div', { 'class': 'ai-kv-value' }, [badge(rec.clock_on ? _('clock on') : _('clock off'), rec.clock_on ? 'ai-ok' : 'ai-muted')])
-				: valueDiv(null);
-
-			return E('div', { 'class': 'ai-card' }, [
-				E('div', { 'class': 'ai-hart-head' }, [
-					E('span', { 'class': 'ai-hart-id' }, _('Hart') + ' ' + rec.hart),
-					badge(role != null ? role : _('unavailable'), role != null ? 'ai-accent' : 'ai-muted')
-				]),
-				E('div', { 'class': 'ai-kv' }, [
-					kv(_('Online'), onlineDiv),
-					kv(_('Clock'), clockDiv),
-					kv(_('Heartbeat'), valueDiv(hb != null ? fmtInt(hb) : null)),
-					kv(_('Heartbeat delta'), delta != null ? valueDiv((delta > 0 ? '+' : '') + fmtInt(delta)) : valueDiv(null)),
-					kv(_('Faults'), valueDiv(isNum(rec.faults) ? fmtInt(rec.faults) : null, (isNum(rec.faults) && rec.faults > 0) ? 'ai-bad' : null)),
-					kv(_('Mailbox timeouts'), valueDiv(isNum(rec.mailbox_timeouts) ? fmtInt(rec.mailbox_timeouts) : null, (isNum(rec.mailbox_timeouts) && rec.mailbox_timeouts > 0) ? 'ai-bad' : null)),
-					kv(_('Application'), valueDiv(rec.app != null ? rec.app : null)),
-					kv(_('Application state'), valueDiv(rec.app_state != null ? rec.app_state : null))
-				])
-			]);
-		}
-
-		function renderHarts(recs) {
-			if (!recs || recs.length === 0) {
-				fill(hartsTable, [E('div', { 'class': 'ai-hint' }, _('No hart records were reported.'))]);
-				return;
-			}
-
-			var thead = E('thead', {}, E('tr', {}, [
-				E('th', {}, _('Hart')),
-				E('th', {}, _('Role')),
-				E('th', {}, _('Online')),
-				E('th', {}, _('Clock')),
-				E('th', {}, _('Heartbeat')),
-				E('th', {}, _('Faults')),
-				E('th', {}, _('Application'))
-			]));
-
-			var tbody = E('tbody', {});
-			for (var i = 0; i < recs.length; i++) {
-				var rec = recs[i];
-				var role = roleLabel(rec.role);
-				tbody.appendChild(E('tr', {}, [
-					E('td', {}, String(rec.hart)),
-					E('td', {}, role != null ? role : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-					E('td', {}, typeof rec.online === 'boolean' ? badge(rec.online ? _('online') : _('offline'), rec.online ? 'ai-ok' : 'ai-bad') : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-					E('td', {}, typeof rec.clock_on === 'boolean' ? badge(rec.clock_on ? _('clock on') : _('clock off'), rec.clock_on ? 'ai-ok' : 'ai-muted') : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-					E('td', {}, isNum(rec.heartbeat) ? fmtInt(rec.heartbeat) : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-					E('td', {}, isNum(rec.faults) ? fmtInt(rec.faults) : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-					E('td', {}, rec.app != null ? rec.app : E('span', { 'class': 'ai-unavailable' }, _('unavailable')))
+		function renderEngines(engines, activeEngine) {
+			var cards = [];
+			for (var i = 0; i < ENGINE_LIST.length; i++) {
+				var name = ENGINE_LIST[i];
+				var st = (engines && engines[name]) ? engines[name] : {};
+				var label = st.running ? _('running') : (st.installed ? _('installed') : _('missing'));
+				var cls = st.running ? 'ai-ok' : (st.installed ? 'ai-accent' : 'ai-muted');
+				cards.push(E('div', { 'class': 'ai-card' }, [
+					E('div', { 'class': 'ai-metric-label' }, name + (name === activeEngine ? ' ★' : '')),
+					E('div', { 'class': 'ai-metric-value' }, [badge(label, cls)])
 				]));
 			}
+			fill(engineGrid, cards);
+		}
 
-			fill(hartsTable, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [thead, tbody]))]);
+		function renderGuard(guard) {
+			var rows = [];
+			['service_port', 'mcast_port'].forEach(function(key) {
+				var g = guard && guard[key];
+				if (!g)
+					return;
+				rows.push(E('tr', {}, [
+					E('td', {}, g.port),
+					E('td', {}, key === 'service_port' ? _('Service port') : _('Multicast port')),
+					E('td', {}, g.learning === '0' ? badge(_('off'), 'ai-ok') : (g.learning === '1' ? badge(_('on'), 'ai-warn') : _('unavailable'))),
+					E('td', {}, g.isolated === '1' ? badge(_('on'), 'ai-ok') : (g.isolated === '0' ? badge(_('off'), 'ai-muted') : _('unavailable'))),
+					E('td', {}, g.unicast_flood ?? _('unavailable')),
+					E('td', {}, g.broadcast_flood ?? _('unavailable')),
+					E('td', {}, g.multicast_router ?? _('unavailable'))
+				]));
+			});
+			if (rows.length === 0) {
+				fill(guardBox, [E('div', { 'class': 'ai-hint' }, _('No active bridge port guard sysfs nodes detected yet. Configure service/multicast ports in Bridge or Single-Wire mode.'))]);
+				return;
+			}
+			fill(guardBox, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [
+				E('thead', {}, E('tr', {}, [
+					E('th', {}, _('Port')),
+					E('th', {}, _('Role')),
+					E('th', {}, _('Learning')),
+					E('th', {}, _('Isolated')),
+					E('th', {}, _('Unicast flood')),
+					E('th', {}, _('Bcast flood')),
+					E('th', {}, _('MCast router'))
+				])),
+				E('tbody', {}, rows)
+			]))]);
 		}
 
 		function renderBridges(box) {
@@ -331,51 +256,31 @@ return view.extend({
 				fill(bridgesTable, [E('div', { 'class': 'ai-hint ai-bad' }, _('Bridge configuration is unavailable') + ': ' + boxErrorText(box))]);
 				return;
 			}
-
 			var list = box.data || [];
 			if (list.length === 0) {
 				fill(bridgesTable, [E('div', { 'class': 'ai-hint' }, _('No bridge device is configured in /etc/config/network.'))]);
 				return;
 			}
-
-			var thead = E('thead', {}, E('tr', {}, [
-				E('th', {}, _('Bridge')),
-				E('th', {}, _('Type')),
-				E('th', {}, _('Ports')),
-				E('th', {}, _('IGMP snooping')),
-				E('th', {}, _('Action'))
-			]));
-
 			var tbody = E('tbody', {});
 			for (var i = 0; i < list.length; i++) {
 				(function(b) {
 					var on = b.igmp_snooping === '1';
-					var off = b.igmp_snooping === '0';
-					var stateNode;
-					if (on)
-						stateNode = badge(_('enabled'), 'ai-ok');
-					else if (off)
-						stateNode = badge(_('disabled'), 'ai-muted');
-					else if (b.igmp_snooping == null)
-						stateNode = badge(_('default'), 'ai-muted');
-					else
-						stateNode = E('span', {}, b.igmp_snooping);
-
+					var isLan = (b.name === 'br-lan' || b.section === 'lan');
 					var btn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-apply' },
 						on ? _('Disable snooping') : _('Enable snooping'));
 					btn.addEventListener('click', function() {
 						var target = on ? 0 : 1;
-						if (!confirm(_('Change IGMP snooping on bridge %s?').format(b.name)))
+						var warn = (isLan && target === 1)
+							? _('Enabling IGMP snooping on %s may disrupt mDNS/HomeKit. Continue?').format(b.name)
+							: _('Change IGMP snooping on bridge %s?').format(b.name);
+						if (!confirm(warn))
 							return;
 						btn.disabled = true;
 						setMsg(bridgesMsg, _('Applying…'), 'ai-muted');
 						callSafe(function() { return callSetIgmp(b.name, target); }).then(function(res) {
 							btn.disabled = false;
 							if (res && res.ok) {
-								if (res.warning)
-									setMsg(bridgesMsg, _('IGMP snooping updated, but the network reload reported a warning') + ': ' + res.warning, 'ai-warn');
-								else
-									setMsg(bridgesMsg, _('IGMP snooping updated'), 'ai-ok');
+								setMsg(bridgesMsg, res.warning ? (_('IGMP snooping updated, warning') + ': ' + res.warning) : _('IGMP snooping updated'), res.warning ? 'ai-warn' : 'ai-ok');
 								refresh();
 							}
 							else {
@@ -383,281 +288,126 @@ return view.extend({
 							}
 						});
 					});
-
 					tbody.appendChild(E('tr', {}, [
-						E('td', {}, b.name),
+						E('td', {}, b.name + (isLan ? ' ' : '')),
 						E('td', {}, b.kind === 'device' ? _('bridge device') : _('bridge interface')),
 						E('td', {}, b.ports && b.ports.length ? b.ports.join(' ') : E('span', { 'class': 'ai-unavailable' }, _('unavailable'))),
-						E('td', {}, stateNode),
+						E('td', {}, on ? badge(_('enabled'), isLan ? 'ai-warn' : 'ai-ok') : badge(_('disabled'), 'ai-muted')),
 						E('td', {}, btn)
 					]));
 				})(list[i]);
 			}
-
-			fill(bridgesTable, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [thead, tbody]))]);
-		}
-
-		function renderFe(box) {
-			if (!box || !box.ok) {
-				fill(feCards, [metric(_('P2 IQ count'), null), metric(_('Total IQ count'), null), metric(_('GDMA2 RX good'), null), metric(_('GDMA2 RX dropped'), null), metric(_('QDMA0 free descriptors'), null), metric(_('QDMA1 free descriptors'), null)]);
-				return;
-			}
-
-			var d = box.data;
-			fill(feCards, [
-				metric(_('P2 IQ count'), fmtInt(d.p2_iq_pcnt)),
-				metric(_('Total IQ count'), fmtInt(d.total_iq_pcnt)),
-				metric(_('GDMA2 RX good'), fmtInt(d.gdma2_rx_ok)),
-				metric(_('GDMA2 RX dropped'), fmtInt(d.gdma2_rx_drop), (isNum(d.gdma2_rx_drop) && d.gdma2_rx_drop > 0) ? 'ai-bad' : null),
-				metric(_('QDMA0 free descriptors'), fmtInt(d.qdma0_free_dscp)),
-				metric(_('QDMA1 free descriptors'), fmtInt(d.qdma1_free_dscp))
-			]);
-		}
-
-		function renderIfc(box) {
-			if (!box || !box.ok) {
-				fill(ifcSummary, []);
-				fill(ifcTable, [E('div', { 'class': 'ai-hint ai-bad' }, _('IFC classifier counters are unavailable') + ': ' + boxErrorText(box))]);
-				return;
-			}
-
-			var list = box.data || [];
-			var totalHits = 0, active = 0, top = [];
-
-			for (var i = 0; i < list.length; i++) {
-				var r = list[i];
-				if (isNum(r.hits)) {
-					totalHits += r.hits;
-					if (r.hits > 0)
-						top.push(r);
-				}
-				if ((isNum(r.hits) && r.hits > 0) || r.active === true)
-					active++;
-			}
-
-			top.sort(function(a, b) {
-				return (isNum(b.hits) ? b.hits : 0) - (isNum(a.hits) ? a.hits : 0);
-			});
-
-			fill(ifcSummary, [
-				E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Active slots') + ':'), E('span', {}, String(active))]),
-				E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Total hits') + ':'), E('span', {}, isNum(totalHits) ? String(totalHits) : _('unavailable'))])
-			]);
-
-			if (top.length === 0) {
-				fill(ifcTable, [E('div', { 'class': 'ai-hint' }, _('No active IFC classifier slots were reported.'))]);
-				return;
-			}
-
-			var thead = E('thead', {}, E('tr', {}, [
-				E('th', {}, _('Slot')),
-				E('th', {}, _('Hits')),
-				E('th', {}, _('Packets')),
-				E('th', {}, _('Bytes'))
-			]));
-
-			var tbody = E('tbody', {});
-			for (var j = 0; j < top.length && j < 8; j++) {
-				var t = top[j];
-				tbody.appendChild(E('tr', {}, [
-					E('td', {}, String(t.slot)),
-					E('td', {}, isNum(t.hits) ? String(t.hits) : _('unavailable')),
-					E('td', {}, isNum(t.packets) ? String(t.packets) : _('unavailable')),
-					E('td', {}, isNum(t.bytes) ? fmtBytes(t.bytes) : _('unavailable'))
-				]));
-			}
-
-			fill(ifcTable, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [thead, tbody]))]);
+			fill(bridgesTable, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [
+				E('thead', {}, E('tr', {}, [
+					E('th', {}, _('Bridge')),
+					E('th', {}, _('Type')),
+					E('th', {}, _('Ports')),
+					E('th', {}, _('IGMP snooping')),
+					E('th', {}, _('Action'))
+				])),
+				tbody
+			]))]);
 		}
 
 		function applyOverview(res) {
-			if (!res) {
-				fill(alerts, [E('div', { 'class': 'ai-alert' }, _('The Airoha control backend did not answer.'))]);
-				fill(summary, []);
+			if (!res || res.__rpcError) {
+				fill(alerts, [E('div', { 'class': 'ai-alert' }, _('RPC request failed') + ': ' + boxErrorText(res))]);
 				return;
 			}
-
-			if (res.__rpcError) {
-				fill(alerts, [E('div', { 'class': 'ai-alert' }, _('RPC request failed') + (res.__rpcError ? ': ' + res.__rpcError : ''))]);
-				return;
-			}
-
-			if (!res.cli) {
-				fill(alerts, [E('div', { 'class': 'ai-alert' },
-					_('The SoC control CLI (airoha-soc-ctl) is not installed. NPU and forwarding-engine telemetry is unavailable.'))]);
-			}
-			else {
-				fill(alerts, []);
-			}
-
-			var items = [];
-			var caps = (res.caps && res.caps.ok) ? res.caps.data : null;
-			if (caps) {
-				items.push(E('span', { 'class': 'ai-summary-item' }, [
-					E('span', { 'class': 'ai-muted' }, _('Chip family') + ':'),
-					E('span', {}, caps.chip != null ? String(caps.chip) : _('unavailable'))
-				]));
-				items.push(E('span', { 'class': 'ai-summary-item' }, [
-					E('span', { 'class': 'ai-muted' }, _('NPU harts') + ':'),
-					E('span', {}, caps.harts != null ? String(caps.harts) : _('unavailable'))
-				]));
-			}
-			else if (res.cli) {
-				items.push(E('span', { 'class': 'ai-unavailable' }, _('Capability information is unavailable') + ': ' + boxErrorText(res.caps)));
-			}
-			fill(summary, items);
-
-			renderBridges(res.bridges);
-
-			var harts = (res.harts && res.harts.ok && res.harts.data) ? res.harts.data : null;
-			if (res.has_npu === false) {
-				roleBtn.disabled = true;
-				fill(m2uBox, []);
-				m2uNote.textContent = _('This board operates in PPE standalone mode without NPU harts; hardware IGMP snooping and the IPTV MSD/FCC/RTSP hub below handle multicast delivery.');
-				m2uNote.className = 'ai-hint';
-				fill(hartsTable, []);
-			}
-			else if (res.cli && (!res.harts || !res.harts.ok)) {
-				fill(m2uBox, []);
-				fill(m2uNote, [E('span', { 'class': 'ai-bad' }, _('NPU status is unavailable') + ': ' + boxErrorText(res.harts))]);
-				fill(hartsTable, []);
-			}
-			else if (harts) {
-				lastHarts = harts;
-
-				var m2u = [];
-				for (var i = 0; i < harts.length; i++)
-					if (isM2u(harts[i]))
-						m2u.push(harts[i]);
-
-				if (m2u.length === 0) {
-					fill(m2uBox, []);
-					m2uNote.textContent = _('No NPU hart currently has the IPTV M2U role assigned.');
-					m2uNote.className = 'ai-hint';
-				}
-				else {
-					var cards = [];
-					for (var j = 0; j < m2u.length; j++)
-						cards.push(renderM2u(m2u[j]));
-					fill(m2uBox, cards);
-					m2uNote.textContent = _('Heartbeat delta is computed from successive polls; a stalled heartbeat on an M2U hart indicates a wedged multicast engine.');
-					m2uNote.className = 'ai-hint';
-				}
-
-				renderHarts(harts);
-
-				var sel = hartSelect.value;
-				var ids = [];
-				for (var k = 0; k < harts.length; k++)
-					ids.push(String(harts[k].hart));
-
-				if (sel === '') {
-					hartSelect.textContent = '';
-					for (var m = 0; m < harts.length; m++)
-						hartSelect.appendChild(E('option', { 'value': String(harts[m].hart) }, String(harts[m].hart)));
-				}
-			}
-
-			if (res.cli)
-				renderFe(res.fe);
-			else
-				renderFe(null);
-
-			if (res.cli)
-				renderIfc(res.ifc);
-			else
-				renderIfc(null);
+			fill(alerts, []);
 
 			var msd = res.msd || {};
+			var g = msd.global || {};
+			var up = msd.uplink || {};
 			var mc = msd.config || {};
-			if (!msdLoaded && mc.port != null) {
-				msdEnable.value = mc.enabled ? '1' : '0';
-				msdPort.value = String(mc.port || 4088);
-				msdIface.value = mc.iface || 'iptv';
-				msdFcc.value = mc.fcc_addr || '';
-				msdLoaded = true;
-			}
-			var mItems = [
-				E('span', { 'class': 'ai-summary-item' }, [
-					E('span', { 'class': 'ai-muted' }, _('MSD hub') + ':'),
-					E('span', { 'class': mc.enabled ? 'ai-ok' : 'ai-muted' },
-						mc.enabled ? _('Enabled') : _('Disabled'))
-				]),
-				E('span', { 'class': 'ai-summary-item' }, [
-					E('span', { 'class': 'ai-muted' }, _('Listen port') + ':'),
-					E('span', {}, String(mc.port || 4088))
-				])
-			];
-			if (msd.runtime) {
-				mItems.push(E('span', { 'class': 'ai-summary-item' }, [
-					E('span', { 'class': 'ai-muted' }, _('Active streams / clients') + ':'),
-					E('span', {}, String(msd.runtime.streams ?? 0) + ' / ' + String(msd.runtime.clients ?? 0))
-				]));
-			}
-			if (msd.lease && msd.lease.ip) {
-				mItems.push(E('span', { 'class': 'ai-summary-item' }, [
-					E('span', { 'class': 'ai-muted' }, _('IPTV DHCP lease (table ' + (msd.lease.table || '108') + ')') + ':'),
-					E('span', {}, msd.lease.ip + (msd.lease.router ? (' via ' + msd.lease.router) : ''))
-				]));
-			}
-			fill(msdSummary, mItems);
-		}
 
-		function findHart(hart) {
-			for (var i = 0; i < lastHarts.length; i++)
-				if (lastHarts[i].hart === hart)
-					return lastHarts[i];
-			return null;
+			if (!formLoaded) {
+				inMode.value = g.mode || 'off';
+				inIface.value = up.iface || 'iptv';
+				inMcastIface.value = up.mcast_iface || 'iptv_mcast';
+				inSvcVlan.value = g.service_vlan || '';
+				inMcastVlan.value = g.mcast_vlan || '';
+				inSvcPort.value = g.service_port || '';
+				inMcastPort.value = g.mcast_port || '';
+				inTable.value = String(up.ip4table != null ? up.ip4table : 108);
+				inSyncMain.value = up.sync_opt121_main === false ? '0' : '1';
+				inAntiFlap.value = up.anti_mac_flap === false ? '0' : '1';
+				inStaticFdb.value = up.static_fdb_mac || '';
+				inOmcproxy.value = up.omcproxy_enabled ? '1' : '0';
+				inOpt60.value = up.dhcp_opt60 || '';
+				inOpt61.value = up.dhcp_opt61 || '';
+				inOpt121.value = up.dhcp_opt121 === false ? '0' : '1';
+				inOpt249.value = up.dhcp_opt249 === false ? '0' : '1';
+				formLoaded = true;
+			}
+
+			renderEngines(res.engines, mc.engine || 'airoha-iptv-msd');
+			renderGuard(res.bridge_guard);
+			renderBridges(res.bridges);
+
+			var lease = msd.lease;
+			var lItems = [];
+			if (lease && lease.ip) {
+				lItems.push(E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Lease IP') + ':'), E('span', {}, lease.ip)]));
+				if (lease.router)
+					lItems.push(E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Gateway') + ':'), E('span', {}, lease.router)]));
+				lItems.push(E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Table') + ':'), E('span', {}, lease.table || '108')]));
+				lItems.push(E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Option 121 routes') + ':'), E('span', {}, String(lease.opt121_count || (msd.opt121 ? msd.opt121.length : 0)))]));
+			}
+			else {
+				lItems.push(E('span', { 'class': 'ai-muted' }, _('No active IPTV DHCP lease recorded in /var/run/airoha-iptv-v2/lease.env.')));
+			}
+			fill(leaseSummary, lItems);
+
+			var routes = msd.opt121 || [];
+			if (routes.length > 0) {
+				var rRows = routes.map(function(r) {
+					return E('tr', {}, [E('td', {}, r.dest), E('td', {}, r.gw)]);
+				});
+				fill(opt121Box, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [
+					E('thead', {}, E('tr', {}, [E('th', {}, _('Destination CIDR')), E('th', {}, _('Gateway'))])),
+					E('tbody', {}, rRows)
+				]))]);
+			}
+			else {
+				fill(opt121Box, []);
+			}
 		}
 
 		function refresh() {
-			return callSafe(callOverview).then(function(res) {
-				applyOverview(res);
-			});
+			return callSafe(callOverview).then(applyOverview);
 		}
 
-		roleBtn.addEventListener('click', function() {
-			var hart = parseInt(hartSelect.value, 10);
-			var role = parseInt(roleSelect.value, 10);
-			if (!(hart >= 0 && hart <= 7) || !(role >= 0 && role <= 8)) {
-				setMsg(roleMsg, _('Select a valid hart and role first.'), 'ai-bad');
-				return;
-			}
-			if (!confirm(_('Set Hart %d to role "%s"?').format(hart, ROLE_LABELS[role])))
-				return;
-			setMsg(roleMsg, _('Applying…'), 'ai-muted');
-			roleBtn.disabled = true;
-			callSafe(function() { return callSetRole(hart, role); }).then(function(res) {
-				roleBtn.disabled = false;
-				if (res && res.ok) {
-					setMsg(roleMsg, _('Role applied'), 'ai-ok');
-					refresh();
-				}
-				else {
-					setMsg(roleMsg, _('Role change failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
-				}
-			});
-		});
-
-		msdSaveBtn.addEventListener('click', function() {
-			var en = parseInt(msdEnable.value, 10);
-			var port = parseInt(msdPort.value.trim(), 10);
-			var iface = msdIface.value.trim() || 'iptv';
-			var fcc = msdFcc.value.trim();
-
-			setMsg(msdMsg, _('Applying…'), 'ai-muted');
-			msdSaveBtn.disabled = true;
+		saveBtn.addEventListener('click', function() {
+			var mode = inMode.value;
+			var tbl = parseInt(inTable.value, 10);
+			saveBtn.disabled = true;
+			setMsg(formMsg, _('Applying…'), 'ai-muted');
 			callSafe(function() {
-				return callSetMsdConfig(en, en ? 'msd' : 'off', isNaN(port) ? 4088 : port, iface, 1024, 256, fcc);
+				return callSetFusionConfig(
+					mode === 'off' ? 0 : 1, mode,
+					inSvcVlan.value.trim(), inMcastVlan.value.trim(),
+					inSvcPort.value.trim(), inMcastPort.value.trim(),
+					inIface.value.trim() || 'iptv', inMcastIface.value.trim(),
+					isNaN(tbl) ? 108 : tbl,
+					parseInt(inSyncMain.value, 10),
+					parseInt(inAntiFlap.value, 10),
+					inStaticFdb.value.trim(),
+					parseInt(inOmcproxy.value, 10),
+					inOpt60.value.trim(),
+					inOpt61.value.trim(),
+					parseInt(inOpt121.value, 10),
+					parseInt(inOpt249.value, 10)
+				);
 			}).then(function(res) {
-				msdSaveBtn.disabled = false;
+				saveBtn.disabled = false;
 				if (res && res.ok) {
-					setMsg(msdMsg, _('MSD settings applied'), 'ai-ok');
-					msdLoaded = false;
+					setMsg(formMsg, _('IPTV mode saved and applied'), 'ai-ok');
+					formLoaded = false;
 					refresh();
 				}
 				else {
-					setMsg(msdMsg, _('Saving MSD settings failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
+					setMsg(formMsg, _('Saving failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
 				}
 			});
 		});
@@ -665,70 +415,52 @@ return view.extend({
 		var content = E('div', { 'class': 'ai-iptv' }, [
 			E('style', {}, CSS),
 			alerts,
+			E('div', { 'class': 'ai-section' }, [
+				E('h3', { 'class': 'ai-heading' }, _('Engine & Helper Status')),
+				engineGrid
+			]),
 			E('div', { 'class': 'ai-section ai-card' }, [
-				E('h3', { 'class': 'ai-heading' }, _('NPU 0-CPU M2U fusion centre')),
-				summary,
-				m2uBox,
-				m2uNote,
-				E('div', { 'class': 'ai-row' }, [
-					field(_('Hart'), hartSelect),
-					field(_('Role'), roleSelect),
-					E('div', { 'class': 'ai-field' }, [
-						E('label', {}, ' '),
-						roleBtn
-					]),
-					roleMsg
+				E('h3', { 'class': 'ai-heading' }, _('IPTV Mode, VLANs & DHCP Options')),
+				E('div', { 'class': 'ai-form-grid' }, [
+					field(_('IPTV mode'), inMode),
+					field(_('Uplink L3 interface'), inIface),
+					field(_('Multicast interface'), inMcastIface),
+					field(_('Service VLAN ID'), inSvcVlan),
+					field(_('Multicast VLAN ID'), inMcastVlan),
+					field(_('Service bridge port'), inSvcPort),
+					field(_('Multicast bridge port'), inMcastPort),
+					field(_('Isolated route table ID'), inTable),
+					field(_('Sync Option 121 to main'), inSyncMain),
+					field(_('Anti-MAC-flap protection'), inAntiFlap),
+					field(_('Static FDB MAC (optional)'), inStaticFdb),
+					field(_('omcproxy IGMP proxy'), inOmcproxy),
+					field(_('DHCP Option 60 (Vendor Class)'), inOpt60),
+					field(_('DHCP Option 61 (Client ID)'), inOpt61),
+					field(_('DHCP Option 121 (Classless routes)'), inOpt121),
+					field(_('DHCP Option 249 (MS routes)'), inOpt249)
 				]),
-				E('div', { 'class': 'ai-hint' }, _('The M2U engine replicates one multicast stream to many subscribers on the NPU with zero ARM CPU involvement. Assign the IPTV M2U / FQ-CoDel role to an online hart to activate it, or set the role to Off to release the hart.'))
+				E('div', { 'class': 'ai-row' }, [saveBtn, formMsg]),
+				E('div', { 'class': 'ai-hint' }, _('Bridge & Single-Wire modes apply Error-1302 anti-MAC-flap protection (learning off + isolated on on multicast port, optional static FDB on service port) while keeping br-lan igmp_snooping=0 so mDNS/HomeKit stays intact.'))
 			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('NPU harts')),
-				E('div', { 'class': 'ai-card' }, hartsTable)
+			E('div', { 'class': 'ai-section ai-card' }, [
+				E('h3', { 'class': 'ai-heading' }, _('Active IPTV DHCP Lease & Option 121 Routes')),
+				leaseSummary,
+				opt121Box
 			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('IPTV Multicast Hub (MSD / FCC / RTSP & Option 121)')),
-				E('div', { 'class': 'ai-card' }, [
-					msdSummary,
-					E('div', { 'class': 'ai-row', 'style': 'margin-top: 8px' }, [
-						field(_('Status'), msdEnable),
-						field(_('HTTP Port'), msdPort),
-						field(_('Uplink Interface'), msdIface),
-						field(_('Default FCC (ip:port)'), msdFcc),
-						E('div', { 'class': 'ai-field' }, [
-							E('label', {}, ' '),
-							msdSaveBtn
-						]),
-						msdMsg
-					]),
-					E('div', { 'class': 'ai-hint' }, _('Runs airoha-iptv-msd (MPEG-TS ring buffer + FCC fast channel switching + RTSP) and keeps Telecom/Unicom DHCP Option 121 static routes isolated in table 108.'))
-				])
+			E('div', { 'class': 'ai-section ai-card' }, [
+				E('h3', { 'class': 'ai-heading' }, _('Bridge Port Anti-MAC-Flap State')),
+				guardBox
 			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Hardware 1-to-N multicast')),
-				E('div', { 'class': 'ai-card' }, [
-					bridgesTable,
-					E('div', { 'class': 'ai-row' }, [bridgesMsg]),
-					E('div', { 'class': 'ai-hint' }, _('IGMP snooping on the LAN bridge decides which ports receive each multicast group. The forwarding plane replicates 1-to-N traffic in hardware through the multicast force port and the NPU M2U engine.'))
-				])
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('Forwarding engine health')),
-				feCards,
-				E('div', { 'class': 'ai-hint' }, _('Shared datapath health for hardware multicast offload: PSE IQ occupancy, GDMA2 RX counters and QDMA free descriptors.'))
-			]),
-			E('div', { 'class': 'ai-section' }, [
-				E('h3', { 'class': 'ai-heading' }, _('IFC classifier activity')),
-				E('div', { 'class': 'ai-card' }, [
-					ifcSummary,
-					ifcTable,
-					E('div', { 'class': 'ai-hint' }, _('Top active slots of the 64-entry IFC classifier, shared with multicast classification.'))
-				])
+			E('div', { 'class': 'ai-section ai-card' }, [
+				E('h3', { 'class': 'ai-heading' }, _('Bridge IGMP Snooping')),
+				bridgesTable,
+				E('div', { 'class': 'ai-row' }, [bridgesMsg]),
+				E('div', { 'class': 'ai-hint' }, _('Keep br-lan IGMP snooping disabled (0) for mDNS/HomeKit discovery. Enable snooping only on dedicated IPTV bridges (e.g. br-iptv).'))
 			])
 		]);
 
 		refresh();
 		poll.add(refresh, 5);
-
 		return content;
 	},
 

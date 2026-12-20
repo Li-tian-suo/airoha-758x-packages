@@ -38,6 +38,12 @@ var callSetShaper = rpc.declare({
 	params: ['channel', 'queue', 'rate']
 });
 
+var callSaveGlobal = rpc.declare({
+	object: 'luci.airoha-qos-v2',
+	method: 'saveGlobal',
+	params: ['enabled', 'dpi_gate', 'nft_dscp', 'nft_ratelimit']
+});
+
 var CSS = [
 	'.ai-qos {',
 	'  --ai-card-bg: rgba(127,127,127,0.08);',
@@ -133,6 +139,11 @@ var CSS = [
 	'.ai-qos .ai-table-wrap { overflow-x: auto; }',
 	'.ai-qos table.ai-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }',
 	'.ai-qos table.ai-table th, .ai-qos table.ai-table td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--ai-card-border); white-space: nowrap; }',
+	'.ai-qos .ai-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }',
+	'.ai-qos .ai-stat { background: var(--ai-card-bg); border: 1px solid var(--ai-card-border); border-radius: 6px; padding: 8px 10px; }',
+	'.ai-qos .ai-stat-label { font-size: 0.78em; color: var(--ai-muted); }',
+	'.ai-qos .ai-stat-val { font-size: 0.96em; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }',
+	'.ai-qos .ai-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.88em; cursor: pointer; }',
 	'.ai-qos table.ai-table th { font-size: 0.8em; font-weight: 600; opacity: 0.85; }',
 	'@media (max-width: 640px) {',
 	'  .ai-qos .ai-slot-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }',
@@ -210,6 +221,14 @@ return view.extend({
 		var lastQdma = null;
 
 		var alerts = E('div', {});
+		var statusStrip = E('div', { 'class': 'ai-strip' });
+		var chkEnabled = E('input', { 'type': 'checkbox' });
+		var chkGate = E('input', { 'type': 'checkbox' });
+		var chkDscp = E('input', { 'type': 'checkbox' });
+		var chkRate = E('input', { 'type': 'checkbox' });
+		var globalBtn = E('button', { 'type': 'button', 'class': 'btn cbi-button cbi-button-apply' }, _('Save toggles'));
+		var globalMsg = E('span', { 'class': 'ai-msg' });
+		var shaperSummary = E('div', { 'class': 'ai-hint' });
 		var ifcSummary = E('div', { 'class': 'ai-summary' });
 		var ifcGrid = E('div', { 'class': 'ai-slot-grid' });
 		var ifcMsg = E('div', { 'class': 'ai-hint' });
@@ -281,8 +300,58 @@ return view.extend({
 			);
 		}
 
-		function renderIfc(box) {
+		function renderIfcFromProc(qs) {
+			if (!qs || !qs.ok || !qs.ifc_slots || !qs.ifc_slots.length)
+				return false;
+			var list = qs.ifc_slots;
+			var totalPkts = 0, totalBytes = 0, active = 0, maxPkts = 0;
+			var bySlot = {};
+			for (var i = 0; i < list.length; i++) {
+				var r = list[i];
+				bySlot[r.slot] = r;
+				if (isNum(r.packets)) {
+					totalPkts += r.packets;
+					if (r.packets > maxPkts) maxPkts = r.packets;
+				}
+				if (isNum(r.bytes)) totalBytes += r.bytes;
+				if (r.used === true || (isNum(r.packets) && r.packets > 0))
+					active++;
+			}
+			fill(ifcSummary, [
+				E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Source') + ':'), E('span', {}, '/proc/net/airoha_qos_stats')]),
+				E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Active slots') + ':'), E('span', {}, String(active))]),
+				E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Total packets') + ':'), E('span', {}, fmtCompact(totalPkts))]),
+				E('span', { 'class': 'ai-summary-item' }, [E('span', { 'class': 'ai-muted' }, _('Total bytes') + ':'), E('span', {}, fmtBytes(totalBytes))])
+			]);
+			var cells = [];
+			for (var slot = 0; slot < 64; slot++) {
+				var rec = bySlot[slot];
+				var pkts = rec && isNum(rec.packets) ? rec.packets : null;
+				var bytes = rec && isNum(rec.bytes) ? rec.bytes : null;
+				var title = _('Slot %d · hits %s · packets %s · bytes %s').format(
+					slot,
+					pkts != null ? String(pkts) : _('unavailable'),
+					pkts != null ? String(pkts) : _('unavailable'),
+					bytes != null ? String(bytes) : _('unavailable')
+				);
+				var cls = 'ai-cell ' + heatClass(pkts, maxPkts) + (slot < 8 ? ' ai-vip' : '');
+				cells.push(E('div', { 'class': cls, 'title': title }, [
+					E('div', { 'class': 'ai-cell-slot' }, String(slot)),
+					E('div', { 'class': 'ai-cell-val' }, pkts != null ? fmtCompact(pkts) : '·')
+				]));
+			}
+			fill(ifcGrid, cells);
+			ifcMsg.textContent = qs.mib_error != null
+				? _('IFC MIB read reported error %d.').format(qs.mib_error)
+				: _('Showing 64 IFC slots from /proc/net/airoha_qos_stats. Slots 0 to 7 form the hardware control-plane cage.');
+			ifcMsg.className = qs.mib_error != null ? 'ai-hint ai-warn' : 'ai-hint';
+			return true;
+		}
+
+		function renderIfc(box, qsFallback) {
 			if (!box || !box.ok) {
+				if (renderIfcFromProc(qsFallback))
+					return;
 				fill(ifcSummary, []);
 				fill(ifcGrid, []);
 				ifcMsg.textContent = _('IFC classifier counters are unavailable') + ': ' + boxErrorText(box);
@@ -454,10 +523,69 @@ return view.extend({
 			fill(dpiTable, [E('div', { 'class': 'ai-table-wrap' }, E('table', { 'class': 'table ai-table' }, [thead, tbody]))]);
 		}
 
+		function statCard(label, val, cls) {
+			return E('div', { 'class': 'ai-stat' }, [
+				E('div', { 'class': 'ai-stat-label' }, label),
+				E('div', { 'class': 'ai-stat-val ' + (cls || '') }, val)
+			]);
+		}
+
+		function renderStatusStrip(res) {
+			var svc = res.services || {};
+			var g = svc.global || {};
+			var ar = svc.autorate || {};
+			var sc = svc.scheduler || {};
+			var nas = (svc.nas && svc.nas.runtime) ? svc.nas.runtime : {};
+			var sl = (svc.syslog && svc.syslog.runtime) ? svc.syslog.runtime : {};
+			var hs = res.host_summary || { used_slots: 0, max_slots: 32 };
+			var qs = res.qos_stats || {};
+
+			if (document.activeElement !== chkEnabled && document.activeElement !== chkGate &&
+			    document.activeElement !== chkDscp && document.activeElement !== chkRate) {
+				chkEnabled.checked = (g.enabled !== false);
+				chkGate.checked = (g.dpi_gate !== false);
+				chkDscp.checked = (g.nft_dscp !== false);
+				chkRate.checked = (g.nft_ratelimit === true);
+			}
+
+			var arText = ar.running
+				? (_('active') + (isNum(ar.delta_ms) ? (' · Δ' + ar.delta_ms.toFixed(1) + 'ms') : ''))
+				: _('stopped');
+			var scText = sc.running
+				? (sc.active_schedules ? sc.active_schedules : _('idle'))
+				: _('stopped');
+			var nasText = nas.running
+				? (_('sent') + ' ' + (nas.sent_events || 0) + ' · ' + _('pending') + ' ' + (nas.pending_files || 0))
+				: _('disabled');
+			var slText = sl.running
+				? (_('sent') + ' ' + (sl.sent || 0))
+				: _('disabled');
+
+			fill(statusStrip, [
+				statCard(_('Kernel DPI'), svc.kernel_dpi ? _('ready') : _('unavailable'), svc.kernel_dpi ? 'ai-ok' : 'ai-muted'),
+				statCard(_('Per-MAC Hosts'), String(hs.used_slots || 0) + ' / ' + String(hs.max_slots || 32), svc.kernel_qos_hosts ? 'ai-ok' : 'ai-muted'),
+				statCard(_('Scheduler'), scText, sc.running ? 'ai-ok' : 'ai-muted'),
+				statCard(_('RTT Autorate'), arText, ar.running ? 'ai-ok' : 'ai-muted'),
+				statCard(_('WebDAV NAS'), nasText, nas.running ? 'ai-ok' : 'ai-muted'),
+				statCard(_('Syslog Audit'), slText, sl.running ? 'ai-ok' : 'ai-muted')
+			]);
+
+			if (qs.ok && qs.shapers && qs.shapers.length > 0) {
+				var parts = [];
+				for (var i = 0; i < qs.shapers.length; i++)
+					parts.push('ch' + qs.shapers[i].channel + '=' + fmtCompact(qs.shapers[i].bps) + 'bps');
+				shaperSummary.textContent = _('Active QDMA shapers') + ': ' + parts.join(', ');
+			} else if (qs.ok) {
+				shaperSummary.textContent = _('Active QDMA shapers') + ': ' + _('none');
+			} else {
+				shaperSummary.textContent = '';
+			}
+		}
+
 		function applyOverview(res) {
 			if (!res) {
 				fill(alerts, [E('div', { 'class': 'ai-alert' }, _('The Airoha control backend did not answer.'))]);
-				renderIfc(null);
+				renderIfc(null, null);
 				renderQdma(null);
 				renderDpi(null);
 				return;
@@ -470,13 +598,14 @@ return view.extend({
 
 			if (!res.cli) {
 				fill(alerts, [E('div', { 'class': 'ai-alert' },
-					_('The SoC control CLI (airoha-soc-ctl) is not installed. IFC and QDMA telemetry is unavailable.'))]);
+					_('The SoC control CLI (airoha-soc-ctl) is not installed. IFC and QDMA hardware CLI telemetry is unavailable; procfs views remain active.'))]);
 			}
 			else {
 				fill(alerts, []);
 			}
 
-			renderIfc(res.cli ? res.ifc : null);
+			renderStatusStrip(res);
+			renderIfc(res.cli ? res.ifc : null, res.qos_stats);
 			renderQdma(res.cli ? res.qdma : null);
 			renderDpi(res.dpi);
 		}
@@ -573,9 +702,39 @@ return view.extend({
 			});
 		});
 
+		globalBtn.addEventListener('click', function() {
+			globalBtn.disabled = true;
+			setMsg(globalMsg, _('Applying…'), 'ai-muted');
+			callSafe(function() {
+				return callSaveGlobal(chkEnabled.checked, chkGate.checked, chkDscp.checked, chkRate.checked);
+			}).then(function(res) {
+				globalBtn.disabled = false;
+				if (res && res.ok) {
+					setMsg(globalMsg, _('Global toggles saved and applied'), 'ai-ok');
+					refresh();
+				} else {
+					setMsg(globalMsg, _('Save failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
+				}
+			});
+		});
+
 		var content = E('div', { 'class': 'ai-qos' }, [
 			E('style', {}, CSS),
 			alerts,
+			E('div', { 'class': 'ai-section' }, [
+				E('h3', { 'class': 'ai-heading' }, _('QoS v2 subsystem status')),
+				statusStrip,
+				E('div', { 'class': 'ai-card', 'style': 'margin-top: 8px' }, [
+					E('div', { 'class': 'ai-row', 'style': 'margin-top: 0' }, [
+						E('label', { 'class': 'ai-toggle' }, [chkEnabled, ' ', _('QoS enabled')]),
+						E('label', { 'class': 'ai-toggle' }, [chkGate, ' ', _('DPI offload gate')]),
+						E('label', { 'class': 'ai-toggle' }, [chkDscp, ' ', _('nftables DSCP remark')]),
+						E('label', { 'class': 'ai-toggle' }, [chkRate, ' ', _('nftables DPI rate-limit')]),
+						globalBtn,
+						globalMsg
+					])
+				])
+			]),
 			E('div', { 'class': 'ai-section' }, [
 				E('h3', { 'class': 'ai-heading' }, _('IFC 64-slot hardware audit')),
 				E('div', { 'class': 'ai-card' }, [
@@ -614,6 +773,7 @@ return view.extend({
 					E('div', { 'class': 'ai-qwrap' }, qdmaGrid),
 					qdmaMsg,
 					E('div', { 'class': 'ai-hint' }, _('Rows are QDMA channels 0 to 31 and columns are hardware queues 0 to 7. Weights and shaper rates are applied live with qos set-wrr and qos set-shaper.')),
+					shaperSummary,
 					E('div', { 'class': 'ai-row', 'style': 'margin-top: 10px' }, [
 						field(_('Channel'), chSelect),
 						field(_('Queue'), qSelect),

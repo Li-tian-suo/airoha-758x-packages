@@ -1,6 +1,6 @@
 {
 	"luci-app-airoha-iptv-v2": {
-		"description": "Grant access to the Airoha IPTV v2 cockpit",
+		"description": "Grant access to the Airoha IPTV v2 Full Fusion Hub",
 		"read": {
 			"ubus": {
 				"luci.airoha-iptv-v2": [
@@ -9,7 +9,8 @@
 			},
 			"uci": [
 				"network",
-				"airoha_iptv_v2"
+				"airoha_iptv_v2",
+				"omcproxy"
 			]
 		},
 		"write": {
@@ -17,12 +18,17 @@
 				"luci.airoha-iptv-v2": [
 					"setIgmpSnooping",
 					"setRole",
-					"setMsdConfig"
+					"setMsdConfig",
+					"setFusionConfig",
+					"setProxyConfig",
+					"setM2uConfig",
+					"savePlaylist"
 				]
 			},
 			"uci": [
 				"network",
-				"airoha_iptv_v2"
+				"airoha_iptv_v2",
+				"omcproxy"
 			]
 		}
 	}

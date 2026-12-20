@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Standalone zero-dependency C11 user-space helpers ported from rtl9617c-packages:
+# Standalone zero-dependency C11 user-space helpers for Airoha AN7581/AN7583:
 #   - airoha-iptv-msd: Multicast / FCC / RTSP to HTTP unicast hub
 #   - airoha-iptv-m2u-joiner: IGMP group membership keeper for hardware M2U / proxy
 #   - airoha-mwan-tcn: 1D-TCN Multi-WAN congestion forecaster with CBF guard

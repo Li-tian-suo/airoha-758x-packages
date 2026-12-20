@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Syslog audit forwarder configuration (disabled by default).
+
+config syslog 'syslog'
+	option enabled '0'
+	option mode 'local'
+	option server ''
+	option port '514'
+	option format 'rfc5424_json'
+	option facility 'local5'
+	option severity 'info'
+	option hostname ''
+	option interval_s '5'
+	option filter_app ''
+	option include_src '1'
+	option include_dst '1'

@@ -21,8 +21,13 @@
 #include <linux/string.h>
 #include <linux/bitmap.h>
 #include <linux/math64.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+#include <linux/etherdevice.h>
 #include <linux/genetlink.h>
 #include <net/genetlink.h>
+#include <net/net_namespace.h>
 
 #include "airoha_soc_map.h"
 #include "airoha_ifc_hw.h"
@@ -37,6 +42,7 @@
 #define IFC_SLOTS		AIROHA_NL_IFC_SLOTS		/* 64 */
 #define IFC_VIP_RING		15U
 #define IFC_MAX_DPI_RULES	16U
+#define IFC_MAX_HOST_RULES	32U
 
 /* Built-in first-packet DPI app signatures (L4 protocol + destination port). */
 static const struct ifc_dpi_sig {
@@ -67,6 +73,22 @@ struct ifc_udf_cfg {
 	u32 mask;
 };
 
+/*
+ * Mirrored per-MAC policy table (up to 32 LAN hosts).
+ * Live per-MAC traffic counters are supplied by userspace nftables rules;
+ * no unverified hardware per-MAC counter registers are accessed here.
+ */
+struct ifc_host_rule {
+	bool used;
+	u8 mac[ETH_ALEN];
+	u32 up_kbps;
+	u32 down_kbps;
+	u64 tx_packets;
+	u64 tx_bytes;
+	u64 rx_packets;
+	u64 rx_bytes;
+};
+
 struct airoha_ifc {
 	struct device *dev;
 	void __iomem *fe;
@@ -75,7 +97,10 @@ struct airoha_ifc {
 	DECLARE_BITMAP(user_used, IFC_SLOTS);
 	struct ifc_udf_cfg udf[AIROHA_NL_UDF_COUNT];
 	struct ifc_dpi_rule dpi[IFC_MAX_DPI_RULES];
+	struct ifc_host_rule hosts[IFC_MAX_HOST_RULES];
 	u64 shaper_bps[AIROHA_NL_QDMA_CHANNELS];
+	struct proc_dir_entry *proc_stats;
+	struct proc_dir_entry *proc_hosts;
 	u32 omci_gem;
 	u32 vip_hits_max;
 };
@@ -178,16 +203,14 @@ static int ifc_rule_clear(struct airoha_ifc *ifc, u16 slot)
 			       AIROHA_IFC_RULE_WORDS);
 }
 
-static int ifc_read_mib(struct airoha_ifc *ifc, u32 idx, u64 *packets,
-			u64 *bytes)
+static int ifc_read_mib_locked(struct airoha_ifc *ifc, u32 idx, u64 *packets,
+			       u64 *bytes)
 {
 	u32 d[4];
 	int ret;
 
-	mutex_lock(&ifc->lock);
 	ret = ifc_table_rw(ifc, AIROHA_IFC_SEL_MIB, AIROHA_IFC_CMD_READ,
 			   idx, 0, d);
-	mutex_unlock(&ifc->lock);
 	if (ret)
 		return ret;
 	/* Word order is hardware-unverified: packets in words 0..1,
@@ -196,6 +219,17 @@ static int ifc_read_mib(struct airoha_ifc *ifc, u32 idx, u64 *packets,
 	*packets = ((u64)d[1] << 32) | d[0];
 	*bytes = ((u64)d[3] << 32) | d[2];
 	return 0;
+}
+
+static int ifc_read_mib(struct airoha_ifc *ifc, u32 idx, u64 *packets,
+			u64 *bytes)
+{
+	int ret;
+
+	mutex_lock(&ifc->lock);
+	ret = ifc_read_mib_locked(ifc, idx, packets, bytes);
+	mutex_unlock(&ifc->lock);
+	return ret;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -781,16 +815,20 @@ static int qos_get_dpi_rules_dumpit(struct sk_buff *skb,
 	if (!ifc)
 		return -ENODEV;
 	for (; i < IFC_MAX_DPI_RULES; i++) {
+		struct ifc_dpi_rule snap;
 		void *hdr;
 
-		if (!ifc->dpi[i].used)
+		mutex_lock(&ifc->lock);
+		snap = ifc->dpi[i];
+		mutex_unlock(&ifc->lock);
+		if (!snap.used)
 			continue;
 		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
 				  cb->nlh->nlmsg_seq, &airoha_qos_genl_family,
 				  NLM_F_MULTI, AIROHA_QOS_CMD_GET_DPI_RULES);
 		if (!hdr)
 			break;
-		if (ifc_dpi_fill(skb, &ifc->dpi[i], cb, i)) {
+		if (ifc_dpi_fill(skb, &snap, cb, i)) {
 			genlmsg_cancel(skb, hdr);
 			break;
 		}
@@ -1228,6 +1266,238 @@ static struct genl_family airoha_qos_genl_family = {
 };
 
 /* ---------------------------------------------------------------------- */
+/* /proc/net/airoha_qos_stats & /proc/net/airoha_qos_hosts                */
+/* ---------------------------------------------------------------------- */
+
+static int ifc_hex_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static int ifc_parse_mac(const char *str, u8 mac[ETH_ALEN])
+{
+	unsigned int i;
+
+	if (!str || strlen(str) != 17)
+		return -EINVAL;
+	for (i = 0; i < ETH_ALEN; i++) {
+		int hi = ifc_hex_nibble(str[i * 3]);
+		int lo = ifc_hex_nibble(str[i * 3 + 1]);
+
+		if (hi < 0 || lo < 0)
+			return -EINVAL;
+		if (i < ETH_ALEN - 1 && str[i * 3 + 2] != ':')
+			return -EINVAL;
+		mac[i] = (u8)((hi << 4) | lo);
+	}
+	if (!is_valid_ether_addr(mac))
+		return -EINVAL;
+	return 0;
+}
+
+static int qos_stats_show(struct seq_file *m, void *v)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	unsigned int i, hosts_used = 0, dpi_used = 0, shaper_cnt = 0;
+	int mib_err = 0;
+
+	if (!ifc)
+		return -ENODEV;
+
+	mutex_lock(&ifc->lock);
+	for (i = 0; i < IFC_MAX_HOST_RULES; i++) {
+		if (ifc->hosts[i].used)
+			hosts_used++;
+	}
+	for (i = 0; i < IFC_MAX_DPI_RULES; i++) {
+		if (ifc->dpi[i].used)
+			dpi_used++;
+	}
+	for (i = 0; i < AIROHA_NL_QDMA_CHANNELS; i++) {
+		if (ifc->shaper_bps[i])
+			shaper_cnt++;
+	}
+
+	seq_printf(m,
+		   "engine=airoha_ifc_qos vip_slots=%u fe_vip_slots=%u user_slots=%u host_slots=%u hosts_used=%u dpi_rules_used=%u shaper_count=%u omci_gem=0x%x\n",
+		   IFC_VIP_SLOTS, IFC_FE_VIP_SLOTS,
+		   IFC_SLOTS - IFC_FIRST_USER_SLOT, IFC_MAX_HOST_RULES,
+		   hosts_used, dpi_used, shaper_cnt, ifc->omci_gem);
+
+	for (i = 0; i < AIROHA_NL_QDMA_CHANNELS; i++) {
+		if (!ifc->shaper_bps[i])
+			continue;
+		seq_printf(m, "shaper ch=%u bps=%llu\n", i, ifc->shaper_bps[i]);
+	}
+
+	for (i = 0; i < IFC_MAX_DPI_RULES; i++) {
+		const struct ifc_dpi_rule *r = &ifc->dpi[i];
+
+		if (!r->used)
+			continue;
+		seq_printf(m,
+			   "dpi_rule idx=%u app=%s slot=%u mib=%u dscp=%u rate_kbps=%u\n",
+			   i, r->name, r->slot, r->mib_id, r->dscp,
+			   r->rate_kbps);
+	}
+
+	for (i = 0; i < IFC_SLOTS; i++) {
+		bool is_vip = (i < IFC_VIP_SLOTS);
+		bool used = is_vip || test_bit(i, ifc->user_used);
+		u64 pkts = 0, bytes = 0;
+
+		if (!mib_err) {
+			mib_err = ifc_read_mib_locked(ifc, i, &pkts, &bytes);
+			if (mib_err)
+				seq_printf(m, "ifc_mib_error=%d\n", mib_err);
+		}
+		seq_printf(m,
+			   "ifc_slot=%u role=%s used=%u packets=%llu bytes=%llu\n",
+			   i, is_vip ? "vip" : "user", used ? 1U : 0U,
+			   pkts, bytes);
+	}
+	mutex_unlock(&ifc->lock);
+	return 0;
+}
+
+static int qos_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, qos_stats_show, NULL);
+}
+
+static const struct proc_ops qos_stats_ops = {
+	.proc_open = qos_stats_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static int qos_hosts_show(struct seq_file *m, void *v)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	unsigned int i;
+
+	if (!ifc)
+		return -ENODEV;
+
+	mutex_lock(&ifc->lock);
+	for (i = 0; i < IFC_MAX_HOST_RULES; i++) {
+		const struct ifc_host_rule *h = &ifc->hosts[i];
+
+		if (!h->used)
+			continue;
+		seq_printf(m,
+			   "slot=%u mac=%pM up_kbps=%u down_kbps=%u tx_packets=%llu tx_bytes=%llu rx_packets=%llu rx_bytes=%llu\n",
+			   i, h->mac, h->up_kbps, h->down_kbps,
+			   h->tx_packets, h->tx_bytes,
+			   h->rx_packets, h->rx_bytes);
+	}
+	mutex_unlock(&ifc->lock);
+	return 0;
+}
+
+static ssize_t qos_hosts_write(struct file *file, const char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	char line[96], mac_str[20], trail;
+	u8 mac[ETH_ALEN];
+	u32 up_kbps = 0, down_kbps = 0;
+	unsigned int i;
+	char *cmd;
+	int free_idx = -1, match_idx = -1;
+
+	if (!ifc)
+		return -ENODEV;
+	if (count == 0 || count >= sizeof(line))
+		return -EINVAL;
+	if (copy_from_user(line, ubuf, count))
+		return -EFAULT;
+	line[count] = '\0';
+	cmd = strim(line);
+
+	if (!strcmp(cmd, "clear")) {
+		mutex_lock(&ifc->lock);
+		memset(ifc->hosts, 0, sizeof(ifc->hosts));
+		mutex_unlock(&ifc->lock);
+		return count;
+	}
+
+	if (sscanf(cmd, "add %19s %u %u %c", mac_str, &up_kbps, &down_kbps,
+		   &trail) == 3) {
+		if (ifc_parse_mac(mac_str, mac))
+			return -EINVAL;
+		if (up_kbps > 10000000U || down_kbps > 10000000U)
+			return -EINVAL;
+
+		mutex_lock(&ifc->lock);
+		for (i = 0; i < IFC_MAX_HOST_RULES; i++) {
+			if (ifc->hosts[i].used &&
+			    ether_addr_equal(ifc->hosts[i].mac, mac)) {
+				match_idx = (int)i;
+				break;
+			}
+			if (!ifc->hosts[i].used && free_idx < 0)
+				free_idx = (int)i;
+		}
+		if (match_idx >= 0) {
+			ifc->hosts[match_idx].up_kbps = up_kbps;
+			ifc->hosts[match_idx].down_kbps = down_kbps;
+		} else if (free_idx >= 0) {
+			memset(&ifc->hosts[free_idx], 0,
+			       sizeof(ifc->hosts[free_idx]));
+			ifc->hosts[free_idx].used = true;
+			ether_addr_copy(ifc->hosts[free_idx].mac, mac);
+			ifc->hosts[free_idx].up_kbps = up_kbps;
+			ifc->hosts[free_idx].down_kbps = down_kbps;
+		} else {
+			mutex_unlock(&ifc->lock);
+			return -ENOSPC;
+		}
+		mutex_unlock(&ifc->lock);
+		return count;
+	}
+
+	if (sscanf(cmd, "del %19s %c", mac_str, &trail) == 1) {
+		if (ifc_parse_mac(mac_str, mac))
+			return -EINVAL;
+
+		mutex_lock(&ifc->lock);
+		for (i = 0; i < IFC_MAX_HOST_RULES; i++) {
+			if (ifc->hosts[i].used &&
+			    ether_addr_equal(ifc->hosts[i].mac, mac)) {
+				memset(&ifc->hosts[i], 0,
+				       sizeof(ifc->hosts[i]));
+				break;
+			}
+		}
+		mutex_unlock(&ifc->lock);
+		return count;
+	}
+
+	return -EINVAL;
+}
+
+static int qos_hosts_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, qos_hosts_show, NULL);
+}
+
+static const struct proc_ops qos_hosts_ops = {
+	.proc_open = qos_hosts_open,
+	.proc_read = seq_read,
+	.proc_write = qos_hosts_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+/* ---------------------------------------------------------------------- */
 /* Probe / remove                                                         */
 /* ---------------------------------------------------------------------- */
 
@@ -1298,6 +1568,14 @@ static int ifc_probe(struct platform_device *pdev)
 		WRITE_ONCE(g_ifc, NULL);
 		return ret;
 	}
+	ifc->proc_stats = proc_create("airoha_qos_stats", 0444,
+				      init_net.proc_net, &qos_stats_ops);
+	if (!ifc->proc_stats)
+		dev_warn(ifc->dev, "failed to create /proc/net/airoha_qos_stats\n");
+	ifc->proc_hosts = proc_create("airoha_qos_hosts", 0644,
+				      init_net.proc_net, &qos_hosts_ops);
+	if (!ifc->proc_hosts)
+		dev_warn(ifc->dev, "failed to create /proc/net/airoha_qos_hosts\n");
 	dev_info(ifc->dev, "IFC VIP cage installed (8 VIP TCAM slots + 10 FE_VIP slots, ring 15 nodrop)\n");
 	return 0;
 }
@@ -1309,6 +1587,14 @@ static void ifc_remove(struct platform_device *pdev)
 
 	if (!ifc)
 		return;
+	if (ifc->proc_hosts) {
+		proc_remove(ifc->proc_hosts);
+		ifc->proc_hosts = NULL;
+	}
+	if (ifc->proc_stats) {
+		proc_remove(ifc->proc_stats);
+		ifc->proc_stats = NULL;
+	}
 	genl_unregister_family(&airoha_qos_genl_family);
 	WRITE_ONCE(g_ifc, NULL);
 	mutex_lock(&ifc->lock);

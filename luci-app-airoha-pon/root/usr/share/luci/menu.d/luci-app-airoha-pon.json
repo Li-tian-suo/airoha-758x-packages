@@ -3,8 +3,44 @@
 		"title": "Airoha PON",
 		"order": 60,
 		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-pon"
+			]
+		}
+	},
+	"admin/network/airoha-pon/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
 			"type": "view",
 			"path": "airoha-pon/overview"
+		}
+	},
+	"admin/network/airoha-pon/identity": {
+		"title": "Identity",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "airoha-pon/identity"
+		}
+	},
+	"admin/network/airoha-pon/diagnostics": {
+		"title": "Diagnostics",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "airoha-pon/diagnostics"
+		}
+	},
+	"admin/system/airoha-cpu": {
+		"title": "CPU Frequency & Thermal",
+		"order": 55,
+		"action": {
+			"type": "view",
+			"path": "system/airoha-cpu"
 		},
 		"depends": {
 			"acl": [

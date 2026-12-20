@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Airoha IPTV v2 LuCI rpcd/ucode backend.
-// Hardware multicast (IGMP snooping bridges), NPU M2U fusion centre and
-// shared forwarding-engine telemetry via the airoha-soc-ctl --json contract.
+// Airoha IPTV v2 Full Fusion Hub LuCI rpcd/ucode backend.
+// Supports 4 unicast proxy engines (airoha-iptv-msd, rtp2httpd, msd_lite, udpxy),
+// omcproxy dual-VLAN orchestration, Error-1302 anti-MAC-flap bridge protection,
+// DHCP Option 60/61/121/249, playlist publishing, airoha-iptv-m2u-joiner, and
+// NPU 0-CPU M2U / FE / IFC telemetry via airoha-soc-ctl --json.
 
 'use strict';
 
-import { popen, access, readfile } from 'fs';
+import { popen, access, open, mkdir, readfile, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 
 const CLI_PATHS = [
@@ -14,6 +16,24 @@ const CLI_PATHS = [
 	'/usr/sbin/airoha-soc-ctl',
 	'/sbin/airoha-soc-ctl'
 ];
+
+const STATE_DIR = '/var/run/airoha-iptv-v2';
+const PLAYLIST_M3U_PATH = STATE_DIR + '/playlist.m3u';
+const PLAYLIST_TXT_PATH = STATE_DIR + '/playlist.txt';
+const PLAYLIST_MCAST_PATH = STATE_DIR + '/playlist-mcast.m3u';
+const PLAYLIST_MAX_BYTES = 2 * 1024 * 1024;
+
+const ENGINE_BINS = {
+	'airoha-iptv-msd': ['/usr/sbin/airoha-iptv-msd', '/usr/bin/airoha-iptv-msd'],
+	'rtp2httpd': ['/usr/bin/rtp2httpd', '/usr/sbin/rtp2httpd'],
+	'msd_lite': ['/usr/bin/msd_lite', '/usr/sbin/msd_lite'],
+	'udpxy': ['/usr/bin/udpxy', '/usr/sbin/udpxy'],
+	'omcproxy': ['/usr/sbin/omcproxy', '/usr/bin/omcproxy'],
+	'airoha-iptv-m2u-joiner': ['/usr/sbin/airoha-iptv-m2u-joiner', '/usr/bin/airoha-iptv-m2u-joiner']
+};
+
+const VALID_MODES = ['off', 'routed', 'bridge', 'single_wire'];
+const VALID_ENGINES = ['airoha-iptv-msd', 'rtp2httpd', 'msd_lite', 'udpxy'];
 
 const ROLE_NAME_TO_ID = {
 	'off': 0, 'disabled': 0,
@@ -34,8 +54,40 @@ function cli_path() {
 	return null;
 }
 
+function find_bin(name) {
+	const paths = ENGINE_BINS[name] || [];
+	for (let p in paths)
+		if (access(p, 'x'))
+			return p;
+	return null;
+}
+
 function shq(s) {
 	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function is_running(proc_name) {
+	if (!match(proc_name, /^[A-Za-z0-9_-]+$/))
+		return false;
+	let fd = popen('pidof ' + shq(proc_name) + ' 2>/dev/null', 'r');
+	if (!fd)
+		return false;
+	let out = trim(fd.read('all') ?? '');
+	fd.close();
+	return length(out) > 0;
+}
+
+function read_engines() {
+	const out = {};
+	for (let name in ['airoha-iptv-msd', 'rtp2httpd', 'msd_lite', 'udpxy', 'omcproxy', 'airoha-iptv-m2u-joiner']) {
+		const bin = find_bin(name);
+		out[name] = {
+			installed: bin != null,
+			path: bin,
+			running: bin != null ? is_running(name) : false
+		};
+	}
+	return out;
 }
 
 function run_cli(args) {
@@ -162,6 +214,18 @@ function array_of(data, names) {
 		}
 	}
 	return null;
+}
+
+function valid_mcast_ipv4(s) {
+	if (type(s) != 'string' || !match(s, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/))
+		return false;
+	const parts = split(s, '.');
+	const a = int(parts[0]), b = int(parts[1]), c = int(parts[2]), d = int(parts[3]);
+	if (a < 224 || a > 239 || b > 255 || c > 255 || d > 255)
+		return false;
+	if (a == 224 && b == 0 && c == 0)
+		return false;
+	return true;
 }
 
 function normalize_ports(v) {
@@ -354,26 +418,180 @@ function read_bridges() {
 	return { ok: true, data: out };
 }
 
-function read_msd_state() {
-	let cfg = { enabled: false, mode: 'off', iface: 'iptv', ip4table: 108, port: 4088, mcast_if: '', ring_kb: 1024, precache_kb: 256, fcc_addr: '' };
+function read_lan_ip() {
+	try {
+		const ctx = cursor();
+		if (ctx && ctx.load('network')) {
+			const ip = ctx.get('network', 'lan', 'ipaddr');
+			if (type(ip) == 'string' && match(ip, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/))
+				return ip;
+		}
+	}
+	catch (e) {}
+	return '192.168.1.1';
+}
+
+function read_brport_state(port) {
+	if (!port || !match(port, /^[A-Za-z0-9_.:-]{1,15}$/))
+		return null;
+	const bp = '/sys/class/net/' + port + '/brport';
+	if (!access(bp, 'r'))
+		return null;
+	const read_attr = function(a) {
+		const r = readfile(bp + '/' + a);
+		return r == null ? null : trim(r);
+	};
+	return {
+		port: port,
+		learning: read_attr('learning'),
+		isolated: read_attr('isolated'),
+		unicast_flood: read_attr('unicast_flood'),
+		broadcast_flood: read_attr('broadcast_flood'),
+		multicast_router: read_attr('multicast_router')
+	};
+}
+
+function read_iptv_config() {
+	let global_cfg = {
+		enabled: false,
+		mode: 'off',
+		service_vlan: '',
+		mcast_vlan: '',
+		service_port: '',
+		mcast_port: ''
+	};
+	let uplink_cfg = {
+		iface: 'iptv',
+		mcast_iface: 'iptv_mcast',
+		ip4table: 108,
+		sync_opt121_main: true,
+		anti_mac_flap: true,
+		static_fdb_mac: '',
+		omcproxy_enabled: false,
+		dhcp_opt60: '',
+		dhcp_opt61: '',
+		dhcp_opt121: true,
+		dhcp_opt249: true
+	};
+	let msd_cfg = {
+		enabled: false,
+		engine: 'airoha-iptv-msd',
+		bind_ip: '0.0.0.0',
+		port: 4088,
+		mcast_if: '',
+		igmp_if: '',
+		ucast_if: '',
+		ring_kb: 2048,
+		precache_kb: 512,
+		rcvbuf_kb: 1024,
+		max_clients: 32,
+		drop_slow: true,
+		rejoin_sec: 60,
+		fcc_enabled: true,
+		fcc_addr: '',
+		fcc_timeout_ms: 4000,
+		rtsp_enabled: true,
+		rtsp_ua: 'Lavf/60.16.100',
+		token: ''
+	};
+	let m2u_cfg = {
+		enabled: false,
+		ifname: '',
+		rejoin_sec: 60,
+		groups: []
+	};
+
 	try {
 		const ctx = cursor();
 		if (ctx && ctx.load('airoha_iptv_v2')) {
 			const g = ctx.get_all('airoha_iptv_v2', 'global') || {};
 			const up = ctx.get_all('airoha_iptv_v2', 'uplink') || {};
 			const m = ctx.get_all('airoha_iptv_v2', 'msd') || {};
-			cfg.enabled = (g.enabled ?? '0') == '1' && (m.enabled ?? '0') == '1';
-			cfg.mode = '' + (g.mode ?? 'off');
-			cfg.iface = '' + (up.iface ?? 'iptv');
-			cfg.ip4table = as_int(up.ip4table) ?? 108;
-			cfg.port = as_int(m.port) ?? 4088;
-			cfg.mcast_if = '' + (m.mcast_if ?? '');
-			cfg.ring_kb = as_int(m.ring_kb) ?? 1024;
-			cfg.precache_kb = as_int(m.precache_kb) ?? 256;
-			cfg.fcc_addr = '' + (m.fcc_addr ?? '');
+			const m2 = ctx.get_all('airoha_iptv_v2', 'm2u') || {};
+
+			global_cfg.enabled = (g.enabled ?? '0') == '1';
+			global_cfg.mode = '' + (g.mode ?? 'off');
+			global_cfg.service_vlan = '' + (g.service_vlan ?? '');
+			global_cfg.mcast_vlan = '' + (g.mcast_vlan ?? '');
+			global_cfg.service_port = '' + (g.service_port ?? '');
+			global_cfg.mcast_port = '' + (g.mcast_port ?? '');
+
+			uplink_cfg.iface = '' + (up.iface ?? 'iptv');
+			uplink_cfg.mcast_iface = '' + (up.mcast_iface ?? 'iptv_mcast');
+			uplink_cfg.ip4table = as_int(up.ip4table) ?? 108;
+			uplink_cfg.sync_opt121_main = (up.sync_opt121_main ?? '1') == '1';
+			uplink_cfg.anti_mac_flap = (up.anti_mac_flap ?? '1') == '1';
+			uplink_cfg.static_fdb_mac = '' + (up.static_fdb_mac ?? '');
+			uplink_cfg.omcproxy_enabled = (up.omcproxy_enabled ?? '0') == '1';
+			uplink_cfg.dhcp_opt60 = '' + (up.dhcp_opt60 ?? '');
+			uplink_cfg.dhcp_opt61 = '' + (up.dhcp_opt61 ?? '');
+			uplink_cfg.dhcp_opt121 = (up.dhcp_opt121 ?? '1') == '1';
+			uplink_cfg.dhcp_opt249 = (up.dhcp_opt249 ?? '1') == '1';
+
+			msd_cfg.enabled = (m.enabled ?? '0') == '1';
+			msd_cfg.engine = '' + (m.engine ?? 'airoha-iptv-msd');
+			msd_cfg.bind_ip = '' + (m.bind_ip ?? '0.0.0.0');
+			msd_cfg.port = as_int(m.port) ?? 4088;
+			msd_cfg.mcast_if = '' + (m.mcast_if ?? '');
+			msd_cfg.igmp_if = '' + (m.igmp_if ?? '');
+			msd_cfg.ucast_if = '' + (m.ucast_if ?? '');
+			msd_cfg.ring_kb = as_int(m.ring_kb) ?? 2048;
+			msd_cfg.precache_kb = as_int(m.precache_kb) ?? 512;
+			msd_cfg.rcvbuf_kb = as_int(m.rcvbuf_kb) ?? 1024;
+			msd_cfg.max_clients = as_int(m.max_clients) ?? 32;
+			msd_cfg.drop_slow = (m.drop_slow ?? '1') == '1';
+			msd_cfg.rejoin_sec = as_int(m.rejoin_sec) ?? 60;
+			msd_cfg.fcc_enabled = (m.fcc_enabled ?? '1') == '1';
+			msd_cfg.fcc_addr = '' + (m.fcc_addr ?? '');
+			msd_cfg.fcc_timeout_ms = as_int(m.fcc_timeout_ms) ?? 4000;
+			msd_cfg.rtsp_enabled = (m.rtsp_enabled ?? '1') == '1';
+			msd_cfg.rtsp_ua = '' + (m.rtsp_ua ?? 'Lavf/60.16.100');
+			msd_cfg.token = '' + (m.token ?? '');
+
+			m2u_cfg.enabled = (m2.enabled ?? '0') == '1';
+			m2u_cfg.ifname = '' + (m2.ifname ?? '');
+			m2u_cfg.rejoin_sec = as_int(m2.rejoin_sec) ?? 60;
+			let grps = m2.groups;
+			if (type(grps) == 'string')
+				grps = split(trim(grps), /\s+/);
+			if (type(grps) == 'array') {
+				for (let grp in grps)
+					if (length(grp))
+						push(m2u_cfg.groups, '' + grp);
+			}
 		}
 	}
 	catch (e) {}
+
+	return { global: global_cfg, uplink: uplink_cfg, msd: msd_cfg, m2u: m2u_cfg };
+}
+
+function read_msd_state() {
+	const cfg_all = read_iptv_config();
+	const cfg = {
+		enabled: cfg_all.global.enabled && cfg_all.msd.enabled,
+		mode: cfg_all.global.mode,
+		iface: cfg_all.uplink.iface,
+		ip4table: cfg_all.uplink.ip4table,
+		engine: cfg_all.msd.engine,
+		bind_ip: cfg_all.msd.bind_ip,
+		port: cfg_all.msd.port,
+		mcast_if: cfg_all.msd.mcast_if,
+		igmp_if: cfg_all.msd.igmp_if,
+		ucast_if: cfg_all.msd.ucast_if,
+		ring_kb: cfg_all.msd.ring_kb,
+		precache_kb: cfg_all.msd.precache_kb,
+		rcvbuf_kb: cfg_all.msd.rcvbuf_kb,
+		max_clients: cfg_all.msd.max_clients,
+		drop_slow: cfg_all.msd.drop_slow,
+		rejoin_sec: cfg_all.msd.rejoin_sec,
+		fcc_enabled: cfg_all.msd.fcc_enabled,
+		fcc_addr: cfg_all.msd.fcc_addr,
+		fcc_timeout_ms: cfg_all.msd.fcc_timeout_ms,
+		rtsp_enabled: cfg_all.msd.rtsp_enabled,
+		rtsp_ua: cfg_all.msd.rtsp_ua,
+		token: cfg_all.msd.token
+	};
 
 	let status = null;
 	try {
@@ -387,7 +605,7 @@ function read_msd_state() {
 
 	let lease = null;
 	try {
-		const lraw = readfile('/var/run/airoha-iptv-v2/lease.env');
+		const lraw = readfile(STATE_DIR + '/lease.env');
 		if (lraw != null) {
 			lease = {};
 			for (let line in split(lraw, '\n')) {
@@ -399,16 +617,45 @@ function read_msd_state() {
 	}
 	catch (e) {}
 
-	return { config: cfg, runtime: status, lease: lease, binary: access('/usr/sbin/airoha-iptv-msd', 'x') ? true : false };
+	let opt121 = [];
+	try {
+		const rraw = readfile(STATE_DIR + '/opt121.routes');
+		if (rraw != null) {
+			for (let line in split(rraw, '\n')) {
+				const p = split(trim(line), /[ \t]+/);
+				if (length(p) >= 2)
+					push(opt121, { dest: p[0], gw: p[1] });
+			}
+		}
+	}
+	catch (e) {}
+
+	return {
+		config: cfg,
+		global: cfg_all.global,
+		uplink: cfg_all.uplink,
+		m2u: cfg_all.m2u,
+		lan_ip: read_lan_ip(),
+		runtime: status,
+		lease: lease,
+		opt121: opt121,
+		playlist_ready: access(PLAYLIST_M3U_PATH, 'r') ? true : false,
+		binary: find_bin('airoha-iptv-msd') != null
+	};
+}
+
+function reload_service(enabled) {
+	if (access('/etc/init.d/airoha-iptv-v2', 'x'))
+		system(['/etc/init.d/airoha-iptv-v2', enabled ? 'reload' : 'stop']);
 }
 
 function set_msd_config(req) {
 	const enabled = (as_int(req.args?.enabled) ?? 0) != 0;
-	const mode = as_string(req.args?.mode) ?? (enabled ? 'msd' : 'off');
+	const mode = as_string(req.args?.mode) ?? (enabled ? 'routed' : 'off');
 	const port = as_int(req.args?.port) ?? 4088;
 	const iface = as_string(req.args?.iface) ?? 'iptv';
-	const ring_kb = as_int(req.args?.ring_kb) ?? 1024;
-	const precache_kb = as_int(req.args?.precache_kb) ?? 256;
+	const ring_kb = as_int(req.args?.ring_kb) ?? 2048;
+	const precache_kb = as_int(req.args?.precache_kb) ?? 512;
 	const fcc_addr = as_string(req.args?.fcc_addr) ?? '';
 
 	if (port < 1024 || port > 65535)
@@ -441,15 +688,294 @@ function set_msd_config(req) {
 		return { ok: false, error: 'unable to save airoha_iptv_v2 configuration' };
 	}
 
-	if (access('/etc/init.d/airoha-iptv-v2', 'x'))
-		system(['/etc/init.d/airoha-iptv-v2', enabled ? 'reload' : 'stop']);
-
+	reload_service(enabled);
 	return { ok: true, enabled: enabled, port: port };
 }
 
-function overview() {
-	const res = { cli: cli_path(), msd: read_msd_state(), has_npu: false };
+function set_fusion_config(req) {
+	const a = req.args ?? {};
+	const mode = trim('' + (a.mode ?? 'off'));
+	const enabled = (mode != 'off') && ((as_int(a.enabled) ?? 1) != 0);
+	const service_vlan = trim('' + (a.service_vlan ?? ''));
+	const mcast_vlan = trim('' + (a.mcast_vlan ?? ''));
+	const service_port = trim('' + (a.service_port ?? ''));
+	const mcast_port = trim('' + (a.mcast_port ?? ''));
+	const iface = trim('' + (a.iface ?? 'iptv'));
+	const mcast_iface = trim('' + (a.mcast_iface ?? 'iptv_mcast'));
+	const ip4table = as_int(a.ip4table) ?? 108;
+	const sync_opt121_main = (as_int(a.sync_opt121_main) ?? 1) != 0;
+	const anti_mac_flap = (as_int(a.anti_mac_flap) ?? 1) != 0;
+	const static_fdb_mac = trim('' + (a.static_fdb_mac ?? ''));
+	const omcproxy_enabled = (as_int(a.omcproxy_enabled) ?? 0) != 0;
+	const dhcp_opt60 = trim('' + (a.dhcp_opt60 ?? ''));
+	const dhcp_opt61 = trim('' + (a.dhcp_opt61 ?? ''));
+	const dhcp_opt121 = (as_int(a.dhcp_opt121) ?? 1) != 0;
+	const dhcp_opt249 = (as_int(a.dhcp_opt249) ?? 1) != 0;
 
+	let ok_mode = false;
+	for (let m in VALID_MODES)
+		if (m == mode) ok_mode = true;
+	if (!ok_mode)
+		return { ok: false, error: 'mode must be off, routed, bridge, or single_wire' };
+	if (service_vlan != '' && (!match(service_vlan, /^[0-9]+$/) || int(service_vlan) < 1 || int(service_vlan) > 4094))
+		return { ok: false, error: 'service_vlan must be 1..4094 or empty' };
+	if (mcast_vlan != '' && (!match(mcast_vlan, /^[0-9]+$/) || int(mcast_vlan) < 1 || int(mcast_vlan) > 4094))
+		return { ok: false, error: 'mcast_vlan must be 1..4094 or empty' };
+	if (service_port != '' && !match(service_port, /^[A-Za-z0-9_.:-]{1,15}$/))
+		return { ok: false, error: 'invalid service_port name' };
+	if (mcast_port != '' && !match(mcast_port, /^[A-Za-z0-9_.:-]{1,15}$/))
+		return { ok: false, error: 'invalid mcast_port name' };
+	if (!match(iface, /^[A-Za-z0-9_.-]{1,15}$/))
+		return { ok: false, error: 'invalid uplink interface name' };
+	if (mcast_iface != '' && !match(mcast_iface, /^[A-Za-z0-9_.-]{1,15}$/))
+		return { ok: false, error: 'invalid multicast interface name' };
+	if (ip4table < 1 || ip4table > 252)
+		return { ok: false, error: 'ip4table must be between 1 and 252' };
+	if (static_fdb_mac != '' && !match(static_fdb_mac, /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/))
+		return { ok: false, error: 'static_fdb_mac must be aa:bb:cc:dd:ee:ff or empty' };
+	if (length(dhcp_opt60) > 128 || match(dhcp_opt60, /[\x00-\x1f\x7f]/))
+		return { ok: false, error: 'invalid dhcp_opt60 value' };
+	if (length(dhcp_opt61) > 128 || match(dhcp_opt61, /[\x00-\x1f\x7f]/))
+		return { ok: false, error: 'invalid dhcp_opt61 value' };
+
+	try {
+		const ctx = cursor();
+		ctx.load('airoha_iptv_v2');
+		ctx.set('airoha_iptv_v2', 'global', 'global');
+		ctx.set('airoha_iptv_v2', 'global', 'enabled', enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'global', 'mode', mode);
+		ctx.set('airoha_iptv_v2', 'global', 'service_vlan', service_vlan);
+		ctx.set('airoha_iptv_v2', 'global', 'mcast_vlan', mcast_vlan);
+		ctx.set('airoha_iptv_v2', 'global', 'service_port', service_port);
+		ctx.set('airoha_iptv_v2', 'global', 'mcast_port', mcast_port);
+
+		ctx.set('airoha_iptv_v2', 'uplink', 'uplink');
+		ctx.set('airoha_iptv_v2', 'uplink', 'mode', mode);
+		ctx.set('airoha_iptv_v2', 'uplink', 'iface', iface);
+		ctx.set('airoha_iptv_v2', 'uplink', 'mcast_iface', mcast_iface);
+		ctx.set('airoha_iptv_v2', 'uplink', 'ip4table', '' + ip4table);
+		ctx.set('airoha_iptv_v2', 'uplink', 'sync_opt121_main', sync_opt121_main ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'uplink', 'anti_mac_flap', anti_mac_flap ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'uplink', 'static_fdb_mac', static_fdb_mac);
+		ctx.set('airoha_iptv_v2', 'uplink', 'omcproxy_enabled', omcproxy_enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'uplink', 'dhcp_opt60', dhcp_opt60);
+		ctx.set('airoha_iptv_v2', 'uplink', 'dhcp_opt61', dhcp_opt61);
+		ctx.set('airoha_iptv_v2', 'uplink', 'dhcp_opt121', dhcp_opt121 ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'uplink', 'dhcp_opt249', dhcp_opt249 ? '1' : '0');
+		ctx.commit('airoha_iptv_v2');
+
+		/* Propagate DHCP Option 60/61/121/249 to existing DHCP uplink section if present */
+		if (ctx.load('network') && ctx.get('network', iface, 'proto') == 'dhcp') {
+			if (dhcp_opt60 != '')
+				ctx.set('network', iface, 'vendorid', dhcp_opt60);
+			if (dhcp_opt61 != '')
+				ctx.set('network', iface, 'clientid', dhcp_opt61);
+			let reqopts = ['1', '3', '6', '15', '28', '33'];
+			if (dhcp_opt121) push(reqopts, '121');
+			if (dhcp_opt249) push(reqopts, '249');
+			ctx.set('network', iface, 'reqopts', join(' ', reqopts));
+			ctx.commit('network');
+		}
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to save fusion configuration' };
+	}
+
+	reload_service(enabled);
+	return { ok: true, enabled: enabled, mode: mode };
+}
+
+function set_proxy_config(req) {
+	const a = req.args ?? {};
+	const enabled = (as_int(a.enabled) ?? 0) != 0;
+	const engine = trim('' + (a.engine ?? 'airoha-iptv-msd'));
+	const bind_ip = trim('' + (a.bind_ip ?? '0.0.0.0'));
+	const port = as_int(a.port) ?? 4088;
+	const mcast_if = trim('' + (a.mcast_if ?? ''));
+	const igmp_if = trim('' + (a.igmp_if ?? ''));
+	const ucast_if = trim('' + (a.ucast_if ?? ''));
+	const ring_kb = as_int(a.ring_kb) ?? 2048;
+	const precache_kb = as_int(a.precache_kb) ?? 512;
+	const rcvbuf_kb = as_int(a.rcvbuf_kb) ?? 1024;
+	const max_clients = as_int(a.max_clients) ?? 32;
+	const drop_slow = (as_int(a.drop_slow) ?? 1) != 0;
+	const rejoin_sec = as_int(a.rejoin_sec) ?? 60;
+	const fcc_enabled = (as_int(a.fcc_enabled) ?? 1) != 0;
+	const fcc_addr = trim('' + (a.fcc_addr ?? ''));
+	const fcc_timeout_ms = as_int(a.fcc_timeout_ms) ?? 4000;
+	const rtsp_enabled = (as_int(a.rtsp_enabled) ?? 1) != 0;
+	const rtsp_ua = trim('' + (a.rtsp_ua ?? 'Lavf/60.16.100'));
+	const token = trim('' + (a.token ?? ''));
+
+	let eng_ok = false;
+	for (let e in VALID_ENGINES)
+		if (e == engine) eng_ok = true;
+	if (!eng_ok)
+		return { ok: false, error: 'unsupported proxy engine' };
+	if (!match(bind_ip, /^([0-9]{1,3}\.){3}[0-9]{1,3}$/))
+		return { ok: false, error: 'invalid bind_ip' };
+	if (port < 1024 || port > 65535)
+		return { ok: false, error: 'port must be between 1024 and 65535' };
+	for (let ifn in [mcast_if, igmp_if, ucast_if])
+		if (ifn != '' && !match(ifn, /^[A-Za-z0-9_.:-]{1,15}$/))
+			return { ok: false, error: 'invalid interface name: ' + ifn };
+	if (ring_kb < 256 || ring_kb > 32768)
+		return { ok: false, error: 'ring_kb must be between 256 and 32768' };
+	if (precache_kb < 0 || precache_kb > 8192)
+		return { ok: false, error: 'precache_kb must be between 0 and 8192' };
+	if (rcvbuf_kb < 128 || rcvbuf_kb > 16384)
+		return { ok: false, error: 'rcvbuf_kb must be between 128 and 16384' };
+	if (max_clients < 1 || max_clients > 128)
+		return { ok: false, error: 'max_clients must be between 1 and 128' };
+	if (rejoin_sec < 0 || rejoin_sec > 3600)
+		return { ok: false, error: 'rejoin_sec must be between 0 and 3600' };
+	if (fcc_addr != '' && !match(fcc_addr, /^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]{1,5}$/))
+		return { ok: false, error: 'fcc_addr must be ip:port or empty' };
+	if (fcc_timeout_ms < 1000 || fcc_timeout_ms > 15000)
+		return { ok: false, error: 'fcc_timeout_ms must be between 1000 and 15000' };
+	if (rtsp_ua != '' && !match(rtsp_ua, /^[A-Za-z0-9._\/-]+$/))
+		return { ok: false, error: 'invalid rtsp_ua' };
+	if (token != '' && !match(token, /^[A-Za-z0-9._-]{1,64}$/))
+		return { ok: false, error: 'token must be 1..64 alphanumeric/._- chars' };
+
+	try {
+		const ctx = cursor();
+		ctx.load('airoha_iptv_v2');
+		ctx.set('airoha_iptv_v2', 'msd', 'msd');
+		ctx.set('airoha_iptv_v2', 'msd', 'enabled', enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'msd', 'engine', engine);
+		ctx.set('airoha_iptv_v2', 'msd', 'bind_ip', bind_ip);
+		ctx.set('airoha_iptv_v2', 'msd', 'port', '' + port);
+		ctx.set('airoha_iptv_v2', 'msd', 'mcast_if', mcast_if);
+		ctx.set('airoha_iptv_v2', 'msd', 'igmp_if', igmp_if);
+		ctx.set('airoha_iptv_v2', 'msd', 'ucast_if', ucast_if);
+		ctx.set('airoha_iptv_v2', 'msd', 'ring_kb', '' + ring_kb);
+		ctx.set('airoha_iptv_v2', 'msd', 'precache_kb', '' + precache_kb);
+		ctx.set('airoha_iptv_v2', 'msd', 'rcvbuf_kb', '' + rcvbuf_kb);
+		ctx.set('airoha_iptv_v2', 'msd', 'max_clients', '' + max_clients);
+		ctx.set('airoha_iptv_v2', 'msd', 'drop_slow', drop_slow ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'msd', 'rejoin_sec', '' + rejoin_sec);
+		ctx.set('airoha_iptv_v2', 'msd', 'fcc_enabled', fcc_enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'msd', 'fcc_addr', fcc_addr);
+		ctx.set('airoha_iptv_v2', 'msd', 'fcc_timeout_ms', '' + fcc_timeout_ms);
+		ctx.set('airoha_iptv_v2', 'msd', 'rtsp_enabled', rtsp_enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'msd', 'rtsp_ua', rtsp_ua);
+		ctx.set('airoha_iptv_v2', 'msd', 'token', token);
+		ctx.commit('airoha_iptv_v2');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to save proxy configuration' };
+	}
+
+	reload_service(true);
+	return { ok: true, enabled: enabled, engine: engine, port: port };
+}
+
+function set_m2u_config(req) {
+	const a = req.args ?? {};
+	const enabled = (as_int(a.enabled) ?? 0) != 0;
+	const ifname = trim('' + (a.ifname ?? ''));
+	const rejoin_sec = as_int(a.rejoin_sec) ?? 60;
+	const raw_groups = a.groups ?? [];
+
+	if (ifname != '' && !match(ifname, /^[A-Za-z0-9_.:-]{1,15}$/))
+		return { ok: false, error: 'invalid joiner interface name' };
+	if (rejoin_sec < 0 || rejoin_sec > 3600)
+		return { ok: false, error: 'rejoin_sec must be between 0 and 3600' };
+
+	let groups = [];
+	const src = type(raw_groups) == 'string' ? split(trim(raw_groups), /[\s,;]+/) : raw_groups;
+	if (type(src) == 'array') {
+		let seen = {};
+		for (let g in src) {
+			const s = trim('' + g);
+			if (!length(s)) continue;
+			if (!valid_mcast_ipv4(s))
+				return { ok: false, error: 'invalid IPv4 multicast group: ' + s };
+			if (!(s in seen)) {
+				if (length(groups) >= 32)
+					return { ok: false, error: 'at most 32 multicast groups supported' };
+				seen[s] = true;
+				push(groups, s);
+			}
+		}
+	}
+
+	try {
+		const ctx = cursor();
+		ctx.load('airoha_iptv_v2');
+		ctx.set('airoha_iptv_v2', 'm2u', 'm2u');
+		ctx.set('airoha_iptv_v2', 'm2u', 'enabled', enabled ? '1' : '0');
+		ctx.set('airoha_iptv_v2', 'm2u', 'ifname', ifname);
+		ctx.set('airoha_iptv_v2', 'm2u', 'rejoin_sec', '' + rejoin_sec);
+		if (length(groups) > 0)
+			ctx.set('airoha_iptv_v2', 'm2u', 'groups', groups);
+		else
+			ctx.delete('airoha_iptv_v2', 'm2u', 'groups');
+		ctx.commit('airoha_iptv_v2');
+	}
+	catch (e) {
+		return { ok: false, error: 'unable to save M2U joiner configuration' };
+	}
+
+	reload_service(true);
+	return { ok: true, enabled: enabled, count: length(groups) };
+}
+
+function write_atomic(path, content) {
+	if (length(content) > PLAYLIST_MAX_BYTES)
+		return false;
+	const tmp = path + '.tmp';
+	const f = open(tmp, 'w', 0644);
+	if (!f)
+		return false;
+	f.write(content);
+	f.close();
+	if (!rename(tmp, path)) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function save_playlist(req) {
+	const a = req.args ?? {};
+	const m3u = type(a.m3u) == 'string' ? a.m3u : null;
+	const txt = type(a.txt) == 'string' ? a.txt : null;
+	const mcast_m3u = type(a.mcast_m3u) == 'string' ? a.mcast_m3u : null;
+
+	if (m3u == null && txt == null && mcast_m3u == null)
+		return { ok: false, error: 'no playlist payload provided' };
+
+	mkdir(STATE_DIR);
+	if (m3u != null && !write_atomic(PLAYLIST_M3U_PATH, m3u))
+		return { ok: false, error: 'failed to write playlist.m3u (max 2 MiB)' };
+	if (txt != null && !write_atomic(PLAYLIST_TXT_PATH, txt))
+		return { ok: false, error: 'failed to write playlist.txt (max 2 MiB)' };
+	if (mcast_m3u != null && !write_atomic(PLAYLIST_MCAST_PATH, mcast_m3u))
+		return { ok: false, error: 'failed to write playlist-mcast.m3u (max 2 MiB)' };
+
+	return {
+		ok: true,
+		m3u_path: PLAYLIST_M3U_PATH,
+		txt_path: PLAYLIST_TXT_PATH,
+		mcast_path: PLAYLIST_MCAST_PATH
+	};
+}
+
+function overview() {
+	const res = {
+		cli: cli_path(),
+		msd: read_msd_state(),
+		engines: read_engines(),
+		has_npu: false
+	};
+
+	const cfg = res.msd.global || {};
+	res.bridge_guard = {
+		service_port: read_brport_state(cfg.service_port),
+		mcast_port: read_brport_state(cfg.mcast_port)
+	};
 	res.bridges = read_bridges();
 
 	if (!res.cli) {
@@ -575,7 +1101,7 @@ function set_role(req) {
 
 	if (hart == null || hart < 0 || hart > 7)
 		return { ok: false, error: 'hart must be an integer between 0 and 7' };
-	// IPTV v2 only controls IPTV M2U (6) or Off (0); arbitrary roles/Wi-Fi belong to luci-app-airoha-npu (U6).
+	// IPTV v2 only controls IPTV M2U (6) or Off (0).
 	if (role != 0 && role != 6)
 		return { ok: false, error: 'IPTV v2 only permits role 0 (Off) or 6 (IPTV M2U)' };
 
@@ -602,8 +1128,38 @@ return {
 			call: set_role
 		},
 		setMsdConfig: {
-			args: { enabled: 0, mode: 'msd', port: 4088, iface: 'iptv', ring_kb: 1024, precache_kb: 256, fcc_addr: '' },
+			args: { enabled: 0, mode: 'routed', port: 4088, iface: 'iptv', ring_kb: 2048, precache_kb: 512, fcc_addr: '' },
 			call: set_msd_config
+		},
+		setFusionConfig: {
+			args: {
+				enabled: 0, mode: 'off',
+				service_vlan: '', mcast_vlan: '', service_port: '', mcast_port: '',
+				iface: 'iptv', mcast_iface: 'iptv_mcast', ip4table: 108,
+				sync_opt121_main: 1, anti_mac_flap: 1, static_fdb_mac: '',
+				omcproxy_enabled: 0,
+				dhcp_opt60: '', dhcp_opt61: '', dhcp_opt121: 1, dhcp_opt249: 1
+			},
+			call: set_fusion_config
+		},
+		setProxyConfig: {
+			args: {
+				enabled: 0, engine: 'airoha-iptv-msd', bind_ip: '0.0.0.0', port: 4088,
+				mcast_if: '', igmp_if: '', ucast_if: '',
+				ring_kb: 2048, precache_kb: 512, rcvbuf_kb: 1024,
+				max_clients: 32, drop_slow: 1, rejoin_sec: 60,
+				fcc_enabled: 1, fcc_addr: '', fcc_timeout_ms: 4000,
+				rtsp_enabled: 1, rtsp_ua: 'Lavf/60.16.100', token: ''
+			},
+			call: set_proxy_config
+		},
+		setM2uConfig: {
+			args: { enabled: 0, ifname: '', rejoin_sec: 60, groups: [] },
+			call: set_m2u_config
+		},
+		savePlaylist: {
+			args: { m3u: '', txt: '', mcast_m3u: '' },
+			call: save_playlist
 		}
 	}
 };

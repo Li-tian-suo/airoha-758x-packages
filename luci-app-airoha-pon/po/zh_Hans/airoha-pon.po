@@ -431,3 +431,108 @@ msgstr "已启用"
 
 msgid "unsupported"
 msgstr "不支持"
+
+msgid "Overview"
+msgstr "概览"
+
+msgid "Identity"
+msgstr "身份标识"
+
+msgid "Diagnostics"
+msgstr "诊断"
+
+msgid "CPU Frequency & Thermal"
+msgstr "CPU 频率与温度"
+
+msgid "Factory Board Identity & OMCI Profile"
+msgstr "出厂主板身份与 OMCI 模板"
+
+msgid "Factory / Live vs OMCI Override Comparison"
+msgstr "出厂 / 运行值与 OMCI 覆盖对比"
+
+msgid "Safe Identity Override Editor"
+msgstr "安全身份覆盖编辑器"
+
+msgid "Save identity overrides"
+msgstr "保存身份覆盖"
+
+msgid "OMCI vendor profile"
+msgstr "OMCI 厂商模板"
+
+msgid "Vendor ID (4 chars)"
+msgstr "厂商 ID（4 字符）"
+
+msgid "Vendor name"
+msgstr "厂商名称"
+
+msgid "Serial hex (16 hex digits)"
+msgstr "序列号 HEX（16 位十六进制）"
+
+msgid "Equipment ID (max 20 chars)"
+msgstr "设备型号 ID（最多 20 字符）"
+
+msgid "Registration ID (u32)"
+msgstr "注册 ID（u32）"
+
+msgid "MAC address"
+msgstr "MAC 地址"
+
+msgid "BOSA vendor"
+msgstr "BOSA 厂商"
+
+msgid "EIP-93 Hardware Crypto Engine (1fb70000.crypto)"
+msgstr "EIP-93 硬件加解密引擎（1fb70000.crypto）"
+
+msgid "Thermal Zones"
+msgstr "温度传感器"
+
+msgid "PHY & Board hwmon Sensors"
+msgstr "PHY 与主板 hwmon 传感器"
+
+msgid "xPON Recovery Counters (recovery_status)"
+msgstr "xPON 恢复计数器（recovery_status）"
+
+msgid "BOSA Optical Diagnostics"
+msgstr "BOSA 光模块诊断"
+
+msgid "PPE Overview"
+msgstr "PPE 概览"
+
+msgid "Frame Engine (FE) Status"
+msgstr "帧引擎（FE）状态"
+
+msgid "PCS Status"
+msgstr "PCS 状态"
+
+msgid "Raw Non-Secret Diagnostics Snapshot"
+msgstr "原始非敏感诊断快照"
+
+msgid "Download JSON snapshot"
+msgstr "下载 JSON 快照"
+
+msgid "Live CPU Frequency & OPPs"
+msgstr "实时 CPU 频率与频点"
+
+msgid "Live SoC Thermal Sensors"
+msgstr "实时 SoC 温度传感器"
+
+msgid "Frequency Governor & Thermal Ceiling Lock"
+msgstr "调频策略与温度上限锁定"
+
+msgid "Save & apply CPU policy"
+msgstr "保存并应用 CPU 策略"
+
+msgid "Boot persistence"
+msgstr "开机持久化"
+
+msgid "Governor"
+msgstr "调频策略"
+
+msgid "Min frequency"
+msgstr "最低频率"
+
+msgid "Max frequency ceiling"
+msgstr "最高频率上限"
+
+msgid "Fixed speed (userspace)"
+msgstr "固定频率（userspace）"

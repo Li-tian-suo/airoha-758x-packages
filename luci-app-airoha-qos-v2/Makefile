@@ -15,6 +15,8 @@ LUCI_MAINTAINER:=Airoha Open SoC Enablement Stack
 
 define Package/luci-app-airoha-qos-v2/conffiles
 /etc/config/airoha_qos_v2
+/etc/config/airoha_audit_nas
+/etc/config/airoha_audit_syslog
 /etc/airoha-qos-v2/dpi.json
 endef
 

@@ -1,0 +1,104 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Persisted cpufreq governor & frequency ceiling control for Airoha AN7581/AN7583.
+
+START=20
+USE_PROCD=1
+
+in_list() {
+	local val="$1" list="$2"
+	case "$val" in
+		''|*[!A-Za-z0-9_-]*) return 1 ;;
+	esac
+	case " $list " in
+		*" $val "*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+apply_policy() {
+	local policy="$1" governor="$2" min_freq="$3" max_freq="$4" fixed_freq="$5" rate_limit_us="$6"
+	local avail_gov="" avail_freq="" hw_min="" hw_max="" rl=""
+
+	[ -d "$policy" ] || return 0
+	[ -r "$policy/scaling_available_governors" ] || return 0
+	read -r avail_gov < "$policy/scaling_available_governors" || return 0
+	[ -r "$policy/scaling_available_frequencies" ] && read -r avail_freq < "$policy/scaling_available_frequencies" || avail_freq=""
+	[ -r "$policy/cpuinfo_min_freq" ] && read -r hw_min < "$policy/cpuinfo_min_freq" || hw_min=""
+	[ -r "$policy/cpuinfo_max_freq" ] && read -r hw_max < "$policy/cpuinfo_max_freq" || hw_max=""
+
+	if [ -z "$governor" ] || ! in_list "$governor" "$avail_gov"; then
+		logger -t airoha-cpufreq "unsupported governor '$governor' on $policy (available: $avail_gov)"
+		return 1
+	fi
+
+	if [ "$governor" = "userspace" ]; then
+		[ -w "$policy/scaling_governor" ] && printf 'userspace\n' > "$policy/scaling_governor" 2>/dev/null || return 1
+		[ -n "$hw_min" ] && [ -w "$policy/scaling_min_freq" ] && printf '%s\n' "$hw_min" > "$policy/scaling_min_freq" 2>/dev/null || true
+		[ -n "$hw_max" ] && [ -w "$policy/scaling_max_freq" ] && printf '%s\n' "$hw_max" > "$policy/scaling_max_freq" 2>/dev/null || true
+		if [ -n "$fixed_freq" ] && [ -n "$avail_freq" ] && in_list "$fixed_freq" "$avail_freq"; then
+			[ -w "$policy/scaling_setspeed" ] && printf '%s\n' "$fixed_freq" > "$policy/scaling_setspeed" 2>/dev/null || return 1
+		fi
+		return 0
+	fi
+
+	[ -n "$min_freq" ] && [ -n "$avail_freq" ] && ! in_list "$min_freq" "$avail_freq" && min_freq=""
+	[ -n "$max_freq" ] && [ -n "$avail_freq" ] && ! in_list "$max_freq" "$avail_freq" && max_freq=""
+	[ -n "$min_freq" ] || min_freq="$hw_min"
+	[ -n "$max_freq" ] || max_freq="$hw_max"
+
+	if is_uint "$min_freq" && is_uint "$max_freq" && [ "$min_freq" -gt "$max_freq" ]; then
+		min_freq="$max_freq"
+	fi
+
+	# Lower min bound first, then clamp max/min so CPU never overshoots max_freq.
+	[ -n "$hw_min" ] && [ -w "$policy/scaling_min_freq" ] && printf '%s\n' "$hw_min" > "$policy/scaling_min_freq" 2>/dev/null || true
+	[ -n "$max_freq" ] && [ -w "$policy/scaling_max_freq" ] && printf '%s\n' "$max_freq" > "$policy/scaling_max_freq" 2>/dev/null || true
+	[ -n "$min_freq" ] && [ -w "$policy/scaling_min_freq" ] && printf '%s\n' "$min_freq" > "$policy/scaling_min_freq" 2>/dev/null || true
+
+	[ -w "$policy/scaling_governor" ] && printf '%s\n' "$governor" > "$policy/scaling_governor" 2>/dev/null || return 1
+
+	if [ "$governor" = "schedutil" ] && is_uint "$rate_limit_us" && [ "$rate_limit_us" -ge 1000 ]; then
+		for rl in "$policy/schedutil/rate_limit_us" /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us; do
+			[ -w "$rl" ] && printf '%s\n' "$rate_limit_us" > "$rl" 2>/dev/null || true
+		done
+	fi
+}
+
+apply() {
+	local enabled governor min_freq max_freq fixed_freq rate_limit_us policy
+
+	config_load airoha_cpufreq
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = "1" ] || return 0
+
+	config_get governor main governor "schedutil"
+	config_get min_freq main min_freq ""
+	config_get max_freq main max_freq ""
+	config_get fixed_freq main fixed_freq ""
+	config_get rate_limit_us main rate_limit_us "100000"
+
+	for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+		[ -d "$policy" ] || continue
+		apply_policy "$policy" "$governor" "$min_freq" "$max_freq" "$fixed_freq" "$rate_limit_us" || true
+	done
+}
+
+start_service() {
+	apply
+}
+
+reload_service() {
+	apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger "airoha_cpufreq"
+}

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Airoha IFC / DPI / QDMA QoS v2 LuCI rpcd/ucode backend.
-// Wraps the airoha-soc-ctl --json contract (docs/COMMON_CONTRACT.md).
+// Exposes zero-fork proc readers (/proc/net/airoha_dpi, airoha_dpi_audit,
+// airoha_qos_stats, airoha_qos_hosts), app signature catalog, per-MAC host
+// limits, WebDAV NAS & syslog audit export configuration, time-of-day
+// schedules, RTT autorate tuning, and existing airoha-soc-ctl --json RPCs.
 
 'use strict';
 
@@ -16,8 +19,18 @@ const CLI_PATHS = [
 
 const DPI_DIR = '/etc/airoha-qos-v2';
 const DPI_FILE = DPI_DIR + '/dpi.json';
+const APP_SIG_FILE = '/usr/share/airoha-qos-v2/app_signatures.json';
 const DPI_PROC = '/proc/net/airoha_dpi';
+const AUDIT_PROC = '/proc/net/airoha_dpi_audit';
+const QOS_STATS_PROC = '/proc/net/airoha_qos_stats';
+const QOS_HOSTS_PROC = '/proc/net/airoha_qos_hosts';
+const DHCP_LEASES = '/tmp/dhcp.leases';
+const RUN_DIR = '/var/run/airoha-qos-v2';
 const DPI_APPLY = '/usr/libexec/airoha-qos-v2-dpi-apply';
+const SCHED_BIN = '/usr/libexec/airoha-qos-v2-scheduler';
+const NAS_BIN = '/usr/libexec/airoha-audit-nas';
+const SYSLOG_BIN = '/usr/libexec/airoha-audit-syslog';
+const MAX_HOSTS = 32;
 
 function cli_path() {
 	for (let p in CLI_PATHS)
@@ -78,6 +91,24 @@ function run_cli(args) {
 	}
 
 	return { ok: false, error: 'airoha-soc-ctl returned invalid JSON' };
+}
+
+function run_capture(argv) {
+	let quoted = [];
+	for (let a in argv)
+		push(quoted, shq(a));
+	let fd = null, out = '', rc = -1;
+	try {
+		fd = popen(join(' ', quoted) + ' 2>&1', 'r');
+		if (!fd)
+			return { ok: false, rc: -1, output: 'failed to execute helper' };
+		out = trim(fd.read('all') ?? '');
+		rc = fd.close();
+	}
+	catch (e) {
+		return { ok: false, rc: -1, output: 'helper execution error' };
+	}
+	return { ok: (rc == 0), rc: rc, output: out };
 }
 
 function cli_result(data, extra) {
@@ -154,6 +185,67 @@ function array_of(data, names) {
 		}
 	}
 	return null;
+}
+
+function read_json_file(path, fallback) {
+	if (!access(path, 'r'))
+		return fallback;
+	try {
+		const raw = readfile(path);
+		if (raw == null || !length(trim(raw)))
+			return fallback;
+		return json(raw);
+	}
+	catch (e) {
+		return fallback;
+	}
+}
+
+function valid_app(app) {
+	if (type(app) != 'string') return null;
+	const s = trim(app);
+	if (length(s) < 1 || length(s) > 31) return null;
+	if (!match(s, /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/)) return null;
+	return s;
+}
+
+function valid_mac(mac) {
+	if (type(mac) != 'string') return null;
+	const s = lc(trim(mac));
+	if (!match(s, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) return null;
+	if (s == '00:00:00:00:00:00' || s == 'ff:ff:ff:ff:ff:ff') return null;
+	if ((int('0x' + substr(s, 0, 2)) & 1) != 0) return null;
+	return s;
+}
+
+function valid_id(id) {
+	if (type(id) != 'string') return null;
+	const s = trim(id);
+	if (!match(s, /^[A-Za-z0-9_]{1,48}$/)) return null;
+	return s;
+}
+
+function valid_url(url) {
+	if (type(url) != 'string') return false;
+	const s = trim(url);
+	if (s == '') return true;
+	if (!match(s, /^https?:\/\/[^[:space:]"'\\]+$/)) return false;
+	return true;
+}
+
+function valid_host(host) {
+	if (type(host) != 'string') return false;
+	const s = trim(host);
+	if (s == '') return true;
+	return match(s, /^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$/) != null;
+}
+
+function valid_hhmm(val) {
+	if (type(val) != 'string') return false;
+	const m = match(trim(val), /^([0-9]{2}):([0-9]{2})$/);
+	if (!m) return false;
+	const hh = int(m[1]), mm = int(m[2]);
+	return (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59);
 }
 
 function norm_caps(data) {
@@ -234,21 +326,187 @@ function norm_queues(data) {
 
 function read_proc_dpi() {
 	const map = {};
+	const by_id = {};
 	const raw = readfile(DPI_PROC);
 	if (raw == null)
-		return { available: false, stats: map };
+		return { available: false, stats: map, by_id: by_id };
 
 	for (let line in split(raw, '\n')) {
 		const m = match(line, /id=([0-9]+)[ \t]+pattern=([^ \t]+)[ \t]+packets=([0-9]+)[ \t]+bytes=([0-9]+)/);
 		if (m) {
+			const aid = int(m[1]);
 			map[m[2]] = {
-				app_id: int(m[1]),
+				app_id: aid,
 				packets: +m[3],
 				bytes: +m[4]
 			};
+			by_id[aid] = m[2];
 		}
 	}
-	return { available: true, stats: map };
+	return { available: true, stats: map, by_id: by_id };
+}
+
+function parse_kv_line(line) {
+	const obj = {};
+	for (let tok in split(trim(line), /[ \t]+/)) {
+		const eq = index(tok, '=');
+		if (eq <= 0) continue;
+		obj[substr(tok, 0, eq)] = substr(tok, eq + 1);
+	}
+	return obj;
+}
+
+function read_qos_stats() {
+	const raw = readfile(QOS_STATS_PROC);
+	if (raw == null)
+		return { ok: false, available: false, error: '/proc/net/airoha_qos_stats not present', shapers: [], dpi_rules: [], ifc_slots: [] };
+
+	let header = null;
+	const shapers = [];
+	const dpi_rules = [];
+	const ifc_slots = [];
+	let mib_error = null;
+
+	for (let line in split(raw, '\n')) {
+		const t = trim(line);
+		if (!length(t)) continue;
+		const kv = parse_kv_line(t);
+		if (kv.engine != null) {
+			header = {
+				engine: kv.engine,
+				vip_slots: as_int(kv.vip_slots),
+				fe_vip_slots: as_int(kv.fe_vip_slots),
+				user_slots: as_int(kv.user_slots),
+				host_slots: as_int(kv.host_slots),
+				hosts_used: as_int(kv.hosts_used),
+				dpi_rules_used: as_int(kv.dpi_rules_used),
+				shaper_count: as_int(kv.shaper_count),
+				omci_gem: kv.omci_gem
+			};
+		}
+		else if (substr(t, 0, 7) == 'shaper ') {
+			push(shapers, { channel: as_int(kv.ch), bps: as_number(kv.bps) });
+		}
+		else if (substr(t, 0, 9) == 'dpi_rule ') {
+			push(dpi_rules, {
+				idx: as_int(kv.idx),
+				app: kv.app,
+				slot: as_int(kv.slot),
+				mib: as_int(kv.mib),
+				dscp: as_int(kv.dscp),
+				rate_kbps: as_int(kv.rate_kbps)
+			});
+		}
+		else if (kv.ifc_slot != null) {
+			push(ifc_slots, {
+				slot: as_int(kv.ifc_slot),
+				role: kv.role,
+				used: as_bool(kv.used),
+				packets: as_number(kv.packets),
+				bytes: as_number(kv.bytes)
+			});
+		}
+		else if (kv.ifc_mib_error != null) {
+			mib_error = as_int(kv.ifc_mib_error);
+		}
+	}
+
+	return {
+		ok: true,
+		available: true,
+		header: header,
+		mib_error: mib_error,
+		shapers: shapers,
+		dpi_rules: dpi_rules,
+		ifc_slots: ifc_slots
+	};
+}
+
+function read_proc_hosts() {
+	const map = {};
+	const raw = readfile(QOS_HOSTS_PROC);
+	if (raw == null)
+		return { available: false, hosts: map };
+
+	for (let line in split(raw, '\n')) {
+		const t = trim(line);
+		if (!length(t)) continue;
+		const kv = parse_kv_line(t);
+		if (!kv.mac) continue;
+		map[lc(kv.mac)] = {
+			slot: as_int(kv.slot),
+			mac: lc(kv.mac),
+			up_kbps: as_int(kv.up_kbps) ?? 0,
+			down_kbps: as_int(kv.down_kbps) ?? 0,
+			tx_packets: as_number(kv.tx_packets) ?? 0,
+			tx_bytes: as_number(kv.tx_bytes) ?? 0,
+			rx_packets: as_number(kv.rx_packets) ?? 0,
+			rx_bytes: as_number(kv.rx_bytes) ?? 0
+		};
+	}
+	return { available: true, hosts: map };
+}
+
+function read_nft_host_counters() {
+	const counters = {};
+	let nft = null;
+	if (access('/usr/sbin/nft', 'x')) nft = '/usr/sbin/nft';
+	else if (access('/sbin/nft', 'x')) nft = '/sbin/nft';
+	if (!nft) return counters;
+
+	const fd = popen(shq(nft) + ' -j list table inet airoha_qos_v2 2>/dev/null', 'r');
+	if (!fd) return counters;
+	const out = fd.read('all') ?? '';
+	fd.close();
+
+	let parsed = null;
+	try { parsed = json(out); } catch (e) { parsed = null; }
+	if (type(parsed) != 'object' || type(parsed.nftables) != 'array')
+		return counters;
+
+	for (let item in parsed.nftables) {
+		if (type(item) != 'object' || type(item.rule) != 'object')
+			continue;
+		const comment = item.rule.comment;
+		if (type(comment) != 'string') continue;
+		const is_up = (substr(comment, 0, 8) == 'host-up:');
+		const is_dn = (substr(comment, 0, 10) == 'host-down:');
+		if (!is_up && !is_dn) continue;
+		const mac = lc(substr(comment, is_up ? 8 : 10));
+		if (!counters[mac])
+			counters[mac] = { tx_packets: 0, tx_bytes: 0, rx_packets: 0, rx_bytes: 0 };
+		if (type(item.rule.expr) != 'array') continue;
+		for (let ex in item.rule.expr) {
+			if (type(ex) == 'object' && type(ex.counter) == 'object') {
+				if (is_up) {
+					counters[mac].tx_packets += (ex.counter.packets ?? 0);
+					counters[mac].tx_bytes += (ex.counter.bytes ?? 0);
+				} else {
+					counters[mac].rx_packets += (ex.counter.packets ?? 0);
+					counters[mac].rx_bytes += (ex.counter.bytes ?? 0);
+				}
+			}
+		}
+	}
+	return counters;
+}
+
+function read_dhcp_leases() {
+	const out = [];
+	const raw = readfile(DHCP_LEASES);
+	if (raw == null) return out;
+	for (let line in split(raw, '\n')) {
+		const f = split(trim(line), /[ \t]+/);
+		if (length(f) < 4) continue;
+		const mac = valid_mac(f[1]);
+		if (!mac) continue;
+		push(out, {
+			mac: mac,
+			ip: f[2],
+			name: (f[3] == '*') ? '' : f[3]
+		});
+	}
+	return out;
 }
 
 function norm_dpi_list(data) {
@@ -261,11 +519,16 @@ function norm_dpi_list(data) {
 		if (type(r) != 'object' || r == null) continue;
 		const app = as_string(pick(r, ['app', 'app_name', 'name']));
 		if (app == null) continue;
+		const action = (r.action == 'block' || r.action == 'dscp' || r.action == 'limit')
+			? r.action : 'limit';
+		const enabled = (r.enabled === false || r.enabled === 0 || r.enabled === '0') ? false : true;
 		push(out, {
 			app: app,
 			app_id: as_int(pick(r, ['app_id', 'id'])),
-			rate_kbps: as_int(pick(r, ['rate_kbps', 'rate', 'kbps'])),
-			dscp: as_int(pick(r, ['dscp']))
+			rate_kbps: as_int(pick(r, ['rate_kbps', 'rate', 'kbps'])) ?? 0,
+			dscp: as_int(pick(r, ['dscp'])) ?? 0,
+			action: action,
+			enabled: enabled
 		});
 	}
 
@@ -316,6 +579,272 @@ function save_dpi(list) {
 	}
 }
 
+function load_global_cfg() {
+	const cfg = { enabled: true, dpi_gate: true, nft_dscp: true, nft_ratelimit: false };
+	const u = cursor();
+	if (u && u.load('airoha_qos_v2')) {
+		const g = u.get_all('airoha_qos_v2', 'global') || {};
+		cfg.enabled = (g.enabled ?? '1') == '1';
+		cfg.dpi_gate = (g.dpi_gate ?? '1') == '1';
+		cfg.nft_dscp = (g.nft_dscp ?? '1') == '1';
+		cfg.nft_ratelimit = (g.nft_ratelimit ?? '0') == '1';
+	}
+	return cfg;
+}
+
+function service_status() {
+	const nas_cfg = {
+		enabled: false, url: '', username: '', password_set: false,
+		insecure_tls: false, format: 'jsonl', subdir_layout: 'monthly',
+		interval_s: 300, batch_max: 256, spool_max_kb: 1024,
+		hostname: '', filter_app: '', include_src: true, include_dst: true
+	};
+	const sys_cfg = {
+		enabled: false, mode: 'local', server: '', port: 514,
+		format: 'rfc5424_json', facility: 'local5', severity: 'info',
+		hostname: '', interval_s: 5, filter_app: '', include_src: true, include_dst: true
+	};
+
+	const u = cursor();
+	if (u && u.load('airoha_audit_nas')) {
+		const n = u.get_all('airoha_audit_nas', 'nas') || {};
+		nas_cfg.enabled = (n.enabled ?? '0') == '1';
+		nas_cfg.url = n.url ?? '';
+		nas_cfg.username = n.username ?? '';
+		nas_cfg.password_set = length(n.password ?? '') > 0;
+		nas_cfg.insecure_tls = (n.insecure_tls ?? '0') == '1';
+		nas_cfg.format = n.format ?? 'jsonl';
+		nas_cfg.subdir_layout = n.subdir_layout ?? 'monthly';
+		nas_cfg.interval_s = as_int(n.interval_s) ?? 300;
+		nas_cfg.batch_max = as_int(n.batch_max) ?? 256;
+		nas_cfg.spool_max_kb = as_int(n.spool_max_kb) ?? 1024;
+		nas_cfg.hostname = n.hostname ?? '';
+		nas_cfg.filter_app = n.filter_app ?? '';
+		nas_cfg.include_src = (n.include_src ?? '1') == '1';
+		nas_cfg.include_dst = (n.include_dst ?? '1') == '1';
+	}
+	if (u && u.load('airoha_audit_syslog')) {
+		const s = u.get_all('airoha_audit_syslog', 'syslog') || {};
+		sys_cfg.enabled = (s.enabled ?? '0') == '1';
+		sys_cfg.mode = s.mode ?? 'local';
+		sys_cfg.server = s.server ?? '';
+		sys_cfg.port = as_int(s.port) ?? 514;
+		sys_cfg.format = s.format ?? 'rfc5424_json';
+		sys_cfg.facility = s.facility ?? 'local5';
+		sys_cfg.severity = s.severity ?? 'info';
+		sys_cfg.hostname = s.hostname ?? '';
+		sys_cfg.interval_s = as_int(s.interval_s) ?? 5;
+		sys_cfg.filter_app = s.filter_app ?? '';
+		sys_cfg.include_src = (s.include_src ?? '1') == '1';
+		sys_cfg.include_dst = (s.include_dst ?? '1') == '1';
+	}
+
+	return {
+		ok: true,
+		global: load_global_cfg(),
+		kernel_dpi: access(DPI_PROC, 'r'),
+		kernel_audit: access(AUDIT_PROC, 'r'),
+		kernel_qos_stats: access(QOS_STATS_PROC, 'r'),
+		kernel_qos_hosts: access(QOS_HOSTS_PROC, 'r'),
+		autorate: read_json_file(RUN_DIR + '/autorate.json', { running: false, state: 'stopped' }),
+		scheduler: read_json_file(RUN_DIR + '/scheduler.json', { running: false }),
+		nas: {
+			config: nas_cfg,
+			runtime: read_json_file(RUN_DIR + '/nas.json', { running: false, sent_events: 0, failed_uploads: 0, pending_files: 0, pending_bytes: 0 })
+		},
+		syslog: {
+			config: sys_cfg,
+			runtime: read_json_file(RUN_DIR + '/syslog.json', { running: false, sent: 0, failed: 0 })
+		}
+	};
+}
+
+function schedule_status() {
+	const scheduler = { enabled: false, interval_s: 30 };
+	const autorate = {
+		enabled: false, wan_dev: 'eth0', qdma_channel: 0,
+		reflectors: '1.1.1.1 8.8.8.8 223.5.5.5', interval_ms: 1000,
+		up_min_kbps: 20000, up_base_kbps: 100000, up_max_kbps: 300000,
+		down_min_kbps: 50000, down_base_kbps: 300000, down_max_kbps: 900000,
+		rtt_low_ms: 10, rtt_high_ms: 25
+	};
+	const schedules = [];
+	const u = cursor();
+	if (u && u.load('airoha_qos_v2')) {
+		const sc = u.get_all('airoha_qos_v2', 'scheduler') || {};
+		scheduler.enabled = (sc.enabled ?? '0') == '1';
+		scheduler.interval_s = as_int(sc.interval_s) ?? 30;
+
+		const ar = u.get_all('airoha_qos_v2', 'autorate') || {};
+		autorate.enabled = (ar.enabled ?? '0') == '1';
+		autorate.wan_dev = ar.wan_dev ?? 'eth0';
+		autorate.qdma_channel = as_int(ar.qdma_channel) ?? 0;
+		autorate.reflectors = ar.reflectors ?? '1.1.1.1 8.8.8.8 223.5.5.5';
+		autorate.interval_ms = as_int(ar.interval_ms) ?? 1000;
+		autorate.up_min_kbps = as_int(ar.up_min_kbps) ?? 20000;
+		autorate.up_base_kbps = as_int(ar.up_base_kbps) ?? 100000;
+		autorate.up_max_kbps = as_int(ar.up_max_kbps) ?? 300000;
+		autorate.down_min_kbps = as_int(ar.down_min_kbps) ?? 50000;
+		autorate.down_base_kbps = as_int(ar.down_base_kbps) ?? 300000;
+		autorate.down_max_kbps = as_int(ar.down_max_kbps) ?? 900000;
+		autorate.rtt_low_ms = as_int(ar.rtt_low_ms) ?? 10;
+		autorate.rtt_high_ms = as_int(ar.rtt_high_ms) ?? 25;
+
+		u.foreach('airoha_qos_v2', 'schedule', (s) => {
+			push(schedules, {
+				id: s['.name'],
+				name: s.name ?? s['.name'],
+				enabled: (s.enabled ?? '1') == '1',
+				days: s.days ?? 'all',
+				start_time: s.start_time ?? '00:00',
+				end_time: s.end_time ?? '23:59',
+				action: s.action ?? 'apply',
+				profile: s.profile ?? 'normal',
+				wan_up_kbps: as_int(s.wan_up_kbps) ?? 0,
+				wan_down_kbps: as_int(s.wan_down_kbps) ?? 0
+			});
+		});
+	}
+	return {
+		ok: true,
+		scheduler: scheduler,
+		autorate: autorate,
+		schedules: schedules,
+		scheduler_runtime: read_json_file(RUN_DIR + '/scheduler.json', { running: false }),
+		autorate_runtime: read_json_file(RUN_DIR + '/autorate.json', { running: false, state: 'stopped' })
+	};
+}
+
+function app_catalog() {
+	const catalog = read_json_file(APP_SIG_FILE, { version: '', categories: [], apps: [] });
+	const dpi = load_dpi();
+	const active_map = {};
+	for (let r in (dpi.data || []))
+		active_map[r.app] = r;
+
+	return {
+		ok: true,
+		version: catalog.version ?? '',
+		categories: catalog.categories ?? [],
+		apps: catalog.apps ?? [],
+		kernel_dpi: dpi.kernel_dpi,
+		rules: dpi.data ?? [],
+		global: load_global_cfg()
+	};
+}
+
+function host_status() {
+	const proc_hosts = read_proc_hosts();
+	const nft_cnt = read_nft_host_counters();
+	const leases = read_dhcp_leases();
+	const lease_map = {};
+	for (let l in leases)
+		lease_map[l.mac] = l;
+
+	const hosts = [];
+	const seen = {};
+	const u = cursor();
+	if (u && u.load('airoha_qos_v2')) {
+		u.foreach('airoha_qos_v2', 'host', (s) => {
+			const mac = valid_mac(s.mac);
+			if (!mac) return;
+			seen[mac] = true;
+			const ph = proc_hosts.hosts[mac];
+			const nc = nft_cnt[mac];
+			const lh = lease_map[mac];
+			push(hosts, {
+				id: s['.name'],
+				mac: mac,
+				name: (s.name && length(s.name)) ? s.name : (lh ? lh.name : ''),
+				ip: lh ? lh.ip : '',
+				enabled: (s.enabled ?? '1') == '1',
+				up_kbps: as_int(s.up_kbps) ?? 0,
+				down_kbps: as_int(s.down_kbps) ?? 0,
+				comment: s.comment ?? '',
+				hw_slot: ph ? ph.slot : null,
+				tx_packets: nc ? nc.tx_packets : (ph ? ph.tx_packets : 0),
+				tx_bytes: nc ? nc.tx_bytes : (ph ? ph.tx_bytes : 0),
+				rx_packets: nc ? nc.rx_packets : (ph ? ph.rx_packets : 0),
+				rx_bytes: nc ? nc.rx_bytes : (ph ? ph.rx_bytes : 0)
+			});
+		});
+	}
+
+	return {
+		ok: true,
+		max_slots: MAX_HOSTS,
+		used_slots: length(hosts),
+		kernel_hosts: proc_hosts.available,
+		hosts: hosts,
+		leases: leases
+	};
+}
+
+function audit_events(req) {
+	let limit = as_int(req.args?.limit) ?? 200;
+	if (limit < 1) limit = 1;
+	if (limit > 500) limit = 500;
+	const filter_app = lc(trim('' + (req.args?.app ?? '')));
+	const query = lc(trim('' + (req.args?.query ?? '')));
+
+	const raw = readfile(AUDIT_PROC);
+	if (raw == null)
+		return { ok: true, available: false, events: [], total: 0 };
+
+	const id_to_name = {};
+	const cat = read_json_file(APP_SIG_FILE, { apps: [] });
+	for (let a in (cat.apps || []))
+		if (a.app_id != null && a.name)
+			id_to_name[int(a.app_id)] = a.name;
+
+	const dpi = load_dpi();
+	for (let r in (dpi.data || []))
+		if (r.app_id != null && !id_to_name[r.app_id])
+			id_to_name[r.app_id] = r.app;
+
+	const proc_info = read_proc_dpi();
+	for (let aid, pat in proc_info.by_id)
+		if (!id_to_name[aid])
+			id_to_name[aid] = pat;
+
+	const lines = split(raw, '\n');
+	const events = [];
+	let total = 0;
+
+	for (let i = length(lines) - 1; i >= 0; i--) {
+		const t = trim(lines[i]);
+		if (!length(t)) continue;
+		const kv = parse_kv_line(t);
+		if (!kv.ts) continue;
+		total++;
+		const app_id = as_int(kv.app) ?? 0;
+		const app_name = id_to_name[app_id] ?? ('app-' + app_id);
+		if (length(filter_app)) {
+			if (lc(app_name) != filter_app && ('' + app_id) != filter_app && index(lc(app_name), filter_app) < 0)
+				continue;
+		}
+		if (length(query)) {
+			const hay = lc(sprintf('%s %s %s %s %s', kv.src ?? '', kv.dst ?? '', kv.host ?? '', kv.proto ?? '', app_name));
+			if (index(hay, query) < 0)
+				continue;
+		}
+		if (length(events) >= limit)
+			continue;
+		push(events, {
+			ts: kv.ts,
+			src: kv.src ?? '',
+			dst: kv.dst ?? '',
+			proto: kv.proto ?? '',
+			dport: as_int(kv.dport) ?? 0,
+			app_id: app_id,
+			app_name: app_name,
+			host: kv.host ?? ''
+		});
+	}
+
+	return { ok: true, available: true, total: total, events: events };
+}
+
 function wrap_run(args, norm) {
 	const r = run_cli(args);
 
@@ -338,9 +867,19 @@ function wrap_run(args, norm) {
 }
 
 function overview() {
-	const res = { cli: cli_path() };
+	const res = {
+		cli: cli_path(),
+		dpi: load_dpi(),
+		qos_stats: read_qos_stats(),
+		services: service_status()
+	};
 
-	res.dpi = load_dpi();
+	const hst = host_status();
+	res.host_summary = {
+		used_slots: hst.used_slots,
+		max_slots: hst.max_slots,
+		kernel_hosts: hst.kernel_hosts
+	};
 
 	if (!res.cli) {
 		res.error = 'airoha-soc-ctl is not installed';
@@ -352,14 +891,6 @@ function overview() {
 	res.qdma = wrap_run(['qdma', 'queues'], norm_queues);
 
 	return res;
-}
-
-function valid_app(app) {
-	if (type(app) != 'string') return null;
-	const s = trim(app);
-	if (length(s) < 1 || length(s) > 32) return null;
-	if (!match(s, /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/)) return null;
-	return s;
 }
 
 function next_dpi_app_id(list, app) {
@@ -377,9 +908,9 @@ function next_dpi_app_id(list, app) {
 	return 1;
 }
 
-function run_dpi_apply() {
+function run_dpi_apply(mode) {
 	if (access(DPI_APPLY, 'x'))
-		system([DPI_APPLY, 'apply']);
+		system([DPI_APPLY, mode || 'apply']);
 }
 
 function set_dpi(req) {
@@ -388,7 +919,7 @@ function set_dpi(req) {
 	const dscp = as_int(req.args?.dscp);
 
 	if (app == null)
-		return { ok: false, error: 'app must be 1 to 32 characters of [A-Za-z0-9_.+-]' };
+		return { ok: false, error: 'app must be 1 to 31 characters of [A-Za-z0-9_.+-]' };
 	if (rate == null || rate < 1 || rate > 10000000)
 		return { ok: false, error: 'rate must be an integer between 1 and 10000000 KBPS' };
 	if (dscp == null || dscp < 0 || dscp > 63)
@@ -408,14 +939,21 @@ function set_dpi(req) {
 
 	for (let i = 0; i < length(list); i++) {
 		if (list[i].app == app) {
-			push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp });
+			push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp, action: 'limit', enabled: true });
 			replaced = true;
 		} else {
-			push(clean, { app: list[i].app, app_id: list[i].app_id ?? next_dpi_app_id(clean, list[i].app), rate_kbps: list[i].rate_kbps, dscp: list[i].dscp });
+			push(clean, {
+				app: list[i].app,
+				app_id: list[i].app_id ?? next_dpi_app_id(clean, list[i].app),
+				rate_kbps: list[i].rate_kbps ?? 0,
+				dscp: list[i].dscp ?? 0,
+				action: list[i].action ?? 'limit',
+				enabled: (list[i].enabled !== false)
+			});
 		}
 	}
 	if (!replaced)
-		push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp });
+		push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp, action: 'limit', enabled: true });
 
 	const res = r.ok ? cli_result(r.data, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp, kernel_dpi: proc_avail })
 			 : { ok: true, app: app, app_id: aid, rate_kbps: rate, dscp: dscp, kernel_dpi: proc_avail };
@@ -424,22 +962,77 @@ function set_dpi(req) {
 	if (!saved.ok)
 		res.warning = saved.error;
 	else
-		run_dpi_apply();
+		run_dpi_apply('apply');
 
 	return res;
+}
+
+function save_app_rule(req) {
+	const app = valid_app(req.args?.app);
+	const rate = as_int(req.args?.rate) ?? 0;
+	const dscp = as_int(req.args?.dscp) ?? 0;
+	const action = trim('' + (req.args?.action ?? 'dscp'));
+	const enabled = (req.args?.enabled === false || req.args?.enabled === 0 || req.args?.enabled === '0') ? false : true;
+	const req_id = as_int(req.args?.app_id);
+
+	if (app == null)
+		return { ok: false, error: 'app pattern must be 1 to 31 characters of [A-Za-z0-9_.+-]' };
+	if (rate < 0 || rate > 10000000)
+		return { ok: false, error: 'rate must be an integer between 0 and 10000000 KBPS' };
+	if (dscp < 0 || dscp > 63)
+		return { ok: false, error: 'dscp must be an integer between 0 and 63' };
+	if (action != 'dscp' && action != 'limit' && action != 'block')
+		return { ok: false, error: 'action must be dscp, limit, or block' };
+
+	const loaded = load_dpi();
+	const list = loaded.ok ? loaded.data : [];
+	let aid = (req_id != null && req_id >= 1 && req_id <= 255) ? req_id : next_dpi_app_id(list, app);
+	const used_other = {};
+	for (let r in list)
+		if (r.app != app && r.app_id != null)
+			used_other[r.app_id] = true;
+	if (used_other[aid])
+		aid = next_dpi_app_id(list, app);
+
+	const clean = [];
+	let replaced = false;
+	for (let r in list) {
+		if (r.app == app) {
+			push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp, action: action, enabled: enabled });
+			replaced = true;
+		} else {
+			push(clean, {
+				app: r.app,
+				app_id: r.app_id ?? next_dpi_app_id(clean, r.app),
+				rate_kbps: r.rate_kbps ?? 0,
+				dscp: r.dscp ?? 0,
+				action: r.action ?? 'limit',
+				enabled: (r.enabled !== false)
+			});
+		}
+	}
+	if (!replaced)
+		push(clean, { app: app, app_id: aid, rate_kbps: rate, dscp: dscp, action: action, enabled: enabled });
+
+	const saved = save_dpi(clean);
+	if (!saved.ok)
+		return saved;
+
+	if (enabled && cli_path() && action != 'block')
+		run_cli(['qos', 'set-dpi', '--app', app, '--rate', '' + (rate > 0 ? rate : 1000000), '--dscp', '' + dscp]);
+
+	run_dpi_apply('apply');
+	return { ok: true, app: app, app_id: aid, rate_kbps: rate, dscp: dscp, action: action, enabled: enabled };
 }
 
 function del_dpi(req) {
 	const app = valid_app(req.args?.app);
 
 	if (app == null)
-		return { ok: false, error: 'app must be 1 to 32 characters of [A-Za-z0-9_.+-]' };
+		return { ok: false, error: 'app must be 1 to 31 characters of [A-Za-z0-9_.+-]' };
 
 	const r = run_cli(['qos', 'del-dpi', '--app', app]);
 	const proc_avail = access(DPI_PROC, 'w');
-
-	if (!r.ok && !proc_avail)
-		return { ok: false, error: r.error };
 
 	const loaded = load_dpi();
 	const list = loaded.ok ? loaded.data : [];
@@ -447,19 +1040,345 @@ function del_dpi(req) {
 
 	for (let i = 0; i < length(list); i++) {
 		if (list[i].app != app)
-			push(kept, { app: list[i].app, app_id: list[i].app_id, rate_kbps: list[i].rate_kbps, dscp: list[i].dscp });
+			push(kept, {
+				app: list[i].app,
+				app_id: list[i].app_id,
+				rate_kbps: list[i].rate_kbps ?? 0,
+				dscp: list[i].dscp ?? 0,
+				action: list[i].action ?? 'limit',
+				enabled: (list[i].enabled !== false)
+			});
 	}
 
-	const res = r.ok ? cli_result(r.data, { app: app, kernel_dpi: proc_avail })
-			 : { ok: true, app: app, kernel_dpi: proc_avail };
-
 	const saved = save_dpi(kept);
-	if (!saved.ok)
-		res.warning = saved.error;
-	else
-		run_dpi_apply();
+	if (!saved.ok && !r.ok && !proc_avail)
+		return { ok: false, error: saved.error };
 
-	return res;
+	run_dpi_apply('apply');
+	return { ok: true, app: app, kernel_dpi: proc_avail };
+}
+
+function save_global(req) {
+	const u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return { ok: false, error: 'failed to open airoha_qos_v2 UCI config' };
+
+	u.set('airoha_qos_v2', 'global', 'global');
+	if (req.args?.enabled != null)
+		u.set('airoha_qos_v2', 'global', 'enabled', as_bool(req.args.enabled) ? '1' : '0');
+	if (req.args?.dpi_gate != null)
+		u.set('airoha_qos_v2', 'global', 'dpi_gate', as_bool(req.args.dpi_gate) ? '1' : '0');
+	if (req.args?.nft_dscp != null)
+		u.set('airoha_qos_v2', 'global', 'nft_dscp', as_bool(req.args.nft_dscp) ? '1' : '0');
+	if (req.args?.nft_ratelimit != null)
+		u.set('airoha_qos_v2', 'global', 'nft_ratelimit', as_bool(req.args.nft_ratelimit) ? '1' : '0');
+	u.commit('airoha_qos_v2');
+	run_dpi_apply('apply');
+	return { ok: true, global: load_global_cfg() };
+}
+
+function save_host(req) {
+	const mac = valid_mac(req.args?.mac);
+	const up = as_int(req.args?.up_kbps) ?? 0;
+	const down = as_int(req.args?.down_kbps) ?? 0;
+	const enabled = (req.args?.enabled === false || req.args?.enabled === 0 || req.args?.enabled === '0') ? '0' : '1';
+	const name = trim('' + (req.args?.name ?? ''));
+	const comment = trim('' + (req.args?.comment ?? ''));
+
+	if (!mac)
+		return { ok: false, error: 'invalid unicast MAC address' };
+	if (up < 0 || up > 10000000 || down < 0 || down > 10000000)
+		return { ok: false, error: 'rates must be between 0 and 10000000 KBPS' };
+
+	const sec = 'host_' + replace(mac, ':', '');
+	const u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return { ok: false, error: 'failed to open airoha_qos_v2 UCI config' };
+
+	let exists = (u.get('airoha_qos_v2', sec) != null);
+	if (!exists) {
+		let cnt = 0;
+		u.foreach('airoha_qos_v2', 'host', () => { cnt++; });
+		if (cnt >= MAX_HOSTS)
+			return { ok: false, error: 'maximum of 32 host entries reached' };
+	}
+
+	u.set('airoha_qos_v2', sec, 'host');
+	u.set('airoha_qos_v2', sec, 'mac', mac);
+	u.set('airoha_qos_v2', sec, 'name', substr(name, 0, 48));
+	u.set('airoha_qos_v2', sec, 'up_kbps', '' + up);
+	u.set('airoha_qos_v2', sec, 'down_kbps', '' + down);
+	u.set('airoha_qos_v2', sec, 'enabled', enabled);
+	u.set('airoha_qos_v2', sec, 'comment', substr(comment, 0, 64));
+	u.commit('airoha_qos_v2');
+
+	run_dpi_apply('hosts-only');
+	return { ok: true, id: sec, mac: mac };
+}
+
+function del_host(req) {
+	const mac = valid_mac(req.args?.mac);
+	if (!mac)
+		return { ok: false, error: 'invalid MAC address' };
+	const sec = 'host_' + replace(mac, ':', '');
+	const u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return { ok: false, error: 'failed to open airoha_qos_v2 UCI config' };
+
+	let to_del = [];
+	u.foreach('airoha_qos_v2', 'host', (s) => {
+		if (s['.name'] == sec || lc(s.mac ?? '') == mac)
+			push(to_del, s['.name']);
+	});
+	for (let id in to_del)
+		u.delete('airoha_qos_v2', id);
+	u.commit('airoha_qos_v2');
+
+	run_dpi_apply('hosts-only');
+	return { ok: true, mac: mac };
+}
+
+function save_nas_config(req) {
+	const url = trim('' + (req.args?.url ?? ''));
+	if (!valid_url(url))
+		return { ok: false, error: 'WebDAV URL must start with http:// or https://' };
+	const fmt = (req.args?.format == 'csv') ? 'csv' : 'jsonl';
+	const layout = (req.args?.subdir_layout == 'daily' || req.args?.subdir_layout == 'flat') ? req.args.subdir_layout : 'monthly';
+	const interval_s = as_int(req.args?.interval_s) ?? 300;
+	const batch_max = as_int(req.args?.batch_max) ?? 256;
+	const spool_max_kb = as_int(req.args?.spool_max_kb) ?? 1024;
+	if (interval_s < 30 || interval_s > 86400)
+		return { ok: false, error: 'interval_s must be 30..86400' };
+	if (batch_max < 1 || batch_max > 4096)
+		return { ok: false, error: 'batch_max must be 1..4096' };
+	if (spool_max_kb < 64 || spool_max_kb > 65536)
+		return { ok: false, error: 'spool_max_kb must be 64..65536' };
+
+	const u = cursor();
+	if (!u || !u.load('airoha_audit_nas'))
+		return { ok: false, error: 'failed to open airoha_audit_nas UCI config' };
+
+	u.set('airoha_audit_nas', 'nas', 'nas');
+	u.set('airoha_audit_nas', 'nas', 'enabled', as_bool(req.args?.enabled) ? '1' : '0');
+	u.set('airoha_audit_nas', 'nas', 'url', url);
+	u.set('airoha_audit_nas', 'nas', 'username', trim('' + (req.args?.username ?? '')));
+	if (req.args?.clear_password === true) {
+		u.set('airoha_audit_nas', 'nas', 'password', '');
+	} else if (type(req.args?.password) == 'string' && length(req.args.password) > 0 && req.args.password != '__UNCHANGED__') {
+		u.set('airoha_audit_nas', 'nas', 'password', req.args.password);
+	}
+	u.set('airoha_audit_nas', 'nas', 'insecure_tls', as_bool(req.args?.insecure_tls) ? '1' : '0');
+	u.set('airoha_audit_nas', 'nas', 'format', fmt);
+	u.set('airoha_audit_nas', 'nas', 'subdir_layout', layout);
+	u.set('airoha_audit_nas', 'nas', 'interval_s', '' + interval_s);
+	u.set('airoha_audit_nas', 'nas', 'batch_max', '' + batch_max);
+	u.set('airoha_audit_nas', 'nas', 'spool_max_kb', '' + spool_max_kb);
+	u.set('airoha_audit_nas', 'nas', 'hostname', substr(trim('' + (req.args?.hostname ?? '')), 0, 64));
+	u.set('airoha_audit_nas', 'nas', 'filter_app', substr(trim('' + (req.args?.filter_app ?? '')), 0, 31));
+	u.set('airoha_audit_nas', 'nas', 'include_src', (req.args?.include_src === false || req.args?.include_src === 0) ? '0' : '1');
+	u.set('airoha_audit_nas', 'nas', 'include_dst', (req.args?.include_dst === false || req.args?.include_dst === 0) ? '0' : '1');
+	u.commit('airoha_audit_nas');
+
+	if (access('/etc/init.d/airoha-audit-nas', 'x'))
+		system(['/etc/init.d/airoha-audit-nas', 'reload']);
+	return { ok: true };
+}
+
+function save_syslog_config(req) {
+	const mode = (req.args?.mode == 'udp' || req.args?.mode == 'tcp') ? req.args.mode : 'local';
+	const server = trim('' + (req.args?.server ?? ''));
+	if (!valid_host(server))
+		return { ok: false, error: 'invalid syslog server address' };
+	if (mode != 'local' && server == '')
+		return { ok: false, error: 'server address is required for udp/tcp mode' };
+	const port = as_int(req.args?.port) ?? 514;
+	if (port < 1 || port > 65535)
+		return { ok: false, error: 'port must be 1..65535' };
+	const fmt = (req.args?.format == 'cef' || req.args?.format == 'json') ? req.args.format : 'rfc5424_json';
+	const interval_s = as_int(req.args?.interval_s) ?? 5;
+	if (interval_s < 1 || interval_s > 300)
+		return { ok: false, error: 'interval_s must be 1..300' };
+	const fac = trim('' + (req.args?.facility ?? 'local5'));
+	const sev = trim('' + (req.args?.severity ?? 'info'));
+
+	const u = cursor();
+	if (!u || !u.load('airoha_audit_syslog'))
+		return { ok: false, error: 'failed to open airoha_audit_syslog UCI config' };
+
+	u.set('airoha_audit_syslog', 'syslog', 'syslog');
+	u.set('airoha_audit_syslog', 'syslog', 'enabled', as_bool(req.args?.enabled) ? '1' : '0');
+	u.set('airoha_audit_syslog', 'syslog', 'mode', mode);
+	u.set('airoha_audit_syslog', 'syslog', 'server', server);
+	u.set('airoha_audit_syslog', 'syslog', 'port', '' + port);
+	u.set('airoha_audit_syslog', 'syslog', 'format', fmt);
+	u.set('airoha_audit_syslog', 'syslog', 'facility', match(fac, /^(kern|user|mail|daemon|auth|syslog|lpr|news|local[0-7])$/) ? fac : 'local5');
+	u.set('airoha_audit_syslog', 'syslog', 'severity', match(sev, /^(emerg|alert|crit|err|warning|notice|info|debug)$/) ? sev : 'info');
+	u.set('airoha_audit_syslog', 'syslog', 'hostname', substr(trim('' + (req.args?.hostname ?? '')), 0, 64));
+	u.set('airoha_audit_syslog', 'syslog', 'interval_s', '' + interval_s);
+	u.set('airoha_audit_syslog', 'syslog', 'filter_app', substr(trim('' + (req.args?.filter_app ?? '')), 0, 31));
+	u.set('airoha_audit_syslog', 'syslog', 'include_src', (req.args?.include_src === false || req.args?.include_src === 0) ? '0' : '1');
+	u.set('airoha_audit_syslog', 'syslog', 'include_dst', (req.args?.include_dst === false || req.args?.include_dst === 0) ? '0' : '1');
+	u.commit('airoha_audit_syslog');
+
+	if (access('/etc/init.d/airoha-audit-syslog', 'x'))
+		system(['/etc/init.d/airoha-audit-syslog', 'reload']);
+	return { ok: true };
+}
+
+function save_schedule(req) {
+	const id = valid_id(req.args?.id) ?? ('sched_' + time());
+	const name = substr(trim('' + (req.args?.name ?? id)), 0, 48);
+	const enabled = (req.args?.enabled === false || req.args?.enabled === 0 || req.args?.enabled === '0') ? '0' : '1';
+	const days = trim('' + (req.args?.days ?? 'all'));
+	const start_time = trim('' + (req.args?.start_time ?? '00:00'));
+	const end_time = trim('' + (req.args?.end_time ?? '23:59'));
+	const action = trim('' + (req.args?.action ?? 'apply'));
+	const profile = substr(trim('' + (req.args?.profile ?? 'normal')), 0, 31);
+	const wan_up = as_int(req.args?.wan_up_kbps) ?? 0;
+	const wan_dn = as_int(req.args?.wan_down_kbps) ?? 0;
+
+	if (!valid_hhmm(start_time) || !valid_hhmm(end_time))
+		return { ok: false, error: 'start_time and end_time must be HH:MM (00:00..23:59)' };
+	if (wan_up < 0 || wan_up > 10000000 || wan_dn < 0 || wan_dn > 10000000)
+		return { ok: false, error: 'WAN bandwidth must be 0..10000000 KBPS' };
+	if (!match(days, /^[A-Za-z0-9, *;-]{1,48}$/))
+		return { ok: false, error: 'invalid days selector' };
+
+	const u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return { ok: false, error: 'failed to open airoha_qos_v2 UCI config' };
+
+	u.set('airoha_qos_v2', id, 'schedule');
+	u.set('airoha_qos_v2', id, 'name', name);
+	u.set('airoha_qos_v2', id, 'enabled', enabled);
+	u.set('airoha_qos_v2', id, 'days', days);
+	u.set('airoha_qos_v2', id, 'start_time', start_time);
+	u.set('airoha_qos_v2', id, 'end_time', end_time);
+	u.set('airoha_qos_v2', id, 'action', (action == 'shaper' || action == 'dpi_sync' || action == 'apply') ? action : 'apply');
+	u.set('airoha_qos_v2', id, 'profile', profile);
+	u.set('airoha_qos_v2', id, 'wan_up_kbps', '' + wan_up);
+	u.set('airoha_qos_v2', id, 'wan_down_kbps', '' + wan_dn);
+	u.commit('airoha_qos_v2');
+
+	if (access('/etc/init.d/airoha-qos-v2-sched', 'x'))
+		system(['/etc/init.d/airoha-qos-v2-sched', 'reload']);
+	return { ok: true, id: id };
+}
+
+function del_schedule(req) {
+	const id = valid_id(req.args?.id);
+	if (!id)
+		return { ok: false, error: 'invalid schedule id' };
+	const u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return { ok: false, error: 'failed to open airoha_qos_v2 UCI config' };
+	u.delete('airoha_qos_v2', id);
+	u.commit('airoha_qos_v2');
+	if (access('/etc/init.d/airoha-qos-v2-sched', 'x'))
+		system(['/etc/init.d/airoha-qos-v2-sched', 'reload']);
+	return { ok: true, id: id };
+}
+
+function save_autorate(req) {
+	const u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return { ok: false, error: 'failed to open airoha_qos_v2 UCI config' };
+
+	if (req.args?.scheduler_enabled != null || req.args?.scheduler_interval_s != null) {
+		u.set('airoha_qos_v2', 'scheduler', 'scheduler');
+		if (req.args?.scheduler_enabled != null)
+			u.set('airoha_qos_v2', 'scheduler', 'enabled', as_bool(req.args.scheduler_enabled) ? '1' : '0');
+		if (req.args?.scheduler_interval_s != null) {
+			const si = as_int(req.args.scheduler_interval_s) ?? 30;
+			if (si < 10 || si > 300)
+				return { ok: false, error: 'scheduler_interval_s must be 10..300' };
+			u.set('airoha_qos_v2', 'scheduler', 'interval_s', '' + si);
+		}
+	}
+
+	const wan_dev = trim('' + (req.args?.wan_dev ?? 'eth0'));
+	if (!match(wan_dev, /^[A-Za-z0-9_.-]{1,15}$/))
+		return { ok: false, error: 'invalid wan_dev name' };
+	const qch = as_int(req.args?.qdma_channel) ?? 0;
+	if (qch < 0 || qch > 31)
+		return { ok: false, error: 'qdma_channel must be 0..31' };
+	const interval_ms = as_int(req.args?.interval_ms) ?? 1000;
+	if (interval_ms < 500 || interval_ms > 10000)
+		return { ok: false, error: 'interval_ms must be 500..10000' };
+	const up_min = as_int(req.args?.up_min_kbps) ?? 20000;
+	const up_base = as_int(req.args?.up_base_kbps) ?? 100000;
+	const up_max = as_int(req.args?.up_max_kbps) ?? 300000;
+	const dn_min = as_int(req.args?.down_min_kbps) ?? 50000;
+	const dn_base = as_int(req.args?.down_base_kbps) ?? 300000;
+	const dn_max = as_int(req.args?.down_max_kbps) ?? 900000;
+	const rtt_lo = as_int(req.args?.rtt_low_ms) ?? 10;
+	const rtt_hi = as_int(req.args?.rtt_high_ms) ?? 25;
+	if (up_min < 1000 || up_base < up_min || up_max < up_base || up_max > 10000000)
+		return { ok: false, error: 'upload min <= base <= max must be within 1000..10000000 KBPS' };
+	if (dn_min < 1000 || dn_base < dn_min || dn_max < dn_base || dn_max > 10000000)
+		return { ok: false, error: 'download min <= base <= max must be within 1000..10000000 KBPS' };
+	if (rtt_lo < 1 || rtt_hi <= rtt_lo || rtt_hi > 500)
+		return { ok: false, error: 'RTT thresholds must satisfy 1 <= low < high <= 500 ms' };
+
+	const refl_parts = [];
+	for (let tok in split(trim('' + (req.args?.reflectors ?? '1.1.1.1 8.8.8.8 223.5.5.5')), /[\s,;]+/)) {
+		if (length(tok) && valid_host(tok))
+			push(refl_parts, tok);
+	}
+	if (!length(refl_parts))
+		return { ok: false, error: 'at least one valid reflector host is required' };
+
+	u.set('airoha_qos_v2', 'autorate', 'autorate');
+	u.set('airoha_qos_v2', 'autorate', 'enabled', as_bool(req.args?.enabled) ? '1' : '0');
+	u.set('airoha_qos_v2', 'autorate', 'wan_dev', wan_dev);
+	u.set('airoha_qos_v2', 'autorate', 'qdma_channel', '' + qch);
+	u.set('airoha_qos_v2', 'autorate', 'reflectors', join(' ', refl_parts));
+	u.set('airoha_qos_v2', 'autorate', 'interval_ms', '' + interval_ms);
+	u.set('airoha_qos_v2', 'autorate', 'up_min_kbps', '' + up_min);
+	u.set('airoha_qos_v2', 'autorate', 'up_base_kbps', '' + up_base);
+	u.set('airoha_qos_v2', 'autorate', 'up_max_kbps', '' + up_max);
+	u.set('airoha_qos_v2', 'autorate', 'down_min_kbps', '' + dn_min);
+	u.set('airoha_qos_v2', 'autorate', 'down_base_kbps', '' + dn_base);
+	u.set('airoha_qos_v2', 'autorate', 'down_max_kbps', '' + dn_max);
+	u.set('airoha_qos_v2', 'autorate', 'rtt_low_ms', '' + rtt_lo);
+	u.set('airoha_qos_v2', 'autorate', 'rtt_high_ms', '' + rtt_hi);
+	u.commit('airoha_qos_v2');
+
+	if (access('/etc/init.d/airoha-qos-v2-sched', 'x'))
+		system(['/etc/init.d/airoha-qos-v2-sched', 'reload']);
+	return { ok: true };
+}
+
+function service_action(req) {
+	const svc = trim('' + (req.args?.service ?? ''));
+	const act = trim('' + (req.args?.action ?? ''));
+
+	if (svc == 'qos') {
+		if (act == 'apply')
+			return run_capture([DPI_APPLY, 'apply']);
+		if (act == 'start' || act == 'stop' || act == 'reload')
+			return run_capture(['/etc/init.d/airoha-qos-v2', act]);
+	}
+	else if (svc == 'sched') {
+		if (act == 'run_once')
+			return run_capture([SCHED_BIN, '--once']);
+		if (act == 'start' || act == 'stop' || act == 'reload')
+			return run_capture(['/etc/init.d/airoha-qos-v2-sched', act]);
+	}
+	else if (svc == 'nas') {
+		if (act == 'test' || act == 'flush' || act == 'clear' || act == 'reset')
+			return run_capture([NAS_BIN, act]);
+		if (act == 'start' || act == 'stop' || act == 'reload')
+			return run_capture(['/etc/init.d/airoha-audit-nas', act]);
+	}
+	else if (svc == 'syslog') {
+		if (act == 'test' || act == 'clear' || act == 'reset')
+			return run_capture([SYSLOG_BIN, act]);
+		if (act == 'start' || act == 'stop' || act == 'reload')
+			return run_capture(['/etc/init.d/airoha-audit-syslog', act]);
+	}
+
+	return { ok: false, error: 'unsupported service or action' };
 }
 
 function persist_qos_section(kind, channel, queue, field, value) {
@@ -523,9 +1442,32 @@ return {
 		overview: {
 			call: overview
 		},
+		appCatalog: {
+			call: app_catalog
+		},
+		qosStats: {
+			call: read_qos_stats
+		},
+		hostStatus: {
+			call: host_status
+		},
+		auditEvents: {
+			args: { limit: 200, app: '', query: '' },
+			call: audit_events
+		},
+		serviceStatus: {
+			call: service_status
+		},
+		scheduleStatus: {
+			call: schedule_status
+		},
 		setDpi: {
 			args: { app: '', rate: 0, dscp: 0 },
 			call: set_dpi
+		},
+		saveAppRule: {
+			args: { app: '', app_id: 0, rate: 0, dscp: 0, action: 'dscp', enabled: true },
+			call: save_app_rule
 		},
 		delDpi: {
 			args: { app: '' },
@@ -538,6 +1480,62 @@ return {
 		setShaper: {
 			args: { channel: 0, queue: 0, rate: 64 },
 			call: set_shaper
+		},
+		saveGlobal: {
+			args: { enabled: true, dpi_gate: true, nft_dscp: true, nft_ratelimit: false },
+			call: save_global
+		},
+		saveHost: {
+			args: { mac: '', name: '', up_kbps: 0, down_kbps: 0, enabled: true, comment: '' },
+			call: save_host
+		},
+		delHost: {
+			args: { mac: '' },
+			call: del_host
+		},
+		saveNasConfig: {
+			args: {
+				enabled: false, url: '', username: '', password: '', clear_password: false,
+				insecure_tls: false, format: 'jsonl', subdir_layout: 'monthly',
+				interval_s: 300, batch_max: 256, spool_max_kb: 1024,
+				hostname: '', filter_app: '', include_src: true, include_dst: true
+			},
+			call: save_nas_config
+		},
+		saveSyslogConfig: {
+			args: {
+				enabled: false, mode: 'local', server: '', port: 514,
+				format: 'rfc5424_json', facility: 'local5', severity: 'info',
+				hostname: '', interval_s: 5, filter_app: '', include_src: true, include_dst: true
+			},
+			call: save_syslog_config
+		},
+		saveSchedule: {
+			args: {
+				id: '', name: '', enabled: true, days: 'all',
+				start_time: '00:00', end_time: '23:59', action: 'apply',
+				profile: 'normal', wan_up_kbps: 0, wan_down_kbps: 0
+			},
+			call: save_schedule
+		},
+		delSchedule: {
+			args: { id: '' },
+			call: del_schedule
+		},
+		saveAutorate: {
+			args: {
+				scheduler_enabled: false, scheduler_interval_s: 30,
+				enabled: false, wan_dev: 'eth0', qdma_channel: 0,
+				reflectors: '', interval_ms: 1000,
+				up_min_kbps: 20000, up_base_kbps: 100000, up_max_kbps: 300000,
+				down_min_kbps: 50000, down_base_kbps: 300000, down_max_kbps: 900000,
+				rtt_low_ms: 10, rtt_high_ms: 25
+			},
+			call: save_autorate
+		},
+		serviceAction: {
+			args: { service: '', action: '' },
+			call: service_action
 		}
 	}
 };

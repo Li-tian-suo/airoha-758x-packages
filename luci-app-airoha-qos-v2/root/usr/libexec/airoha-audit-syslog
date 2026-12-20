@@ -1,0 +1,382 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Clean-room Syslog audit forwarder for /proc/net/airoha_dpi_audit.
+# Disabled by default in /etc/config/airoha_audit_syslog.
+# Emits RFC5424+JSON, CEF, or JSON lines to local logger or remote UDP/TCP syslog.
+
+AUDIT_PROC=/proc/net/airoha_dpi_audit
+RUN_DIR=/var/run/airoha-qos-v2
+STATE_FILE="$RUN_DIR/syslog.json"
+CURSOR_FILE="$RUN_DIR/syslog.cursor"
+STATS_FILE="$RUN_DIR/syslog.stats"
+STOPPING=0
+
+on_stop() { STOPPING=1; }
+trap on_stop INT TERM HUP
+
+ensure_dirs() {
+	[ -L "$RUN_DIR" ] && return 1
+	mkdir -p -m 0700 "$RUN_DIR" 2>/dev/null || return 1
+	return 0
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+valid_host() {
+	case "$1" in
+		''|-*|*[^A-Za-z0-9.:-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+get_opt() {
+	local val
+	val="$(uci -q get "airoha_audit_syslog.syslog.$1" 2>/dev/null)"
+	[ -n "$val" ] && printf '%s' "$val" || printf '%s' "$2"
+}
+
+facility_num() {
+	case "$1" in
+		kern) echo 0 ;; user) echo 1 ;; mail) echo 2 ;; daemon) echo 3 ;;
+		auth) echo 4 ;; syslog) echo 5 ;; lpr) echo 6 ;; news) echo 7 ;;
+		local0) echo 16 ;; local1) echo 17 ;; local2) echo 18 ;; local3) echo 19 ;;
+		local4) echo 20 ;; local5) echo 21 ;; local6) echo 22 ;; local7) echo 23 ;;
+		*) echo 21 ;;
+	esac
+}
+
+severity_num() {
+	case "$1" in
+		emerg) echo 0 ;; alert) echo 1 ;; crit) echo 2 ;; err) echo 3 ;;
+		warning|warn) echo 4 ;; notice) echo 5 ;; info) echo 6 ;; debug) echo 7 ;;
+		*) echo 6 ;;
+	esac
+}
+
+load_stats() {
+	SENT=0; FAILED=0; LAST_SEND=0; LAST_ERR=""
+	if [ -r "$STATS_FILE" ]; then
+		IFS='	' read -r SENT FAILED LAST_SEND LAST_ERR < "$STATS_FILE" || true
+	fi
+	is_uint "$SENT" || SENT=0
+	is_uint "$FAILED" || FAILED=0
+	is_uint "$LAST_SEND" || LAST_SEND=0
+}
+
+save_stats() {
+	ensure_dirs || return 0
+	printf '%s\t%s\t%s\t%s\n' "$SENT" "$FAILED" "$LAST_SEND" "$LAST_ERR" > "$STATS_FILE.tmp" && \
+		chmod 0600 "$STATS_FILE.tmp" && mv -f "$STATS_FILE.tmp" "$STATS_FILE" || rm -f "$STATS_FILE.tmp"
+}
+
+write_status() {
+	local running="$1" enabled="$2" mode="$3"
+	local now tmp
+	ensure_dirs || return 0
+	now="$(date +%s 2>/dev/null || echo 0)"
+	tmp="$STATE_FILE.$$.tmp"
+	awk -v run="$running" -v en="$enabled" -v md="$mode" \
+		-v sent="$SENT" -v fail="$FAILED" -v ls="$LAST_SEND" -v err="$LAST_ERR" -v ts="$now" '
+	function jesc(s) {
+		gsub(/\\/, "\\\\", s)
+		gsub(/"/, "\\\"", s)
+		gsub(/\r/, "", s)
+		gsub(/\n/, " ", s)
+		return s
+	}
+	BEGIN {
+		printf "{\"running\":%s,\"enabled\":%s,\"mode\":\"%s\",\"sent\":%d,\"failed\":%d,\"last_send\":%d,\"last_error\":\"%s\",\"updated_at\":%s}\n",
+			(run == "1" ? "true" : "false"), (en == "1" ? "true" : "false"),
+			jesc(md), sent + 0, fail + 0, ls + 0, jesc(err), ts
+	}' > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$STATE_FILE" || rm -f "$tmp"
+}
+
+emit_line() {
+	local mode="$1" server="$2" port="$3" fac="$4" sev="$5" line="$6"
+	case "$mode" in
+		local)
+			logger -p "${fac}.${sev}" -t airoha-dpi -- "$line" >/dev/null 2>&1
+			return $?
+			;;
+		udp)
+			valid_host "$server" || return 1
+			if [ -r /usr/lib/ucode/socket.so ] && command -v ucode >/dev/null 2>&1; then
+				ucode -e '
+					import * as net from "socket";
+					let h = ARGV[0], p = int(ARGV[1]), msg = ARGV[2];
+					let fam = (index(h, ":") >= 0) ? net.AF_INET6 : net.AF_INET;
+					let s = net.create(fam, net.SOCK_DGRAM);
+					if (!s) exit(1);
+					let ok = (s.send(msg, 0, { family: fam, address: h, port: p }) == length(msg));
+					s.close();
+					exit(ok ? 0 : 1);
+				' -- "$server" "$port" "$line" >/dev/null 2>&1
+				return $?
+			fi
+			if logger -n "$server" -P "$port" -d -p "${fac}.${sev}" -t airoha-dpi -- "$line" >/dev/null 2>&1; then
+				return 0
+			fi
+			if command -v nc >/dev/null 2>&1; then
+				printf '%s\n' "$line" | nc -u -w 1 "$server" "$port" >/dev/null 2>&1
+				return $?
+			fi
+			return 1
+			;;
+		tcp)
+			valid_host "$server" || return 1
+			if [ -r /usr/lib/ucode/socket.so ] && command -v ucode >/dev/null 2>&1; then
+				ucode -e '
+					import * as net from "socket";
+					let h = ARGV[0], p = int(ARGV[1]), msg = ARGV[2] + "\n";
+					let fam = (index(h, ":") >= 0) ? net.AF_INET6 : net.AF_INET;
+					let s = net.create(fam, net.SOCK_STREAM);
+					if (!s || !s.connect({ family: fam, address: h, port: p })) exit(1);
+					let ok = (s.send(msg, 0) == length(msg));
+					s.close();
+					exit(ok ? 0 : 1);
+				' -- "$server" "$port" "$line" >/dev/null 2>&1
+				return $?
+			fi
+			if logger -n "$server" -P "$port" -T -p "${fac}.${sev}" -t airoha-dpi -- "$line" >/dev/null 2>&1; then
+				return 0
+			fi
+			if command -v nc >/dev/null 2>&1; then
+				printf '%s\n' "$line" | nc -w 2 "$server" "$port" >/dev/null 2>&1
+				return $?
+			fi
+			return 1
+			;;
+	esac
+	return 1
+}
+
+format_probe() {
+	local fmt="$1" pri="$2" rhost="$3"
+	local iso
+	iso="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo 1970-01-01T00:00:00Z)"
+	case "$fmt" in
+		cef)
+			printf 'CEF:0|Airoha|QoS-v2|1.0|0|DPI Probe|3|msg=connectivity test dvchost=%s' "$rhost"
+			;;
+		json)
+			printf '{"ts":"%s","router":"%s","event":"probe","ok":true}' "$iso" "$rhost"
+			;;
+		*)
+			printf '<%d>1 %s %s airoha-dpi - probe - {"event":"probe","ok":true}' "$pri" "$iso" "$rhost"
+			;;
+	esac
+}
+
+process_new_events() {
+	local mode="$1" server="$2" port="$3" fmt="$4" fac="$5" sev="$6" pri="$7" rhost="$8" fapp="$9" inc_src="${10}" inc_dst="${11}"
+	[ -r "$AUDIT_PROC" ] || return 0
+	ensure_dirs || return 1
+
+	local last_ts="0" last_line=""
+	if [ -r "$CURSOR_FILE" ]; then
+		IFS='	' read -r last_ts last_line < "$CURSOR_FILE" || true
+	fi
+	[ -n "$last_ts" ] || last_ts="0"
+
+	local iso tmp_lines new_cursor
+	iso="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo 1970-01-01T00:00:00Z)"
+	tmp_lines="$RUN_DIR/syslog.lines.$$.tmp"
+	new_cursor="$RUN_DIR/syslog.cursor.$$.tmp"
+
+	awk -v last_ts="$last_ts" -v last_line="$last_line" \
+		-v fmt="$fmt" -v pri="$pri" -v iso="$iso" -v rhost="$rhost" \
+		-v fapp="$fapp" -v isrc="$inc_src" -v idst="$inc_dst" \
+		-v cfile="$new_cursor" '
+	function jesc(s) {
+		gsub(/\\/, "\\\\", s)
+		gsub(/"/, "\\\"", s)
+		gsub(/\r/, "", s)
+		gsub(/\n/, "", s)
+		gsub(/\t/, " ", s)
+		return s
+	}
+	function cef_esc(s) {
+		gsub(/\\/, "\\\\", s)
+		gsub(/=/, "\\=", s)
+		gsub(/\|/, "\\|", s)
+		return s
+	}
+	BEGIN {
+		seen_cur = 0
+		cur_ts = last_ts + 0
+		cur_line = last_line
+		checked_wrap = 0
+	}
+	{
+		ts = ""; src = ""; dst = ""; proto = ""; dport = ""; app = ""; host = ""
+		for (i = 1; i <= NF; i++) {
+			eq = index($i, "=")
+			if (eq == 0) continue
+			k = substr($i, 1, eq - 1)
+			v = substr($i, eq + 1)
+			if (k == "ts") ts = v
+			else if (k == "src") src = v
+			else if (k == "dst") dst = v
+			else if (k == "proto") proto = v
+			else if (k == "dport") dport = v
+			else if (k == "app") app = v
+			else if (k == "host") host = v
+		}
+		if (ts == "") next
+		if (!checked_wrap) {
+			checked_wrap = 1
+			if ((ts + 0) < (last_ts + 0)) {
+				last_ts = "0"
+				last_line = ""
+				cur_ts = 0
+				cur_line = ""
+			}
+		}
+		if ((ts + 0) < (last_ts + 0)) next
+		if (ts == last_ts && last_line != "" && $0 == last_line) {
+			seen_cur = 1
+			next
+		}
+		if (ts == last_ts && last_line != "" && !seen_cur) next
+
+		if (fapp != "" && app != fapp && index(tolower(host), tolower(fapp)) == 0) {
+			cur_ts = ts
+			cur_line = $0
+			next
+		}
+		json_body = sprintf("{\"ts\":%s,\"router\":\"%s\",\"proto\":\"%s\",\"dport\":%d,\"app\":%d,\"host\":\"%s\"",
+			ts, jesc(rhost), jesc(proto), dport + 0, app + 0, jesc(host))
+		if (isrc == "1") json_body = json_body sprintf(",\"src\":\"%s\"", jesc(src))
+		if (idst == "1") json_body = json_body sprintf(",\"dst\":\"%s\"", jesc(dst))
+		json_body = json_body "}"
+
+		if (fmt == "cef") {
+			ext = sprintf("proto=%s dpt=%d cs1=%s cs1Label=host", cef_esc(proto), dport + 0, cef_esc(host))
+			if (isrc == "1") ext = ext " src=" cef_esc(src)
+			if (idst == "1") ext = ext " dst=" cef_esc(dst)
+			printf "CEF:0|Airoha|QoS-v2|1.0|%d|DPI Match|3|%s\n", app + 0, ext
+		} else if (fmt == "json") {
+			print json_body
+		} else {
+			printf "<%d>1 %s %s airoha-dpi - audit - %s\n", pri, iso, rhost, json_body
+		}
+		cur_ts = ts
+		cur_line = $0
+	}
+	END {
+		if (cur_line != "")
+			printf "%s\t%s\n", cur_ts, cur_line > cfile
+	}' "$AUDIT_PROC" > "$tmp_lines"
+
+	if [ -s "$new_cursor" ]; then
+		chmod 0600 "$new_cursor"
+		mv -f "$new_cursor" "$CURSOR_FILE"
+	else
+		rm -f "$new_cursor"
+	fi
+
+	while IFS= read -r msg; do
+		[ -n "$msg" ] || continue
+		if emit_line "$mode" "$server" "$port" "$fac" "$sev" "$msg"; then
+			SENT=$((SENT + 1))
+			LAST_SEND="$(date +%s 2>/dev/null || echo 0)"
+			LAST_ERR=""
+		else
+			FAILED=$((FAILED + 1))
+			LAST_ERR="syslog send failed ($mode)"
+		fi
+	done < "$tmp_lines"
+	rm -f "$tmp_lines"
+	save_stats
+}
+
+cmd="${1:-daemon}"
+load_stats
+
+mode="$(get_opt mode local)"
+case "$mode" in local|udp|tcp) ;; *) mode="local" ;; esac
+server="$(get_opt server '')"
+port="$(get_opt port 514)"
+is_uint "$port" || port=514
+[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || port=514
+fmt="$(get_opt format rfc5424_json)"
+case "$fmt" in rfc5424_json|cef|json) ;; *) fmt="rfc5424_json" ;; esac
+fac="$(get_opt facility local5)"
+sev="$(get_opt severity info)"
+pri=$(( $(facility_num "$fac") * 8 + $(severity_num "$sev") ))
+rhost="$(get_opt hostname '')"
+[ -n "$rhost" ] || rhost="$(uci -q get system.@system[0].hostname 2>/dev/null || uname -n 2>/dev/null || echo airoha)"
+case "$rhost" in
+	''|*[!A-Za-z0-9._-]*) rhost="airoha" ;;
+esac
+
+case "$cmd" in
+	reset)
+		SENT=0; FAILED=0; LAST_SEND=0; LAST_ERR=""
+		save_stats
+		write_status 0 "$(get_opt enabled 0)" "$mode"
+		exit 0
+		;;
+	clear)
+		ensure_dirs
+		rm -f "$CURSOR_FILE"
+		LAST_ERR=""
+		save_stats
+		write_status 0 "$(get_opt enabled 0)" "$mode"
+		exit 0
+		;;
+	test)
+		probe="$(format_probe "$fmt" "$pri" "$rhost")"
+		if emit_line "$mode" "$server" "$port" "$fac" "$sev" "$probe"; then
+			LAST_SEND="$(date +%s 2>/dev/null || echo 0)"
+			LAST_ERR=""
+			save_stats
+			echo "ok"
+			exit 0
+		fi
+		FAILED=$((FAILED + 1))
+		LAST_ERR="syslog test failed ($mode)"
+		save_stats
+		echo "$LAST_ERR" >&2
+		exit 1
+		;;
+esac
+
+enabled="$(get_opt enabled 0)"
+interval_s="$(get_opt interval_s 5)"
+is_uint "$interval_s" || interval_s=5
+[ "$interval_s" -ge 1 ] || interval_s=1
+[ "$interval_s" -le 300 ] || interval_s=300
+filter_app="$(get_opt filter_app '')"
+inc_src="$(get_opt include_src 1)"
+inc_dst="$(get_opt include_dst 1)"
+
+if [ "$enabled" != "1" ]; then
+	write_status 0 0 "$mode"
+	exit 0
+fi
+
+if [ "$cmd" = "once" ]; then
+	process_new_events "$mode" "$server" "$port" "$fmt" "$fac" "$sev" "$pri" "$rhost" "$filter_app" "$inc_src" "$inc_dst"
+	write_status 0 1 "$mode"
+	exit 0
+fi
+
+while [ "$STOPPING" -eq 0 ]; do
+	process_new_events "$mode" "$server" "$port" "$fmt" "$fac" "$sev" "$pri" "$rhost" "$filter_app" "$inc_src" "$inc_dst"
+	write_status 1 1 "$mode"
+	slept=0
+	while [ "$slept" -lt "$interval_s" ] && [ "$STOPPING" -eq 0 ]; do
+		sleep 1
+		slept=$((slept + 1))
+	done
+done
+
+write_status 0 1 "$mode"
+exit 0

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Sync persisted DPI rules into kmod-airoha-dpi (/proc/net/airoha_dpi, top-byte
-// ct->mark 0xff000000), maintain inet airoha_qos_v2 DSCP remarking rules, and arm
-// the fw4 early-packet DPI offload gate cleanly on OpenWrt Airoha SoCs.
+// ct->mark 0xff000000), sync up to 32 per-MAC host policies into
+// /proc/net/airoha_qos_hosts, maintain inet airoha_qos_v2 DSCP/rate/block/host
+// rules, and arm the fw4 early-packet DPI offload gate cleanly on Airoha SoCs.
 
 'use strict';
 
@@ -11,12 +12,28 @@ import { access, open, popen, readfile, unlink, writefile } from 'fs';
 import { cursor } from 'uci';
 
 const DPI_PROC = '/proc/net/airoha_dpi';
+const HOSTS_PROC = '/proc/net/airoha_qos_hosts';
 const DPI_JSON = '/etc/airoha-qos-v2/dpi.json';
 const NFT_FILE = '/tmp/airoha-qos-v2.nft';
 const NFT_TABLE = 'airoha_qos_v2';
+const MAX_HOSTS = 32;
 
 function valid_app_name(name) {
-	return type(name) == 'string' && match(name, /^[A-Za-z0-9_.-]{1,31}$/) != null;
+	return type(name) == 'string' && match(name, /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,30}$/) != null;
+}
+
+function valid_mac(mac) {
+	if (type(mac) != 'string')
+		return false;
+	let s = lc(trim(mac));
+	if (match(s, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/) == null)
+		return false;
+	if (s == '00:00:00:00:00:00' || s == 'ff:ff:ff:ff:ff:ff')
+		return false;
+	let first = int('0x' + substr(s, 0, 2));
+	if ((first & 1) != 0)
+		return false;
+	return true;
 }
 
 function nft_bin() {
@@ -46,6 +63,38 @@ function load_cfg() {
 	return cfg;
 }
 
+function load_hosts() {
+	let out = [];
+	let seen = {};
+	let u = cursor();
+	if (!u || !u.load('airoha_qos_v2'))
+		return out;
+	u.foreach('airoha_qos_v2', 'host', (s) => {
+		if (length(out) >= MAX_HOSTS)
+			return;
+		if ((s.enabled ?? '1') != '1')
+			return;
+		if (!valid_mac(s.mac))
+			return;
+		let mac = lc(trim(s.mac));
+		if (seen[mac])
+			return;
+		seen[mac] = true;
+		let up = int(s.up_kbps ?? '0');
+		let down = int(s.down_kbps ?? '0');
+		if (up < 0) up = 0;
+		if (up > 10000000) up = 10000000;
+		if (down < 0) down = 0;
+		if (down > 10000000) down = 10000000;
+		push(out, {
+			mac: mac,
+			up_kbps: up,
+			down_kbps: down
+		});
+	});
+	return out;
+}
+
 function load_rules() {
 	if (!access(DPI_JSON, 'r'))
 		return [];
@@ -63,6 +112,9 @@ function load_rules() {
 			let app = '' + r.app;
 			if (!valid_app_name(app))
 				continue;
+			let enabled = (r.enabled === false || r.enabled === 0 || r.enabled === '0') ? false : true;
+			let action = (r.action == 'block' || r.action == 'dscp' || r.action == 'limit')
+				? r.action : 'limit';
 			let aid = (r.app_id != null && int(r.app_id) >= 1 && int(r.app_id) <= 255)
 				? int(r.app_id) : null;
 			if (aid != null && !used_ids[aid]) {
@@ -70,11 +122,19 @@ function load_rules() {
 			} else {
 				aid = null;
 			}
+			let rate = r.rate_kbps != null ? int(r.rate_kbps) : 0;
+			if (rate < 0) rate = 0;
+			if (rate > 10000000) rate = 10000000;
+			let dscp = r.dscp != null ? int(r.dscp) : 0;
+			if (dscp < 0) dscp = 0;
+			if (dscp > 63) dscp = 63;
 			push(out, {
 				app: app,
 				app_id: aid,
-				rate_kbps: r.rate_kbps != null ? int(r.rate_kbps) : 0,
-				dscp: r.dscp != null ? int(r.dscp) : 0
+				rate_kbps: rate,
+				dscp: dscp,
+				action: action,
+				enabled: enabled
 			});
 		}
 		for (let r in out) {
@@ -93,21 +153,34 @@ function load_rules() {
 	}
 }
 
-function write_proc(line) {
-	let fd = open(DPI_PROC, 'w');
+function write_proc(path, line) {
+	let fd = open(path, 'w');
 	if (!fd) return false;
 	fd.write(line);
 	fd.close();
 	return true;
 }
 
-function sync_proc(rules) {
+function sync_proc_dpi(rules) {
 	if (!access(DPI_PROC, 'w'))
 		return false;
-	write_proc('clear\n');
+	write_proc(DPI_PROC, 'clear\n');
 	for (let r in rules) {
+		if (!r.enabled)
+			continue;
 		if (r.app_id != null && r.app_id >= 1 && r.app_id <= 255 && valid_app_name(r.app))
-			write_proc(sprintf('add %d %s\n', r.app_id, r.app));
+			write_proc(DPI_PROC, sprintf('add %d %s\n', r.app_id, r.app));
+	}
+	return true;
+}
+
+function sync_proc_hosts(hosts) {
+	if (!access(HOSTS_PROC, 'w'))
+		return false;
+	write_proc(HOSTS_PROC, 'clear\n');
+	for (let h in hosts) {
+		if (valid_mac(h.mac))
+			write_proc(HOSTS_PROC, sprintf('add %s %d %d\n', h.mac, h.up_kbps, h.down_kbps));
 	}
 	return true;
 }
@@ -169,11 +242,31 @@ function apply_fw4_gate(want_gate) {
 	system(cmd);
 }
 
-function apply_nft(cfg, rules) {
+function has_active_dpi_rules(rules) {
+	for (let r in rules)
+		if (r.enabled)
+			return true;
+	return false;
+}
+
+function apply_nft(cfg, rules, hosts) {
 	let nft = nft_bin();
 	if (!nft) return;
 
-	if (!cfg.enabled || length(rules) == 0 || (!cfg.nft_dscp && !cfg.nft_ratelimit)) {
+	let active_rules = [];
+	for (let r in rules) {
+		if (r.enabled && r.app_id != null && r.app_id >= 1 && r.app_id <= 255 && valid_app_name(r.app))
+			push(active_rules, r);
+	}
+
+	let need_dpi = (length(active_rules) > 0) && (cfg.nft_dscp || cfg.nft_ratelimit);
+	let need_block = false;
+	for (let r in active_rules)
+		if (r.action == 'block')
+			need_block = true;
+	let need_hosts = (length(hosts) > 0);
+
+	if (!cfg.enabled || (!need_dpi && !need_block && !need_hosts)) {
 		system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
 		return;
 	}
@@ -181,27 +274,58 @@ function apply_nft(cfg, rules) {
 	let lines = [
 		sprintf('add table inet %s', NFT_TABLE),
 		sprintf('flush table inet %s', NFT_TABLE),
-		sprintf('table inet %s {', NFT_TABLE),
-		'\tchain postrouting {',
-		'\t\ttype filter hook postrouting priority -5; policy accept;'
+		sprintf('table inet %s {', NFT_TABLE)
 	];
 
-	for (let r in rules) {
-		if (r.app_id == null || r.app_id < 1 || r.app_id > 255 || !valid_app_name(r.app))
-			continue;
-		let mask_val = sprintf('0x%02x000000', r.app_id);
-		if (cfg.nft_dscp && r.dscp >= 0 && r.dscp <= 63) {
-			push(lines, sprintf('\t\tct mark and 0xff000000 == %s ip dscp set %d counter comment "dpi:%s"', mask_val, r.dscp, r.app));
-			push(lines, sprintf('\t\tct mark and 0xff000000 == %s ip6 dscp set %d counter comment "dpi:%s"', mask_val, r.dscp, r.app));
+	if (need_hosts) {
+		push(lines, '\tchain forward_hosts {');
+		push(lines, '\t\ttype filter hook forward priority -5; policy accept;');
+		for (let h in hosts) {
+			if (!valid_mac(h.mac)) continue;
+			push(lines, sprintf('\t\tmeta iiftype ether ether saddr %s counter comment "host-up:%s"', h.mac, h.mac));
+			if (h.up_kbps > 0) {
+				let up_kb = int(h.up_kbps / 8);
+				if (up_kb < 1) up_kb = 1;
+				push(lines, sprintf('\t\tmeta iiftype ether ether saddr %s limit rate over %d kbytes/second burst 32 kbytes drop comment "host-up-lim:%s"', h.mac, up_kb, h.mac));
+			}
 		}
-		if (cfg.nft_ratelimit && r.rate_kbps > 0) {
-			let kbps_bytes = int(r.rate_kbps / 8);
-			if (kbps_bytes < 1) kbps_bytes = 1;
-			push(lines, sprintf('\t\tct mark and 0xff000000 == %s limit rate over %d kbytes/second burst 32 kbytes drop comment "dpi-rate:%s"', mask_val, kbps_bytes, r.app));
-		}
+		push(lines, '\t}');
 	}
 
-	push(lines, '\t}');
+	if (need_dpi || need_block || need_hosts) {
+		push(lines, '\tchain postrouting {');
+		push(lines, '\t\ttype filter hook postrouting priority -5; policy accept;');
+
+		for (let h in hosts) {
+			if (!valid_mac(h.mac)) continue;
+			push(lines, sprintf('\t\tmeta oiftype ether ether daddr %s counter comment "host-down:%s"', h.mac, h.mac));
+			if (h.down_kbps > 0) {
+				let dn_kb = int(h.down_kbps / 8);
+				if (dn_kb < 1) dn_kb = 1;
+				push(lines, sprintf('\t\tmeta oiftype ether ether daddr %s limit rate over %d kbytes/second burst 32 kbytes drop comment "host-down-lim:%s"', h.mac, dn_kb, h.mac));
+			}
+		}
+
+		for (let r in active_rules) {
+			let mask_val = sprintf('0x%02x000000', r.app_id);
+			if (r.action == 'block') {
+				push(lines, sprintf('\t\tct mark and 0xff000000 == %s counter drop comment "dpi-block:%s"', mask_val, r.app));
+				continue;
+			}
+			if (cfg.nft_dscp && r.dscp >= 0 && r.dscp <= 63) {
+				push(lines, sprintf('\t\tct mark and 0xff000000 == %s ip dscp set %d counter comment "dpi:%s"', mask_val, r.dscp, r.app));
+				push(lines, sprintf('\t\tct mark and 0xff000000 == %s ip6 dscp set %d counter comment "dpi:%s"', mask_val, r.dscp, r.app));
+			}
+			if (cfg.nft_ratelimit && r.action == 'limit' && r.rate_kbps > 0) {
+				let kbps_bytes = int(r.rate_kbps / 8);
+				if (kbps_bytes < 1) kbps_bytes = 1;
+				push(lines, sprintf('\t\tct mark and 0xff000000 == %s limit rate over %d kbytes/second burst 32 kbytes drop comment "dpi-rate:%s"', mask_val, kbps_bytes, r.app));
+			}
+		}
+
+		push(lines, '\t}');
+	}
+
 	push(lines, '}');
 	writefile(NFT_FILE, join('\n', lines) + '\n');
 	system([nft, '-f', NFT_FILE]);
@@ -211,28 +335,46 @@ function apply_nft(cfg, rules) {
 let mode = ARGV[0] || 'apply';
 let cfg = load_cfg();
 let rules = load_rules();
+let hosts = load_hosts();
 
 if (mode == 'stop') {
 	if (access(DPI_PROC, 'w'))
-		write_proc('clear\n');
+		write_proc(DPI_PROC, 'clear\n');
+	if (access(HOSTS_PROC, 'w'))
+		write_proc(HOSTS_PROC, 'clear\n');
 	let nft = nft_bin();
 	if (nft)
 		system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
 	apply_fw4_gate(false);
 }
 else if (mode == 'gate-only') {
-	let want_gate = cfg.enabled && cfg.dpi_gate && access(DPI_PROC, 'r') && length(rules) > 0;
-	apply_nft(cfg, rules);
+	let want_gate = cfg.enabled && cfg.dpi_gate && access(DPI_PROC, 'r') && has_active_dpi_rules(rules);
+	apply_nft(cfg, rules, hosts);
 	apply_fw4_gate(want_gate);
+}
+else if (mode == 'hosts-only') {
+	if (cfg.enabled) {
+		sync_proc_hosts(hosts);
+		apply_nft(cfg, rules, hosts);
+	} else {
+		if (access(HOSTS_PROC, 'w'))
+			write_proc(HOSTS_PROC, 'clear\n');
+		let nft = nft_bin();
+		if (nft)
+			system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
+	}
 }
 else {
 	if (cfg.enabled) {
-		sync_proc(rules);
-		apply_nft(cfg, rules);
-		apply_fw4_gate(cfg.dpi_gate && access(DPI_PROC, 'r') && length(rules) > 0);
+		sync_proc_dpi(rules);
+		sync_proc_hosts(hosts);
+		apply_nft(cfg, rules, hosts);
+		apply_fw4_gate(cfg.dpi_gate && access(DPI_PROC, 'r') && has_active_dpi_rules(rules));
 	} else {
 		if (access(DPI_PROC, 'w'))
-			write_proc('clear\n');
+			write_proc(DPI_PROC, 'clear\n');
+		if (access(HOSTS_PROC, 'w'))
+			write_proc(HOSTS_PROC, 'clear\n');
 		let nft = nft_bin();
 		if (nft)
 			system([nft, 'delete', 'table', 'inet', NFT_TABLE]);

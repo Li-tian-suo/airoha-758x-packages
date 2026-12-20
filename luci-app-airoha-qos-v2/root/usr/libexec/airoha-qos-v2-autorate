@@ -1,0 +1,256 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Clean-room RTT EWMA autorate latency monitor for Airoha QoS v2.
+# Disabled by default in /etc/config/airoha_qos_v2. When enabled, adjusts the
+# QDMA egress shaper (and existing root tc tbf if present) smoothly between
+# min and max kbps whenever reflector delta-RTT exceeds configured bounds.
+
+RUN_DIR=/var/run/airoha-qos-v2
+STATE_FILE="$RUN_DIR/autorate.json"
+CTL_BIN=/usr/sbin/airoha-soc-ctl
+STOPPING=0
+ONCE=0
+
+[ "$1" = "--once" ] && ONCE=1
+
+on_stop() {
+	STOPPING=1
+}
+trap on_stop INT TERM HUP
+
+ensure_run_dir() {
+	[ -L "$RUN_DIR" ] && return 1
+	mkdir -p -m 0700 "$RUN_DIR" 2>/dev/null || return 1
+	return 0
+}
+
+valid_host() {
+	case "$1" in
+		''|-*|*[^A-Za-z0-9.:-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+get_opt() {
+	local val
+	val="$(uci -q get "airoha_qos_v2.autorate.$1" 2>/dev/null)"
+	[ -n "$val" ] && printf '%s' "$val" || printf '%s' "$2"
+}
+
+write_state() {
+	local running="$1" state="$2" backend="$3" refl="$4" rtt="$5" base="$6" delta="$7" up="$8" dn="$9" up_min="${10}" up_max="${11}" dn_min="${12}" dn_max="${13}"
+	local now tmp
+	ensure_run_dir || return 0
+	now="$(date +%s 2>/dev/null || echo 0)"
+	tmp="$STATE_FILE.$$.tmp"
+	awk -v run="$running" -v st="$state" -v be="$backend" -v rf="$refl" \
+		-v rtt="$rtt" -v base="$base" -v dlt="$delta" \
+		-v up="$up" -v dn="$dn" -v umin="$up_min" -v umax="$up_max" \
+		-v dmin="$dn_min" -v dmax="$dn_max" -v ts="$now" '
+	function jesc(s) {
+		gsub(/\\/, "\\\\", s)
+		gsub(/"/, "\\\"", s)
+		return s
+	}
+	function jnum(s) {
+		return (s ~ /^[0-9]+(\.[0-9]+)?$/) ? s : "null"
+	}
+	BEGIN {
+		printf "{\"running\":%s,\"state\":\"%s\",\"backend\":\"%s\",\"reflector\":\"%s\",\"rtt_ms\":%s,\"baseline_ms\":%s,\"delta_ms\":%s,\"up_kbps\":%d,\"down_kbps\":%d,\"up_min_kbps\":%d,\"up_max_kbps\":%d,\"down_min_kbps\":%d,\"down_max_kbps\":%d,\"updated_at\":%s}\n",
+			(run == "1" ? "true" : "false"), jesc(st), jesc(be), jesc(rf),
+			jnum(rtt), jnum(base), jnum(dlt),
+			up + 0, dn + 0, umin + 0, umax + 0, dmin + 0, dmax + 0, ts
+	}' > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$STATE_FILE" || rm -f "$tmp"
+}
+
+find_tc() {
+	for p in /usr/libexec/tc-tiny /usr/libexec/tc-full /sbin/tc /usr/sbin/tc; do
+		[ -x "$p" ] && { printf '%s' "$p"; return 0; }
+	done
+	return 1
+}
+
+apply_rates() {
+	local wan_dev="$1" qch="$2" up_kbps="$3" dn_kbps="$4"
+	local applied="monitor_only" tc_bin
+	if [ -x "$CTL_BIN" ]; then
+		local ubps dbps dch
+		ubps=$((up_kbps * 1000))
+		if "$CTL_BIN" qos set-shaper --channel "$qch" --queue 0 --rate "$ubps" >/dev/null 2>&1; then
+			applied="qdma:ch${qch}"
+		fi
+		dch=$((qch + 1))
+		if [ "$dch" -le 31 ]; then
+			dbps=$((dn_kbps * 1000))
+			"$CTL_BIN" qos set-shaper --channel "$dch" --queue 0 --rate "$dbps" >/dev/null 2>&1 || true
+		fi
+	fi
+	if [ -n "$wan_dev" ] && [ -d "/sys/class/net/$wan_dev" ]; then
+		tc_bin="$(find_tc)"
+		if [ -n "$tc_bin" ]; then
+			local qshow handle
+			qshow="$("$tc_bin" qdisc show dev "$wan_dev" 2>/dev/null || true)"
+			handle="$(printf '%s\n' "$qshow" | awk '$1 == "qdisc" && $2 == "tbf" && /root/ { print $3; exit }')"
+			if [ -n "$handle" ]; then
+				"$tc_bin" qdisc change dev "$wan_dev" root handle "$handle" tbf rate "${up_kbps}kbit" burst 65536 latency 40ms >/dev/null 2>&1 && \
+					applied="${applied}+tc:${wan_dev}" || true
+			fi
+		fi
+	fi
+	printf '%s' "$applied"
+}
+
+enabled="$(get_opt enabled 0)"
+if [ "$enabled" != "1" ]; then
+	write_state 0 "disabled" "none" "" "null" "null" "null" 0 0 0 0 0 0
+	exit 0
+fi
+
+wan_dev="$(get_opt wan_dev eth0)"
+case "$wan_dev" in
+	*[!A-Za-z0-9_.-]*) wan_dev="eth0" ;;
+esac
+qch="$(get_opt qdma_channel 0)"
+is_uint "$qch" || qch=0
+[ "$qch" -le 31 ] || qch=0
+
+reflectors="$(get_opt reflectors '1.1.1.1 8.8.8.8 223.5.5.5')"
+interval_ms="$(get_opt interval_ms 1000)"
+is_uint "$interval_ms" || interval_ms=1000
+[ "$interval_ms" -ge 500 ] || interval_ms=500
+[ "$interval_ms" -le 10000 ] || interval_ms=10000
+sleep_s=$(( (interval_ms + 999) / 1000 ))
+[ "$sleep_s" -ge 1 ] || sleep_s=1
+
+up_min="$(get_opt up_min_kbps 20000)"
+up_base="$(get_opt up_base_kbps 100000)"
+up_max="$(get_opt up_max_kbps 300000)"
+dn_min="$(get_opt down_min_kbps 50000)"
+dn_base="$(get_opt down_base_kbps 300000)"
+dn_max="$(get_opt down_max_kbps 900000)"
+rtt_low="$(get_opt rtt_low_ms 10)"
+rtt_high="$(get_opt rtt_high_ms 25)"
+
+is_uint "$up_min" || up_min=20000
+is_uint "$up_max" || up_max=300000
+[ "$up_max" -ge "$up_min" ] || up_max="$up_min"
+is_uint "$up_base" || up_base="$up_min"
+[ "$up_base" -lt "$up_min" ] && up_base="$up_min"
+[ "$up_base" -gt "$up_max" ] && up_base="$up_max"
+
+is_uint "$dn_min" || dn_min=50000
+is_uint "$dn_max" || dn_max=900000
+[ "$dn_max" -ge "$dn_min" ] || dn_max="$dn_min"
+is_uint "$dn_base" || dn_base="$dn_min"
+[ "$dn_base" -lt "$dn_min" ] && dn_base="$dn_min"
+[ "$dn_base" -gt "$dn_max" ] && dn_base="$dn_max"
+
+is_uint "$rtt_low" || rtt_low=10
+is_uint "$rtt_high" || rtt_high=25
+[ "$rtt_high" -gt "$rtt_low" ] || rtt_high=$((rtt_low + 5))
+
+cur_up="$up_base"
+cur_dn="$dn_base"
+last_up="$cur_up"
+last_dn="$cur_dn"
+base_rtt=""
+backend="$(apply_rates "$wan_dev" "$qch" "$cur_up" "$cur_dn")"
+idx=0
+
+while [ "$STOPPING" -eq 0 ]; do
+	# Pick round-robin reflector safely
+	host=""
+	count=0
+	for r in $reflectors; do
+		valid_host "$r" || continue
+		count=$((count + 1))
+	done
+	if [ "$count" -eq 0 ]; then
+		reflectors="1.1.1.1 8.8.8.8"
+		count=2
+	fi
+	target=$(( (idx % count) + 1 ))
+	cur=0
+	for r in $reflectors; do
+		valid_host "$r" || continue
+		cur=$((cur + 1))
+		[ "$cur" -eq "$target" ] && { host="$r"; break; }
+	done
+	idx=$((idx + 1))
+
+	ping_out="$(ping -c 1 -W 1 -- "$host" 2>/dev/null || true)"
+	rtt="$(printf '%s\n' "$ping_out" | awk '
+		match($0, /time=[0-9]+(\.[0-9]+)?/) {
+			print substr($0, RSTART + 5, RLENGTH - 5)
+			exit
+		}')"
+
+	state="probe_timeout"
+	delta="null"
+	if [ -n "$rtt" ]; then
+		step="$(awk -v rtt="$rtt" -v base="$base_rtt" \
+			-v lo="$rtt_low" -v hi="$rtt_high" \
+			-v up="$cur_up" -v umin="$up_min" -v umax="$up_max" \
+			-v dn="$cur_dn" -v dmin="$dn_min" -v dmax="$dn_max" '
+		BEGIN {
+			r = rtt + 0
+			if (base == "") {
+				b = r
+			} else {
+				b = base + 0
+				if (r < b) b = b * 0.8 + r * 0.2
+				else b = b * 0.995 + r * 0.005
+			}
+			d = r - b
+			if (d < 0) d = 0
+			if (d >= hi) {
+				up = int(up * 0.85); if (up < umin) up = umin
+				dn = int(dn * 0.85); if (dn < dmin) dn = dmin
+				st = "throttling"
+			} else if (d <= lo) {
+				ustep = int(umax * 0.03); if (ustep < 500) ustep = 500
+				dstep = int(dmax * 0.03); if (dstep < 1000) dstep = 1000
+				up += ustep; if (up > umax) up = umax
+				dn += dstep; if (dn > dmax) dn = dmax
+				st = (up >= umax && dn >= dmax) ? "max_rate" : "recovering"
+			} else {
+				st = "steady"
+			}
+			printf "%.2f\t%.2f\t%s\t%d\t%d\n", b, d, st, up, dn
+		}')"
+		IFS='	' read -r base_rtt delta state cur_up cur_dn <<EOF
+$step
+EOF
+		udiff=$((cur_up - last_up)); [ "$udiff" -lt 0 ] && udiff=$((-udiff))
+		ddiff=$((cur_dn - last_dn)); [ "$ddiff" -lt 0 ] && ddiff=$((-ddiff))
+		if [ $((udiff * 50)) -ge "$last_up" ] || [ $((ddiff * 50)) -ge "$last_dn" ] || \
+		   [ "$cur_up" -eq "$up_min" ] || [ "$cur_up" -eq "$up_max" ]; then
+			backend="$(apply_rates "$wan_dev" "$qch" "$cur_up" "$cur_dn")"
+			last_up="$cur_up"
+			last_dn="$cur_dn"
+		fi
+	fi
+
+	write_state 1 "$state" "$backend" "$host" "${rtt:-null}" "${base_rtt:-null}" "${delta:-null}" \
+		"$cur_up" "$cur_dn" "$up_min" "$up_max" "$dn_min" "$dn_max"
+
+	[ "$ONCE" -eq 1 ] && exit 0
+
+	slept=0
+	while [ "$slept" -lt "$sleep_s" ] && [ "$STOPPING" -eq 0 ]; do
+		sleep 1
+		slept=$((slept + 1))
+	done
+done
+
+write_state 0 "stopped" "$backend" "" "null" "${base_rtt:-null}" "null" \
+	"$cur_up" "$cur_dn" "$up_min" "$up_max" "$dn_min" "$dn_max"
+exit 0

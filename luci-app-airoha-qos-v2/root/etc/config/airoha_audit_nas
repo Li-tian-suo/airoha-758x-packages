@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# WebDAV NAS audit exporter configuration (disabled by default).
+
+config nas 'nas'
+	option enabled '0'
+	option url ''
+	option username ''
+	option password ''
+	option insecure_tls '0'
+	option format 'jsonl'
+	option subdir_layout 'monthly'
+	option interval_s '300'
+	option batch_max '256'
+	option spool_max_kb '1024'
+	option hostname ''
+	option filter_app ''
+	option include_src '1'
+	option include_dst '1'

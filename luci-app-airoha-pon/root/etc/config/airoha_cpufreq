@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Persisted CPU frequency and thermal tuning for Airoha AN7581/AN7583 targets.
+# Disabled by default so stock kernel boot policy is preserved until enabled.
+
+config cpufreq 'main'
+	option enabled '0'
+	option governor 'schedutil'
+	option min_freq ''
+	option max_freq ''
+	option fixed_freq ''
+	option rate_limit_us '100000'

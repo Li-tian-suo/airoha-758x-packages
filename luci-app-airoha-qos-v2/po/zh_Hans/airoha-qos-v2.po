@@ -2,8 +2,8 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: luci-app-airoha-qos-v2\n"
-"POT-Creation-Date: 2026-12-17 21:00+0800\n"
-"PO-Revision-Date: 2026-12-17 21:00+0800\n"
+"POT-Creation-Date: 2026-12-20 05:00+0000\n"
+"PO-Revision-Date: 2026-12-20 05:00+0000\n"
 "Last-Translator: Airoha Open SoC Enablement Stack\n"
 "Language-Team: Simplified Chinese\n"
 "Language: zh_Hans\n"
@@ -12,17 +12,59 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "-- Select DHCP client --"
+msgstr "-- 选择 DHCP 客户端 --"
+
+msgid "/proc/net/airoha_dpi_audit is not present (load kmod-airoha-dpi)."
+msgstr "/proc/net/airoha_dpi_audit 不存在（请加载 kmod-airoha-dpi）。"
+
+msgid "/proc/net/airoha_qos_hosts is not available; host limits are enforced via inet airoha_qos_v2 nftables rules only."
+msgstr "/proc/net/airoha_qos_hosts 不可用；主机限速仅通过 inet airoha_qos_v2 nftables 规则执行。"
+
 msgid "Action"
 msgstr "操作"
 
+msgid "Active QDMA shapers"
+msgstr "活动 QDMA 整形器"
+
+msgid "Active application rules"
+msgstr "活动应用规则"
+
+msgid "Active entries mirror to /proc/net/airoha_qos_hosts (32 slots) and enforce rate limits + live TX/RX byte accounting through nftables inet airoha_qos_v2."
+msgstr "活动条目会镜像到 /proc/net/airoha_qos_hosts（32 个槽位），并通过 nftables inet airoha_qos_v2 执行限速与实时收发字节统计。"
+
 msgid "Active slots"
 msgstr "活动槽位"
+
+msgid "Add or edit application DPI policy"
+msgstr "添加或编辑应用 DPI 策略"
+
+msgid "Add or edit per-MAC host limit"
+msgstr "添加或编辑按 MAC 主机限速"
 
 msgid "Add or update rule"
 msgstr "添加或更新规则"
 
 msgid "Airoha QoS v2"
 msgstr "Airoha QoS v2 驾驶舱"
+
+msgid "All"
+msgstr "全部"
+
+msgid "Allow self-signed TLS"
+msgstr "允许自签名 TLS 证书"
+
+msgid "App & DPI Limits"
+msgstr "应用与 DPI 限速"
+
+msgid "App catalog is unavailable"
+msgstr "应用特征库不可用"
+
+msgid "App filter"
+msgstr "应用过滤"
+
+msgid "App name or ID"
+msgstr "应用名称或 ID"
 
 msgid "Application"
 msgstr "应用"
@@ -33,6 +75,9 @@ msgstr "应用名称必须为 1 到 32 个字符，仅可包含字母、数字�
 msgid "Apply shaper"
 msgstr "应用整形速率"
 
+msgid "Apply shapers + DPI"
+msgstr "应用整形 + DPI"
+
 msgid "Apply weight"
 msgstr "应用权重"
 
@@ -41,6 +86,33 @@ msgstr "应用 DPI 规则失败"
 
 msgid "Applying…"
 msgstr "正在应用…"
+
+msgid "Audit & Export"
+msgstr "审计与导出"
+
+msgid "Audit ring unavailable"
+msgstr "审计环形缓冲区不可用"
+
+msgid "Autorate reduces shaper ceiling by 15% when delta-RTT reaches the high threshold and recovers gently by 3% when delta-RTT stays below the low threshold. Disabled by default."
+msgstr "当 RTT 增量达到高阈值时，自动调速会将整形上限下调 15%；低于低阈值时每次温和恢复 3%。默认关闭。"
+
+msgid "Autorate state"
+msgstr "自动调速状态"
+
+msgid "Batch max"
+msgstr "单批最大条数"
+
+msgid "Block (drop)"
+msgstr "阻断（丢弃）"
+
+msgid "Boottime (s)"
+msgstr "开机时间（秒）"
+
+msgid "Category"
+msgstr "分类"
+
+msgid "Ceiling Up / Down"
+msgstr "上行 / 下行上限"
 
 msgid "Channel"
 msgstr "通道"
@@ -51,20 +123,62 @@ msgstr "通道 %d 队列 %d · 字节 %s · 权重 %s · 整形 %s BPS"
 msgid "Channel %d queue %d: weight %s, shaper %s BPS, packets %s, bytes %s"
 msgstr "通道 %d 队列 %d：权重 %s，整形 %s BPS，报文 %s，字节 %s"
 
+msgid "Clear spool"
+msgstr "清空缓存队列"
+
+msgid "Clear stored password"
+msgstr "清除已保存密码"
+
 msgid "Colour intensity follows the hit count on a linear scale relative to the busiest slot. Slots 0 to 7 form the hardware control-plane cage."
 msgstr "颜色深浅按命中次数相对于最忙槽位的线性比例呈现。槽位 0 至 7 为硬件控制面保留区。"
+
+msgid "Configured"
+msgstr "已配置"
+
+msgid "Configured hosts & live accounting"
+msgstr "已配置主机与实时统计"
+
+msgid "Credentials are passed through a 0600 temporary curl config file and are never returned over ubus RPC."
+msgstr "凭据通过 0600 权限的临时 curl 配置文件传递，绝不会通过 ubus RPC 明文返回。"
+
+msgid "Curated L7 application catalog"
+msgstr "精选 L7 应用特征库"
+
+msgid "DPI offload gate"
+msgstr "DPI 卸载闸门"
 
 msgid "DPI rule applied"
 msgstr "DPI 规则已应用"
 
+msgid "DPI sync only"
+msgstr "仅同步 DPI"
+
 msgid "DSCP"
 msgstr "DSCP 值"
+
+msgid "DSCP (0..63)"
+msgstr "DSCP（0..63）"
+
+msgid "DSCP mark only"
+msgstr "仅标记 DSCP"
 
 msgid "DSCP must be an integer between 0 and 63."
 msgstr "DSCP 必须为 0 到 63 之间的整数。"
 
+msgid "Days"
+msgstr "星期"
+
+msgid "Default DSCP"
+msgstr "默认 DSCP"
+
 msgid "Delete"
 msgstr "删除"
+
+msgid "Delete host policy for \"%s\"?"
+msgstr "删除主机“%s”的限速策略吗？"
+
+msgid "Delete schedule \"%s\"?"
+msgstr "删除定时计划“%s”吗？"
 
 msgid "Delete the DPI rule for \"%s\"?"
 msgstr "删除“%s”的 DPI 规则吗？"
@@ -75,23 +189,242 @@ msgstr "删除规则失败"
 msgid "Deleting rule…"
 msgstr "正在删除规则…"
 
+msgid "Delta RTT"
+msgstr "RTT 增量"
+
+msgid "Dest IP"
+msgstr "目的 IP"
+
+msgid "Destination mode"
+msgstr "发送模式"
+
+msgid "Device"
+msgstr "设备"
+
+msgid "Device name"
+msgstr "设备名称"
+
+msgid "Disable"
+msgstr "禁用"
+
+msgid "Domains / Hint"
+msgstr "域名 / 特征提示"
+
+msgid "Down base (KBPS)"
+msgstr "下行基准（KBPS）"
+
+msgid "Down max (KBPS)"
+msgstr "下行上限（KBPS）"
+
+msgid "Down min (KBPS)"
+msgstr "下行下限（KBPS）"
+
+msgid "Download (KBPS)"
+msgstr "下行速率（KBPS）"
+
+msgid "Download (KBPS, 0=unlimited)"
+msgstr "下行（KBPS，0=不限）"
+
+msgid "Edit"
+msgstr "编辑"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Enable RTT autorate"
+msgstr "启用 RTT 自动调速"
+
+msgid "Enable WebDAV archiver"
+msgstr "启用 WebDAV 归档"
+
+msgid "Enable schedule daemon"
+msgstr "启用定时调度守护进程"
+
+msgid "Enable syslog forwarder"
+msgstr "启用 Syslog 转发"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "End (HH:MM)"
+msgstr "结束时间（HH:MM）"
+
+msgid "Evaluate now"
+msgstr "立即评估"
+
+msgid "Evaluation completed"
+msgstr "评估完成"
+
+msgid "Evaluation failed"
+msgstr "评估失败"
+
+msgid "Facility"
+msgstr "设备类别（Facility）"
+
+msgid "Filter IP, domain, proto…"
+msgstr "筛选 IP、域名、协议…"
+
 msgid "First-packet DPI application rate limiting"
 msgstr "首包 DPI 应用限速"
+
+msgid "Flush now"
+msgstr "立即上传"
+
+msgid "Folder layout"
+msgstr "目录布局"
+
+msgid "Format"
+msgstr "格式"
+
+msgid "Global toggles saved and applied"
+msgstr "全局开关已保存并生效"
+
+msgid "Hits (pkts / bytes)"
+msgstr "命中（报文 / 字节）"
+
+msgid "Host policy saved"
+msgstr "主机策略已保存"
+
+msgid "Host policy slots used: %d / %d"
+msgstr "主机策略槽位已用：%d / %d"
+
+msgid "Host status unavailable"
+msgstr "主机状态不可用"
+
+msgid "Hostname tag"
+msgstr "主机名标签"
+
+msgid "ID (optional)"
+msgstr "标识 ID（可选）"
 
 msgid "IFC 64-slot hardware audit"
 msgstr "IFC 64 槽位硬件审计"
 
+msgid "IFC MIB read reported error %d."
+msgstr "IFC MIB 读取返回错误 %d。"
+
 msgid "IFC classifier counters are unavailable"
 msgstr "IFC 分类器计数器不可用"
+
+msgid "Include dst"
+msgstr "包含目的 IP"
+
+msgid "Include src"
+msgstr "包含源 IP"
+
+msgid "Interval (s)"
+msgstr "间隔（秒）"
+
+msgid "Kernel DPI"
+msgstr "内核 DPI"
+
+msgid "Leave blank to keep"
+msgstr "留空保持原密码"
+
+msgid "Live DPI audit ring"
+msgstr "实时 DPI 审计缓冲"
+
+msgid "Local logger"
+msgstr "本地日志（logger）"
+
+msgid "MAC"
+msgstr "MAC 地址"
+
+msgid "MAC address"
+msgstr "MAC 地址"
+
+msgid "Mark ID"
+msgstr "标记 ID"
+
+msgid "Mark ID (1..255)"
+msgstr "标记 ID（1..255）"
+
+msgid "Matches (pkts / bytes)"
+msgstr "匹配（报文 / 字节）"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "Night quiet mode"
+msgstr "夜间静音模式"
 
 msgid "No DPI rate limiting rules were configured from this panel yet."
 msgstr "尚未通过本面板配置任何 DPI 限速规则。"
 
+msgid "No application DPI rules configured yet."
+msgstr "尚未配置任何应用 DPI 规则。"
+
+msgid "No audit events match the current filter."
+msgstr "当前筛选条件下无审计记录。"
+
+msgid "No matching app signatures found."
+msgstr "未找到匹配的应用特征。"
+
+msgid "No per-MAC host limits configured yet."
+msgstr "尚未配置按 MAC 主机限速。"
+
 msgid "No telemetry record for channel %d queue %d."
 msgstr "未找到通道 %d 队列 %d 的遥测记录。"
 
+msgid "No time-of-day schedules configured yet."
+msgstr "尚未配置分时 QoS 计划。"
+
+msgid "Note"
+msgstr "备注"
+
+msgid "Note: enable \"nftables DPI rate-limit\" on the Overview tab to enforce software kbps limits on matched flows. DSCP marks and Block rules always apply."
+msgstr "提示：在总览页启用“nftables DPI 限速”后才会对匹配流量执行软件 kbps 限速；DSCP 标记与阻断规则始终生效。"
+
+msgid "Overnight windows (for example 22:00 to 07:00) wrap across midnight automatically."
+msgstr "跨夜时间窗（如 22:00 至 07:00）会自动跨零点匹配。"
+
+msgid "Overview"
+msgstr "总览"
+
+msgid "Password"
+msgstr "密码"
+
+msgid "Pattern"
+msgstr "匹配特征"
+
+msgid "Pattern must be 1 to 31 characters of letters, digits, dot, underscore, plus or dash."
+msgstr "匹配特征必须为 1 到 31 个字符，仅可包含字母、数字、点、下划线、加号或减号。"
+
+msgid "Per-MAC Hosts"
+msgstr "按 MAC 主机"
+
+msgid "Pick from DHCP leases"
+msgstr "从 DHCP 租约选择"
+
+msgid "Please enter a valid unicast MAC address (aa:bb:cc:dd:ee:ff)."
+msgstr "请输入有效的单播 MAC 地址（aa:bb:cc:dd:ee:ff）。"
+
+msgid "Policy"
+msgstr "策略"
+
+msgid "Poll interval (s)"
+msgstr "轮询间隔（秒）"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Probe interval (ms)"
+msgstr "探测间隔（毫秒）"
+
+msgid "Profile"
+msgstr "配置档"
+
+msgid "Profile / Action"
+msgstr "配置档 / 动作"
+
+msgid "Proto / Port"
+msgstr "协议 / 端口"
+
 msgid "QDMA 32x8 weights and shaping"
 msgstr "QDMA 32×8 权重与整形"
+
+msgid "QDMA channel"
+msgstr "QDMA 通道"
 
 msgid "QDMA queue statistics are unavailable"
 msgstr "QDMA 队列统计不可用"
@@ -99,20 +432,71 @@ msgstr "QDMA 队列统计不可用"
 msgid "QDMA queues are refreshed every 5 seconds. Bytes intensity uses a linear scale relative to the busiest queue."
 msgstr "QDMA 队列每 5 秒刷新一次。字节强度按相对于最忙队列的线性比例呈现。"
 
+msgid "QoS enabled"
+msgstr "启用 QoS"
+
+msgid "QoS v2 subsystem status"
+msgstr "QoS v2 子系统状态"
+
 msgid "Queue"
 msgstr "队列"
+
+msgid "Quick apply"
+msgstr "快速应用"
 
 msgid "RPC request failed"
 msgstr "RPC 请求失败"
 
+msgid "RTT / Baseline"
+msgstr "RTT / 基线"
+
+msgid "RTT Autorate"
+msgstr "RTT 自动调速"
+
+msgid "RTT high delta (ms)"
+msgstr "RTT 高增量阈值（毫秒）"
+
+msgid "RTT low delta (ms)"
+msgstr "RTT 低增量阈值（毫秒）"
+
+msgid "RX (pkts / bytes)"
+msgstr "接收（报文 / 字节）"
+
 msgid "Rate (KBPS)"
 msgstr "速率（KBPS）"
+
+msgid "Rate (KBPS, 0=unlimited)"
+msgstr "速率（KBPS，0=不限）"
+
+msgid "Rate limit + DSCP"
+msgstr "限速 + DSCP"
 
 msgid "Rate must be an integer between 1 and 10000000 KBPS."
 msgstr "速率必须为 1 到 10000000 KBPS 之间的整数。"
 
-msgid "Rates are applied immediately with qos set-dpi. The CLI contract has no DPI rule readback command, so this table lists the rules applied from this panel, persisted in /etc/airoha-qos-v2/dpi.json."
-msgstr "速率通过 qos set-dpi 立即生效。CLI 契约未定义 DPI 规则回读命令，因此本表列出通过本面板应用的规则，并保存在 /etc/airoha-qos-v2/dpi.json。"
+msgid "Reflector / Backend"
+msgstr "探测节点 / 后端"
+
+msgid "Reflectors (space-sep)"
+msgstr "探测节点（空格分隔）"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Remote TCP"
+msgstr "远程 TCP"
+
+msgid "Remote UDP"
+msgstr "远程 UDP"
+
+msgid "Reset cursor"
+msgstr "重置游标"
+
+msgid "Reset stats"
+msgstr "重置计数"
+
+msgid "Rows"
+msgstr "行数"
 
 msgid "Rows are QDMA channels 0 to 31 and columns are hardware queues 0 to 7. Weights and shaper rates are applied live with qos set-wrr and qos set-shaper."
 msgstr "行为 QDMA 通道 0 至 31，列为硬件队列 0 至 7。权重与整形速率通过 qos set-wrr 与 qos set-shaper 热生效。"
@@ -122,6 +506,78 @@ msgstr "规则已应用，但本地规则列表保存失败"
 
 msgid "Rule deleted"
 msgstr "规则已删除"
+
+msgid "Rules are synced into kmod-airoha-dpi (/proc/net/airoha_dpi, ctmark 0xff000000), inet airoha_qos_v2 DSCP remarking, and hardware IFC signatures when matched; rule definitions persist in /etc/airoha-qos-v2/dpi.json."
+msgstr "规则同步至 kmod-airoha-dpi（/proc/net/airoha_dpi，ctmark 0xff000000）、inet airoha_qos_v2 DSCP 重标记及匹配的硬件 IFC 特征；规则定义保存在 /etc/airoha-qos-v2/dpi.json。"
+
+msgid "Running…"
+msgstr "执行中…"
+
+msgid "SNI / Host / Match"
+msgstr "SNI / 主机名 / 特征"
+
+msgid "Save NAS"
+msgstr "保存 NAS 配置"
+
+msgid "Save Syslog"
+msgstr "保存 Syslog 配置"
+
+msgid "Save failed"
+msgstr "保存失败"
+
+msgid "Save host"
+msgstr "保存主机"
+
+msgid "Save rule"
+msgstr "保存规则"
+
+msgid "Save schedule"
+msgstr "保存计划"
+
+msgid "Save scheduler & autorate"
+msgstr "保存调度与自动调速"
+
+msgid "Save toggles"
+msgstr "保存开关"
+
+msgid "Saving…"
+msgstr "正在保存…"
+
+msgid "Schedule & Autorate"
+msgstr "分时与自动调速"
+
+msgid "Schedule poll (s)"
+msgstr "调度轮询（秒）"
+
+msgid "Schedule saved"
+msgstr "计划已保存"
+
+msgid "Scheduler"
+msgstr "定时调度器"
+
+msgid "Scheduler & autorate settings saved"
+msgstr "调度与自动调速配置已保存"
+
+msgid "Scheduler daemon & RTT EWMA autorate"
+msgstr "定时调度守护进程与 RTT EWMA 自动调速"
+
+msgid "Search"
+msgstr "搜索"
+
+msgid "Search app, pattern, or domain…"
+msgstr "搜索应用、特征或域名…"
+
+msgid "Select at least one day of the week."
+msgstr "请至少选择一天。"
+
+msgid "Send test"
+msgstr "发送测试"
+
+msgid "Server"
+msgstr "服务器"
+
+msgid "Severity"
+msgstr "级别（Severity）"
 
 msgid "Shaper applied"
 msgstr "整形已应用"
@@ -135,11 +591,62 @@ msgstr "整形速率必须为 0 到 100000000000 BPS 之间的整数。"
 msgid "Shaper update failed"
 msgstr "整形速率更新失败"
 
+msgid "Shapers only"
+msgstr "仅整形器"
+
+msgid "Showing %d matching events (%d total in 256-entry boottime ring)."
+msgstr "显示 %d 条匹配事件（256 条开机审计缓冲共 %d 条）。"
+
+msgid "Showing 64 IFC slots from /proc/net/airoha_qos_stats. Slots 0 to 7 form the hardware control-plane cage."
+msgstr "显示来自 /proc/net/airoha_qos_stats 的 64 个 IFC 槽位。槽位 0 至 7 为硬件控制面保留区。"
+
+msgid "Slot"
+msgstr "槽位"
+
 msgid "Slot %d · hits %s · packets %s · bytes %s"
 msgstr "槽位 %d · 命中 %s · 报文 %s · 字节 %s"
 
+msgid "Source"
+msgstr "来源"
+
+msgid "Source IP"
+msgstr "源 IP"
+
+msgid "Spool max (KiB)"
+msgstr "缓存上限（KiB）"
+
+msgid "Start (HH:MM)"
+msgstr "开始时间（HH:MM）"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Status: %s · mode %s · sent %d · failed %d%s"
+msgstr "状态：%s · 模式 %s · 已发 %d · 失败 %d%s"
+
+msgid "Status: %s · sent %d · failed %d · pending %d (%s)%s"
+msgstr "状态：%s · 已发 %d · 失败 %d · 待发 %d（%s）%s"
+
+msgid "Stored (leave blank to keep)"
+msgstr "已保存（留空保持不变）"
+
 msgid "Stored DPI list is unavailable"
 msgstr "本地保存的 DPI 列表不可用"
+
+msgid "Syslog Audit"
+msgstr "Syslog 审计"
+
+msgid "Syslog audit forwarder"
+msgstr "Syslog 审计转发器"
+
+msgid "Syslog settings saved"
+msgstr "Syslog 配置已保存"
+
+msgid "TX (pkts / bytes)"
+msgstr "发送（报文 / 字节）"
+
+msgid "Test upload"
+msgstr "测试上传"
 
 msgid "The Airoha control backend did not answer."
 msgstr "Airoha 控制后端未响应。"
@@ -147,8 +654,11 @@ msgstr "Airoha 控制后端未响应。"
 msgid "The CLI reported %d of 64 IFC slots."
 msgstr "CLI 报告了 64 个 IFC 槽位中的 %d 个。"
 
-msgid "The SoC control CLI (airoha-soc-ctl) is not installed. IFC and QDMA telemetry is unavailable."
-msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），IFC 与 QDMA 遥测不可用。"
+msgid "The SoC control CLI (airoha-soc-ctl) is not installed. IFC and QDMA hardware CLI telemetry is unavailable; procfs views remain active."
+msgstr "未安装 SoC 控制 CLI（airoha-soc-ctl），IFC 与 QDMA 硬件 CLI 遥测不可用；procfs 视图仍可正常工作。"
+
+msgid "Time-of-day QoS schedules"
+msgstr "分时 QoS 计划"
 
 msgid "Total bytes"
 msgstr "总字节数"
@@ -158,6 +668,48 @@ msgstr "总命中数"
 
 msgid "Total packets"
 msgstr "总报文数"
+
+msgid "Up base (KBPS)"
+msgstr "上行基准（KBPS）"
+
+msgid "Up max (KBPS)"
+msgstr "上行上限（KBPS）"
+
+msgid "Up min (KBPS)"
+msgstr "上行下限（KBPS）"
+
+msgid "Upload (KBPS)"
+msgstr "上行速率（KBPS）"
+
+msgid "Upload (KBPS, 0=unlimited)"
+msgstr "上行（KBPS，0=不限）"
+
+msgid "Username"
+msgstr "用户名"
+
+msgid "WAN Down (KBPS)"
+msgstr "WAN 下行（KBPS）"
+
+msgid "WAN Up (KBPS)"
+msgstr "WAN 上行（KBPS）"
+
+msgid "WAN device"
+msgstr "WAN 设备"
+
+msgid "WAN Up / Down (KBPS)"
+msgstr "WAN 上行 / 下行（KBPS）"
+
+msgid "WebDAV NAS"
+msgstr "WebDAV NAS"
+
+msgid "WebDAV NAS audit exporter"
+msgstr "WebDAV NAS 审计导出器"
+
+msgid "WebDAV NAS settings saved"
+msgstr "WebDAV NAS 配置已保存"
+
+msgid "WebDAV URL"
+msgstr "WebDAV URL"
 
 msgid "Weight"
 msgstr "权重"
@@ -171,8 +723,38 @@ msgstr "权重必须为 0 到 65535 之间的整数。"
 msgid "Weight update failed"
 msgstr "权重更新失败"
 
+msgid "Window"
+msgstr "时间窗"
+
+msgid "Workstation"
+msgstr "工作站"
+
+msgid "active"
+msgstr "活跃"
+
+msgid "auto"
+msgstr "自动"
+
 msgid "busiest"
 msgstr "最忙"
+
+msgid "daily (YYYY-MM-DD)"
+msgstr "按日（YYYY-MM-DD）"
+
+msgid "disabled"
+msgstr "已禁用"
+
+msgid "enabled"
+msgstr "已启用"
+
+msgid "failed"
+msgstr "失败"
+
+msgid "flat"
+msgstr "平铺"
+
+msgid "heuristic / L4 port"
+msgstr "启发式 / L4 端口"
 
 msgid "high"
 msgstr "高"
@@ -180,11 +762,17 @@ msgstr "高"
 msgid "idle"
 msgstr "空闲"
 
+msgid "kmod-airoha-dpi (/proc/net/airoha_dpi) is not loaded; rules are persisted and will sync when the module loads."
+msgstr "kmod-airoha-dpi（/proc/net/airoha_dpi）尚未加载；规则已持久化，模块加载后会自动同步。"
+
 msgid "low"
 msgstr "低"
 
 msgid "medium"
 msgstr "中"
+
+msgid "monthly (YYYY-MM)"
+msgstr "按月（YYYY-MM）"
 
 msgid "no data"
 msgstr "无数据"
@@ -192,5 +780,35 @@ msgstr "无数据"
 msgid "no response"
 msgstr "无响应"
 
+msgid "none"
+msgstr "无"
+
+msgid "nftables DPI rate-limit"
+msgstr "nftables DPI 限速"
+
+msgid "nftables DSCP remark"
+msgstr "nftables DSCP 重标记"
+
+msgid "ok"
+msgstr "正常"
+
+msgid "pending"
+msgstr "待同步"
+
+msgid "ready"
+msgstr "就绪"
+
+msgid "running"
+msgstr "运行中"
+
+msgid "sent"
+msgstr "已发送"
+
+msgid "stopped"
+msgstr "已停止"
+
 msgid "unavailable"
 msgstr "不可用"
+
+msgid "unlimited"
+msgstr "不限速"

@@ -1,51 +1,44 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # luci-app-airoha-qos-v2
 
-Native LuCI cockpit (JavaScript view + rpcd/ucode backend) for the Airoha IFC
-classifier, first-packet DPI and QDMA QoS v2 engine.
+Multi-tab native LuCI suite (JavaScript views + rpcd/ucode backend + POSIX daemons)
+for the Airoha IFC 64-slot classifier, first-packet L7 DPI, 32-slot per-MAC host
+policy mirror, QDMA 32x8 weights/shaping, time-of-day scheduler, RTT EWMA autorate,
+and WebDAV NAS / Syslog audit exporters.
 
-## Features
+## Tabs & Views
 
-- IFC 64-slot hardware audit visualisation: 8x8 grid of all 64 IFC counter
-  slots from `airoha-soc-ctl --json ifc counters`, intensity coloured by the
-  real hit count (data-driven classes, never positional colouring), with a
-  summary of active slots, total hits, packets and bytes. Slots 0 to 7 are
-  marked as the hardware control-plane cage.
-- First-packet DPI application rate limiting: add/update and delete rules
-  through `qos set-dpi --app NAME --rate KBPS --dscp N` and
-  `qos del-dpi --app NAME`.
-  The CLI contract defines no DPI rule readback command, so the rule table
-  shows the rules applied from this panel, persisted in
-  `/etc/airoha-qos-v2/dpi.json`; it is not a full mirror of rules configured
-  by other tools.
-- QDMA 32x8 weights and shaping hot adjustment: 32 channel rows by 8 queue
-  columns heat map from `qdma queues`, plus live weight (`qos set-wrr
-  --channel CH --queue Q --weight W`) and shaper (`qos set-shaper --channel CH
-  --queue Q --rate BPS`) controls.
-- Explicit `unavailable` rendering when `airoha-soc-ctl` is missing, fails or
-  returns invalid JSON.
+- **Overview** (`overview.js`): subsystem status strip, global toggles (`enabled`,
+  `dpi_gate`, `nft_dscp`, `nft_ratelimit`), IFC 64-slot counter heatmap (with
+  `/proc/net/airoha_qos_stats` fallback), quick DPI rule form, and QDMA 32x8
+  weights/shaper hot adjustment.
+- **App & DPI Limits** (`applimit.js`): curated 64-app L7 signature catalog
+  (`/usr/share/airoha-qos-v2/app_signatures.json`) with category tabs, search,
+  DSCP/rate-limit/block policies, and live `/proc/net/airoha_dpi` hit counters.
+- **Per-MAC Hosts** (`hosts.js`): 32-slot host bandwidth policy table mirrored to
+  `/proc/net/airoha_qos_hosts` and enforced with live TX/RX byte counters via
+  `nftables inet airoha_qos_v2`, plus DHCP lease quick picker.
+- **Audit & Export** (`audit.js`): live `/proc/net/airoha_dpi_audit` viewer with
+  filtering, WebDAV NAS batch archiver (`/etc/config/airoha_audit_nas`, disabled
+  by default, `curl --config` 0600 temp file), and Syslog forwarder
+  (`/etc/config/airoha_audit_syslog`, disabled by default, local/UDP/TCP).
+- **Schedule & Autorate** (`schedule.js`): time-of-day `schedule` rules (including
+  overnight wrap) and RTT EWMA autorate tuning (disabled by default).
 
-## Backend contract
+## Services & Helpers
 
-The rpcd ucode plugin `/usr/share/rpcd/ucode/luci.airoha-qos-v2` exposes the
-ubus object `luci.airoha-qos-v2` with the methods `overview`, `setDpi`,
-`delDpi`, `setWrr` and `setShaper`. It invokes `airoha-soc-ctl --json ...` as
-documented in `docs/COMMON_CONTRACT.md`.
-
-Expected CLI shapes:
-
-- `ifc counters`: `{"counters":[{"slot":0,"packets":0,"bytes":0,"hits":0}]}`
-  (a bare array is accepted too).
-- `qdma queues`: a bare array of channel/queue records or an object with a
-  `queues` array. Both flat records (`channel`, `queue`, `weight`,
-  `shaper_bps`, `packets`, `bytes`) and channel records containing a nested
-  `queues` array are accepted. For a flat 256-entry array without explicit
-  channel/queue fields the index is mapped as `channel = index / 8`,
-  `queue = index % 8`.
+- `/etc/init.d/airoha-qos-v2` — applies DPI/host rules, WRR weights, and shapers.
+- `/etc/init.d/airoha-qos-v2-sched` — procd supervisor for optional
+  `/usr/libexec/airoha-qos-v2-scheduler` and `/usr/libexec/airoha-qos-v2-autorate`.
+- `/etc/init.d/airoha-audit-nas` — procd supervisor for optional WebDAV NAS exporter.
+- `/etc/init.d/airoha-audit-syslog` — procd supervisor for optional Syslog forwarder.
+- `/usr/libexec/airoha-qos-v2-dpi-apply` — syncs `/proc/net/airoha_dpi`,
+  `/proc/net/airoha_qos_hosts`, `inet airoha_qos_v2` nftables rules, and fw4 gate.
 
 ## Validation
 
-Static validation only: JSON parse, `node --check` for the view, `ucc -o` for
-the ucode backend, `msgfmt -c` and `po2lmo` for the catalog. The DPI
-persistence path was exercised against a test double CLI on the host; the view
-was not exercised in a browser against real hardware.
+Static validation performed on host: `sh -n` on all shell scripts, `node --check`
+on all JS views, `python3 -m json.tool` on all JSON files, structural brace/token
+checks on ucode files, `msgfmt -c` on `po/zh_Hans/airoha-qos-v2.po`, and clean-room
+SPDX / banned-symbol audit. Kernel module compilation requires an OpenWrt/Linux
+target kernel tree and was not invoked here.

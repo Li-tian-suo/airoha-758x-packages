@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# udhcpc hook for Airoha IPTV v2 (network.iptv): installs DHCP default and
-# Option 121/249 classless static routes into isolated ip4table (default 108)
-# without touching main WAN default route or /etc/resolv.conf.
+# udhcpc hook for Airoha IPTV v2 (network.iptv): handles DHCP Option 60/61
+# telemetry plus Option 121/249 classless static routes into isolated ip4table
+# (default 108) without touching main WAN default route or /etc/resolv.conf.
 
 IPTV_IFACE="$(uci -q get airoha_iptv_v2.uplink.iface 2>/dev/null || echo iptv)"
 [ "${INTERFACE:-}" = "$IPTV_IFACE" ] || return 0 2>/dev/null || exit 0
@@ -81,6 +81,11 @@ case "$TABLE_ID" in
 esac
 [ "$TABLE_ID" -ge 1 ] && [ "$TABLE_ID" -le 252 ] || TABLE_ID=108
 
+OPT60_CFG="$(iptv2_uci dhcp_opt60 '')"
+OPT61_CFG="$(iptv2_uci dhcp_opt61 '')"
+USE_OPT121="$(iptv2_uci dhcp_opt121 1)"
+USE_OPT249="$(iptv2_uci dhcp_opt249 1)"
+
 case "${1:-}" in
 	deconfig)
 		iptv2_clean_main_opt121
@@ -114,13 +119,19 @@ case "${1:-}" in
 		done
 
 		SYNC_MAIN="$(iptv2_uci sync_opt121_main 1)"
-		# shellcheck disable=SC2086
-		[ -n "${staticroutes:-}" ] && iptv2_install_classless "$TABLE_ID" "$SYNC_MAIN" $staticroutes
-		# shellcheck disable=SC2086
-		[ -n "${msstaticroutes:-}" ] && iptv2_install_classless "$TABLE_ID" "$SYNC_MAIN" $msstaticroutes
+		if [ "$USE_OPT121" = "1" ] && [ -n "${staticroutes:-}" ]; then
+			# shellcheck disable=SC2086
+			iptv2_install_classless "$TABLE_ID" "$SYNC_MAIN" $staticroutes
+		fi
+		if [ "$USE_OPT249" = "1" ] && [ -n "${msstaticroutes:-}" ]; then
+			# shellcheck disable=SC2086
+			iptv2_install_classless "$TABLE_ID" "$SYNC_MAIN" $msstaticroutes
+		fi
 
+		OPT121_COUNT=0
 		if [ -f "$OPT121_FILE.tmp" ]; then
 			mv -f "$OPT121_FILE.tmp" "$OPT121_FILE"
+			OPT121_COUNT="$(wc -l < "$OPT121_FILE" 2>/dev/null | tr -d ' ' || echo 0)"
 		else
 			rm -f "$OPT121_FILE"
 		fi
@@ -147,6 +158,9 @@ case "${1:-}" in
 			printf 'serverid=%s\n' "${serverid:-}"
 			printf 'lease=%s\n' "${lease:-0}"
 			printf 'table=%s\n' "$TABLE_ID"
+			printf 'opt60_configured=%s\n' "${OPT60_CFG:+1}"
+			printf 'opt61_configured=%s\n' "${OPT61_CFG:+1}"
+			printf 'opt121_count=%s\n' "${OPT121_COUNT:-0}"
 			printf 'updated=%s\n' "$NOW_HUMAN"
 			printf 'updated_at=%s\n' "$NOW_TS"
 		} > "$LEASE_FILE.tmp"

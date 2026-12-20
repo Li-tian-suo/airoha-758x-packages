@@ -29,6 +29,7 @@ start() {
 	config_load airoha_qos_v2
 	config_foreach apply_wrr wrr
 	config_foreach apply_shaper shaper
+	[ -x /etc/init.d/airoha-qos-v2-sched ] && /etc/init.d/airoha-qos-v2-sched reload >/dev/null 2>&1 || true
 }
 
 reload() {
@@ -36,5 +37,6 @@ reload() {
 }
 
 stop() {
+	[ -x /etc/init.d/airoha-qos-v2-sched ] && /etc/init.d/airoha-qos-v2-sched stop >/dev/null 2>&1 || true
 	[ -x /usr/libexec/airoha-qos-v2-dpi-apply ] && /usr/libexec/airoha-qos-v2-dpi-apply stop >/dev/null 2>&1 || true
 }

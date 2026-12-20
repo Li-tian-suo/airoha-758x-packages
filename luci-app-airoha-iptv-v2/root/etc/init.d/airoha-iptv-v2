@@ -7,25 +7,34 @@ USE_PROCD=1
 
 APPLY_BIN="/usr/libexec/airoha-iptv-v2-apply"
 JOINER_BIN="/usr/sbin/airoha-iptv-m2u-joiner"
-MSD_BIN="/usr/sbin/airoha-iptv-msd"
 MSD_STATE_DIR="/var/run/airoha-iptv-msd"
+STATE_DIR="/var/run/airoha-iptv-v2"
 
-start_msd_instance() {
-	[ -x "$MSD_BIN" ] || return 0
-	local args_file="$MSD_STATE_DIR/.args" arg
-	mkdir -p "$MSD_STATE_DIR"
-	"$APPLY_BIN" msd_args > "$args_file" 2>/dev/null || true
+start_proxy_instance() {
+	local args_file="$STATE_DIR/.proxy_args" arg cmd_bin=""
+	mkdir -p "$MSD_STATE_DIR" "$STATE_DIR"
+	"$APPLY_BIN" proxy_args > "$args_file" 2>/dev/null || true
 	if [ ! -s "$args_file" ]; then
 		rm -f "$args_file" "$MSD_STATE_DIR/status.json"
 		return 0
 	fi
 
-	procd_open_instance "iptv_msd"
-	procd_set_param command "$MSD_BIN"
+	IFS= read -r cmd_bin < "$args_file" || true
+	if [ -z "$cmd_bin" ] || [ ! -x "$cmd_bin" ]; then
+		rm -f "$args_file"
+		logger -t airoha-iptv-v2 "Selected unicast proxy binary not executable: ${cmd_bin:-none}"
+		return 0
+	fi
+
+	procd_open_instance "iptv_proxy"
+	procd_set_param command "$cmd_bin"
+	sed -n '2,$p' "$args_file" | while IFS= read -r arg; do
+		[ -n "$arg" ] && printf '%s\n' "$arg"
+	done > "$args_file.tail"
 	while IFS= read -r arg; do
 		[ -n "$arg" ] && procd_append_param command "$arg"
-	done < "$args_file"
-	rm -f "$args_file"
+	done < "$args_file.tail"
+	rm -f "$args_file" "$args_file.tail"
 	procd_set_param limits nofile="65535 65535"
 	procd_set_param respawn 3600 3 5
 	procd_set_param stdout 0
@@ -57,7 +66,7 @@ start_joiner_instance() {
 start_service() {
 	[ -x "$APPLY_BIN" ] || return 0
 	"$APPLY_BIN" apply >/dev/null 2>&1 || true
-	start_msd_instance
+	start_proxy_instance
 	start_joiner_instance
 }
 
