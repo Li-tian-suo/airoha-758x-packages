@@ -5,9 +5,11 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
 
 1. Export ppe_evict_tcont() through struct airoha_soc_bus_export backed by
    airoha_ppe_evict_xpon_tcont() in airoha_ppe.c. Under ppe_lock, this
-   walks the entire FOE table (both 16K SRAM and coherent DRAM entries) and
+   walks the entire FOE table (both SRAM and coherent DRAM entries) and
    resets matching software foe_flow state so T-CONT retirement in
    cooperative mode never leaves bound DRAM flows targeting a closed channel.
+   Guards against NULL ppe->foe and skips airoha_ppe_foe_get_entry_hash()
+   for DS-Lite/6RD entries that trigger WARN_ON_ONCE().
 2. Preserve tgt.gem_or_llid in l2->etype for EPON / 10G-EPON flows in
    airoha_ppe_foe_entry_prepare() instead of zeroing pon_gem_etype to 0,
    ensuring QDMA1 hardware-forwarded EPON upstream frames carry the
@@ -16,16 +18,9 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
    airoha_xpon_owns_gdm2() so GDM3/GDM4 preserve their LAN role across all
    three PON SoCs.
 ---
- drivers/net/ethernet/airoha/airoha_eth.c     | 15 +++--
- drivers/net/ethernet/airoha/airoha_eth.h     |  2 +
- drivers/net/ethernet/airoha/airoha_ppe.c     | 68 ++++++++++++++++++--
- drivers/net/ethernet/airoha/airoha_soc_bus.c | 14 ++++
- include/linux/airoha_soc_bus.h               |  1 +
- 5 files changed, 90 insertions(+), 10 deletions(-)
-
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
 +++ b/drivers/net/ethernet/airoha/airoha_eth.c
-@@ -2577,18 +2577,26 @@
+@@ -2642,20 +2642,28 @@
  
  static bool airoha_xpon_owns_gdm2(struct airoha_eth *eth)
  {
@@ -45,13 +40,14 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
 -	np = of_find_compatible_node(NULL, NULL, "airoha,an7581-xpon-mac");
 -	if (!np)
 -		return false;
+-
+-	avail = of_device_is_available(np);
+-	of_node_put(np);
 +	for (i = 0; i < ARRAY_SIZE(compat); i++) {
 +		struct device_node *np = of_find_compatible_node(NULL, NULL,
 +								 compat[i]);
 +		bool avail = np && of_device_is_available(np);
- 
--	avail = of_device_is_available(np);
--	of_node_put(np);
++
 +		of_node_put(np);
 +		if (avail)
 +			return true;
@@ -60,10 +56,11 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
 -	return avail;
 +	return false;
  }
+ 
+ static int airoha_dev_init(struct net_device *netdev)
 --- a/drivers/net/ethernet/airoha/airoha_eth.h
 +++ b/drivers/net/ethernet/airoha/airoha_eth.h
-@@ -783,7 +783,9 @@ int airoha_qdma1_tx_xpon(struct airoha_eth *eth, struct sk_buff *skb,
- int airoha_xpon_rx_enable(struct airoha_eth *eth, bool enable);
+@@ -831,6 +831,8 @@
  int airoha_xpon_setup_tc(struct airoha_eth *eth, struct net_device *ndev,
  			 int type, void *type_data);
  int airoha_xpon_set_macaddr(struct airoha_eth *eth, const u8 *addr);
@@ -74,8 +71,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  void airoha_soc_bus_unregister(struct airoha_eth *eth);
 --- a/drivers/net/ethernet/airoha/airoha_ppe.c
 +++ b/drivers/net/ethernet/airoha/airoha_ppe.c
-@@ -512,11 +512,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
- 				err = xpon_ops->resolve_egress(netdev, uni_vid,
+@@ -509,10 +509,6 @@
  							       dsfield >> 2,
  							       &tgt);
  				if (!err && tgt.valid) {
@@ -86,7 +82,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  					u8 channel = tgt.tcont_channel & 0x1f;
  					u8 priority = tgt.default_qid & 0x7;
  
-@@ -530,9 +526,7 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+@@ -528,9 +524,7 @@
  						 FIELD_PREP(AIROHA_FOE_QID,
  							    priority);
  					smac_id = AIROHA_GDM2_IDX;
@@ -97,7 +93,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  					xpon_hit = true;
  				} else {
  					rcu_read_unlock();
-@@ -1742,6 +1736,76 @@ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+@@ -1873,6 +1867,78 @@
  	airoha_ppe_init_upd_mem_port(dev->eth, dev->port->id, addr);
  }
  
@@ -108,7 +104,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
 +	u32 hash, total, count = 0;
 +	int err = 0;
 +
-+	if (!ppe)
++	if (!ppe || !ppe->foe)
 +		return -ENODEV;
 +
 +	total = airoha_ppe_get_total_num_entries(ppe);
@@ -142,7 +138,9 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
 +		    FIELD_GET(AIROHA_FOE_CHANNEL, qdata) != tcont_channel)
 +			continue;
 +
-+		if (!(airoha_is_7581(eth) && type == PPE_PKT_TYPE_BRIDGE)) {
++		if (!(airoha_is_7581(eth) && type == PPE_PKT_TYPE_BRIDGE) &&
++		    type != PPE_PKT_TYPE_IPV4_DSLITE &&
++		    type != PPE_PKT_TYPE_IPV6_6RD) {
 +			index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
 +			hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index],
 +						  list) {
@@ -176,7 +174,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  	struct platform_device *pdev;
 --- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
 +++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
-@@ -134,6 +134,16 @@ static int airoha_soc_bus_set_xpon_mac_addr(const u8 *addr)
+@@ -133,6 +133,16 @@
  	return airoha_xpon_set_macaddr(eth, addr);
  }
  
@@ -193,7 +191,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  void airoha_soc_bus_rx_notify(struct sk_buff *skb, u32 meta0, u32 meta1)
  {
  	struct airoha_soc_bus_rx *rx;
-@@ -240,6 +251,7 @@ int airoha_soc_bus_register(struct airoha_eth *eth)
+@@ -238,6 +248,7 @@
  		airoha_soc_bus_qdma1_rx_unregister;
  	airoha_soc_bus.ppe_setup_tc = airoha_soc_bus_ppe_setup_tc;
  	airoha_soc_bus.set_xpon_mac_addr = airoha_soc_bus_set_xpon_mac_addr;
@@ -201,7 +199,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  
  	WRITE_ONCE(airoha_soc_bus_eth, eth);
  	refcount_set(&airoha_soc_bus_refs, 1);
-@@ -293,6 +305,7 @@ void airoha_soc_bus_unregister(struct airoha_eth *eth)
+@@ -291,6 +302,7 @@
  	airoha_soc_bus.qdma1_rx_unregister = NULL;
  	airoha_soc_bus.ppe_setup_tc = NULL;
  	airoha_soc_bus.set_xpon_mac_addr = NULL;
@@ -211,7 +209,7 @@ Subject: [PATCH] net: airoha: export full SRAM+DRAM T-CONT FOE eviction, fix EPO
  }
 --- a/include/linux/airoha_soc_bus.h
 +++ b/include/linux/airoha_soc_bus.h
-@@ -82,6 +82,7 @@ struct airoha_soc_bus_export {
+@@ -82,6 +82,7 @@
  	int (*ppe_setup_tc)(struct net_device *netdev, int type,
  			    void *type_data);
  	int (*set_xpon_mac_addr)(const u8 *addr);

@@ -323,7 +323,7 @@ NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
 
     dma_idx = npu_mmio_r32(hbase + NPU_HOSTADPT_RX_DMA(ring));
     cpu_idx = npu_mmio_r32(hbase + NPU_HOSTADPT_RX_CPU(ring));
-    if (dma_idx >= max_cnt)
+    if (dma_idx >= max_cnt || cpu_idx >= max_cnt)
         return;
 
     while (budget--) {
@@ -336,7 +336,7 @@ NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
             break;
 
         dptr = NPU_HOST_DMA_XLAT(ring_paddr + (next_idx * NPU_HOSTADPT_DSCP_BYTES));
-        npu_dcache_inv_range(dptr, 32u);
+        npu_dcache_inv_range(dptr, NPU_HOSTADPT_DSCP_BYTES);
         npu_fence_r_rw();
         d = (volatile struct npu_hostadpt_rx_dscp *)dptr;
 
@@ -350,7 +350,9 @@ NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
         paddr = d->pkt_addr;
 
         if (plen > 0u && plen <= NPU_HOSTADPT_MAX_FRAME &&
-            npu_paddr_is_dram_or_shmem(paddr, plen)) {
+            paddr >= NPU_HOSTADPT_HEADROOM &&
+            npu_paddr_is_dram_or_shmem(paddr - NPU_HOSTADPT_HEADROOM,
+                                       plen + NPU_HOSTADPT_HEADROOM)) {
             uintptr_t bptr = NPU_HOST_DMA_XLAT(paddr);
             uint8_t *orig_data = (uint8_t *)bptr;
             struct npu_pkt_desc pkt;
@@ -389,7 +391,7 @@ NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
 
         d->pkt_ctrl = ctrl & ~1u;
         npu_fence_rw_w();
-        npu_dcache_clean_inv_range(dptr, 32u);
+        npu_dcache_clean_inv_range(dptr, NPU_HOSTADPT_DSCP_BYTES);
         npu_fence_rw_io();
         cpu_idx = next_idx;
         npu_mmio_w32(hbase + NPU_HOSTADPT_RX_CPU(ring), cpu_idx);

@@ -51,17 +51,24 @@ static int wfo_stub_on_mbox(uint32_t hart_id, void *payload_256b, uint16_t len)
 {
     struct airoha_npu_mbox_slot *slot = (struct airoha_npu_mbox_slot *)payload_256b;
     struct npu_wfo_stub_cmd cmd;
-    struct npu_wfo_stub_rsp *rsp = (struct npu_wfo_stub_rsp *)slot->payload;
+    struct npu_wfo_stub_rsp *rsp;
+    uint32_t opcode;
 
     (void)hart_id;
-    (void)len;
+    if (!slot || len > sizeof(slot->payload))
+        return NPU_RPC_EINVAL;
 
-    memcpy(&cmd, slot->payload, sizeof(cmd));
+    memset(&cmd, 0, sizeof(cmd));
+    if (len >= sizeof(cmd))
+        memcpy(&cmd, slot->payload, sizeof(cmd));
+    opcode = slot->cmd_opcode;
+
+    rsp = (struct npu_wfo_stub_rsp *)slot->payload;
     memset(rsp, 0, sizeof(*rsp));
-    rsp->cmd = cmd.cmd;
+    rsp->cmd = opcode;
     slot->payload_bytes = sizeof(*rsp);
 
-    if (cmd.cmd == NPU_WFO_CMD_GET_CAPS || cmd.cmd == NPU_WFO_CMD_GET_STATS) {
+    if (opcode == NPU_WFO_CMD_GET_CAPS || opcode == NPU_WFO_CMD_GET_STATS) {
         rsp->status = NPU_WFO_ERR_OK;
         rsp->detail = NPU_WFO_STUB_F_NOWIFI;
         rsp->value = 0u;

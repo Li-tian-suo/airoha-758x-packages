@@ -168,7 +168,8 @@
 #define XPON_PLOAM_MSG_CFG_PORT_ID	0x0e
 #define XPON_PLOAM_MSG_KEY_SWITCH_TIME	0x13
 #define XPON_PLOAM_ALLOC_ASSIGN		0x01
-#define XPON_PLOAM_ALLOC_DEASSIGN	0xff
+#define XPON_PLOAM_ALLOC_DEASSIGN	0xff /* G.984.3 deassign type */
+#define XPON_XG_PLOAM_ALLOC_DEASSIGN	0x00 /* G.987.3 / G.9807.1 deassign type */
 
 /* ---- ITU-T G.984 & G.987/G.9807 upstream PLOAMU message IDs ---- */
 #define XPON_PLOAMU_MSG_SERIAL_NUMBER	0x01

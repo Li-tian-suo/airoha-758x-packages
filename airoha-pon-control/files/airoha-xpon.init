@@ -12,7 +12,7 @@ start_service() {
 	[ -x "$ctl" ] || return 0
 	config_load airoha-xpon
 	config_get mode main mode "0"
-	config_get tx_disable main tx_disable "0"
+	config_get tx_disable main tx_disable "1"
 	config_get serial main serial ""
 	config_get loid main loid ""
 	config_get password main password ""

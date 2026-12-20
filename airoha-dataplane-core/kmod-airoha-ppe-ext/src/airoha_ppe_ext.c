@@ -561,6 +561,8 @@ int airoha_ppe_evict_tcont(u8 tcont_channel, u32 *evicted)
 			}
 			airoha_soc_bus_put(bus);
 		}
+		dev_warn_once(np->dev,
+			      "airoha_soc_bus->ppe_evict_tcont unavailable; evicting SRAM entries only\n");
 	}
 
 	mutex_lock(&np->lock);

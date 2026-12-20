@@ -127,13 +127,14 @@ function find_flowtable_rule(nft, chain_name) {
 		let hm = match(line, /#\s*handle\s+([0-9]+)\s*$/);
 		if (!hm) continue;
 
-		let cm = match(line, /comment\s+"([A-Za-z0-9_.:!-]+)"/);
+		let cm = match(line, /comment\s+"([A-Za-z0-9_.:! -]{1,64})"/);
 		return {
 			chain: chain_name,
 			handle: hm[1],
 			verb: verb,
 			has_l4proto: (index(line, 'l4proto') >= 0),
 			has_min_pkts: (index(line, 'ct packets >= 4') >= 0),
+			has_counter: (index(line, 'counter') >= 0),
 			comment: cm ? cm[1] : null
 		};
 	}
@@ -160,7 +161,7 @@ function apply_fw4_gate(want_gate) {
 	if (need_gate)
 		push(cmd, 'ct', 'packets', '>=', '4');
 	push(cmd, 'flow', target.verb, '@ft');
-	if (target.chain == 'forward')
+	if (target.has_counter)
 		push(cmd, 'counter');
 	if (target.comment)
 		push(cmd, 'comment', sprintf('"%s"', target.comment));

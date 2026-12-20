@@ -729,7 +729,8 @@ static void xpon_ploamu_tx_reg_locked(struct airoha_xpon_dev *p, bool is_xg,
 }
 
 static void xpon_ploamu_tx_ack_locked(struct airoha_xpon_dev *p, bool is_xg,
-				      u8 dm_id, u8 seq_no, const u8 *dm_raw)
+				      u8 dm_id, u8 seq_no, u8 xg_status,
+				      const u8 *dm_raw)
 {
 	u8 m[48] = { 0 };
 
@@ -738,7 +739,7 @@ static void xpon_ploamu_tx_ack_locked(struct airoha_xpon_dev *p, bool is_xg,
 		m[1] = p->onu_id & 0xff;
 		m[2] = XPON_PLOAMU_MSG_ACKNOWLEDGE;
 		m[3] = seq_no;
-		m[4] = 0x00; /* Completion code: OK */
+		m[4] = xg_status; /* Completion code: 0x00 = OK */
 		m[5] = dm_id;
 		xpon_ploamu_send_locked(p, true, m, 12U);
 	} else {
@@ -836,14 +837,22 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 		}
 
 		if (is_xg) {
+			u16 dst_onu = (((u16)b[0] << 8) | b[1]) & 0x03ffU;
+
 			msg_id = b[2];
 			seq = b[3];
-			alloc_id = ((u16)b[4] << 8) | b[5];
+			alloc_id = (((u16)b[4] << 8) | b[5]) & 0x3fffU;
 			type = b[6];
+			if (dst_onu != 0x03ffU && dst_onu != p->onu_id)
+				continue;
 		} else {
+			u8 dst_onu = b[0];
+
 			msg_id = b[1];
 			alloc_id = ((u16)b[2] << 4) | ((b[3] >> 4) & 0x0f);
 			type = b[4];
+			if (dst_onu != 0xffU && dst_onu != (p->onu_id & 0xffU))
+				continue;
 		}
 		p->ploam_state = msg_id;
 
@@ -878,39 +887,68 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 			if (p->line_state < 2)
 				p->line_state = 2; /* O5 operational */
 			if (is_xg)
-				xpon_ploamu_tx_ack_locked(p, true, msg_id, seq, b);
+				xpon_ploamu_tx_ack_locked(p, true, msg_id, seq,
+							  0x00, b);
 			break;
-		case XPON_PLOAM_MSG_ASSIGN_ALLOC_ID:
+		case XPON_PLOAM_MSG_ASSIGN_ALLOC_ID: {
+			u8 ack_code = 0x00;
+			u8 deassign_type = is_xg ? XPON_XG_PLOAM_ALLOC_DEASSIGN :
+						   XPON_PLOAM_ALLOC_DEASSIGN;
+
 			if (type == XPON_PLOAM_ALLOC_ASSIGN) {
-				if (xpon_ploam_assign_locked(p, alloc_id))
+				if (xpon_ploam_assign_locked(p, alloc_id)) {
 					dev_warn(p->dev,
 						 "Assign_Alloc-ID %u failed\n",
 						 alloc_id);
-			} else if (type == XPON_PLOAM_ALLOC_DEASSIGN) {
-				if (xpon_ploam_deassign_locked(p, alloc_id))
+					ack_code = 0x03; /* Busy/no resources */
+				}
+			} else if (type == deassign_type) {
+				if (xpon_ploam_deassign_locked(p, alloc_id)) {
 					dev_warn(p->dev,
 						 "Deassign_Alloc-ID %u failed\n",
 						 alloc_id);
+					ack_code = 0x02; /* Parameter error */
+				}
 			}
-			xpon_ploamu_tx_ack_locked(p, is_xg, msg_id, seq, b);
+			xpon_ploamu_tx_ack_locked(p, is_xg, msg_id, seq,
+						  ack_code, b);
 			break;
+		}
 		case XPON_PLOAM_MSG_ENC_PORT_ID:
 		case XPON_PLOAM_MSG_CFG_PORT_ID:
 		case XPON_PLOAM_MSG_KEY_SWITCH_TIME:
-			xpon_ploamu_tx_ack_locked(p, is_xg, msg_id, seq, b);
+			/* G.984.3-only IDs; in G.987.3/G.9807.1 0x0e=Sleep_Allow, 0x13=Change_Power_Level. */
+			if (!is_xg)
+				xpon_ploamu_tx_ack_locked(p, false, msg_id, seq,
+							  0x00, b);
 			break;
 		case XPON_PLOAM_MSG_KEY_CONTROL:
+			/* In XG(S)-PON, b[4] == 0 requests a new key; skip confirm-existing (1). */
+			if (is_xg && b[4] != 0)
+				break;
 			xpon_ploamu_tx_key_report_locked(p, is_xg, seq,
 							 is_xg ? b[5] : 1U);
 			break;
+		case XPON_PLOAM_MSG_DISABLE_SN: {
+			u8 ctrl = is_xg ? b[4] : b[2];
+			const u8 *sn = is_xg ? &b[5] : &b[3];
+
+			if (ctrl != 0xffU)
+				break;
+			if (xpon_has_serial(p) &&
+			    memcmp(sn, p->auth.serial, 8) != 0)
+				break;
+			fallthrough;
+		}
 		case XPON_PLOAM_MSG_DEACTIVATE_ONU:
-		case XPON_PLOAM_MSG_DISABLE_SN:
 			if (p->line_state == 2)
 				xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
 						   msg_id, 0);
 			p->line_state = 0;
 			p->ploam_state = 0;
 			p->onu_id = 0;
+			writel(0, is_xg ? (p->xgpon + XPON_XG_ONU_ID) :
+					  (p->gpon + XPON_GPON_ONU_ID));
 			break;
 		default:
 			break;

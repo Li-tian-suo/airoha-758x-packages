@@ -6,38 +6,50 @@ SPDX-License-Identifier: GPL-2.0-only
 Export airoha_register_wfo_dp_ops(), airoha_unregister_wfo_dp_ops(), and
 airoha_get_wfo_dp_ops() on airoha_soc_bus so decoupled out-of-tree WFO
 modules (airoha-758x-wfo) can bind dynamically with zero overhead on
-Wi-Fi-less PON prototypes.
+Wi-Fi-less PON prototypes. Validate AIROHA_WFO_DP_ABI_VERSION on
+registration and guard synchronize_rcu() on actual removal.
 ---
 --- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
 +++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
-@@ -306,3 +306,35 @@
+@@ -306,3 +306,46 @@
  	WRITE_ONCE(airoha_soc_bus_eth, NULL);
  	mutex_unlock(&airoha_soc_bus_lock);
  }
 +
 +int airoha_register_wfo_dp_ops(struct airoha_wfo_dp_ops *ops)
 +{
-+	if (!ops)
++	int ret = 0;
++
++	if (!ops || ops->abi_version != AIROHA_WFO_DP_ABI_VERSION)
 +		return -EINVAL;
 +
 +	mutex_lock(&airoha_soc_bus_lock);
-+	if (rcu_access_pointer(airoha_soc_bus.wfo_dp_ops)) {
-+		mutex_unlock(&airoha_soc_bus_lock);
-+		return -EBUSY;
-+	}
-+	rcu_assign_pointer(airoha_soc_bus.wfo_dp_ops, ops);
++	if (rcu_access_pointer(airoha_soc_bus.wfo_dp_ops))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(airoha_soc_bus.wfo_dp_ops, ops);
 +	mutex_unlock(&airoha_soc_bus_lock);
-+	return 0;
++
++	return ret;
 +}
 +EXPORT_SYMBOL_GPL(airoha_register_wfo_dp_ops);
 +
 +void airoha_unregister_wfo_dp_ops(struct airoha_wfo_dp_ops *ops)
 +{
++	bool removed = false;
++
++	if (!ops)
++		return;
++
 +	mutex_lock(&airoha_soc_bus_lock);
-+	if (rcu_access_pointer(airoha_soc_bus.wfo_dp_ops) == ops)
++	if (rcu_access_pointer(airoha_soc_bus.wfo_dp_ops) == ops) {
 +		rcu_assign_pointer(airoha_soc_bus.wfo_dp_ops, NULL);
++		removed = true;
++	}
 +	mutex_unlock(&airoha_soc_bus_lock);
-+	synchronize_rcu();
++
++	if (removed)
++		synchronize_rcu();
 +}
 +EXPORT_SYMBOL_GPL(airoha_unregister_wfo_dp_ops);
 +
@@ -48,11 +60,12 @@ Wi-Fi-less PON prototypes.
 +EXPORT_SYMBOL_GPL(airoha_get_wfo_dp_ops);
 --- a/include/linux/airoha_soc_bus.h
 +++ b/include/linux/airoha_soc_bus.h
-@@ -39,6 +39,30 @@
+@@ -39,6 +39,31 @@
  	bool valid;
  };
  
 +#define AIROHA_SOC_BUS_HAS_WFO_STUB 1
++#define AIROHA_WFO_DP_ABI_VERSION 0x20261219U
 +
 +enum airoha_wfo_backend_family {
 +	AIROHA_WFO_BACKEND_NONE    = 0,
@@ -79,7 +92,7 @@ Wi-Fi-less PON prototypes.
  struct airoha_xpon_dp_ops {
  	u32 abi_version;
  	struct net_device *xpon_netdev;
-@@ -86,6 +110,9 @@
+@@ -86,6 +111,9 @@
  
  	/* RCU-protected xPON dataplane table. Read via airoha_get_xpon_dp_ops(). */
  	struct airoha_xpon_dp_ops __rcu *xpon_dp_ops;
@@ -89,7 +102,7 @@ Wi-Fi-less PON prototypes.
  };
  
  #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)
-@@ -97,6 +124,10 @@
+@@ -97,6 +125,10 @@
  void airoha_unregister_xpon_dp_ops(struct airoha_xpon_dp_ops *ops);
  struct airoha_xpon_dp_ops *airoha_get_xpon_dp_ops(void);
  
@@ -100,7 +113,7 @@ Wi-Fi-less PON prototypes.
  #else
  
  static inline const struct airoha_soc_bus_export *airoha_soc_bus_get(void)
-@@ -121,6 +152,20 @@
+@@ -121,6 +153,20 @@
  {
  	return NULL;
  }

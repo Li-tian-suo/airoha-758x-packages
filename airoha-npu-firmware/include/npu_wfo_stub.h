@@ -53,6 +53,7 @@ struct npu_wfo_stub_rsp {
     uint32_t data[8];
 };
 
+_Static_assert(sizeof(struct npu_wfo_stub_ctrl) <= 256u, "WFO stub ctrl fits 256B");
 _Static_assert(sizeof(struct npu_wfo_stub_rsp) == 48u, "WFO stub rsp is 48B");
 
 #endif /* NPU_WFO_STUB_H */
