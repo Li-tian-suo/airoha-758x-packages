@@ -38,6 +38,12 @@ var callSetTxDisable = rpc.declare({
 	params: ['disabled']
 });
 
+var callSetOamd = rpc.declare({
+	object: 'luci.airoha-pon',
+	method: 'setOamd',
+	params: ['oui', 'loid_pad', 'equipment_id']
+});
+
 var MODE_LABELS = [
 	_('Off'),
 	_('GPON'),
@@ -213,6 +219,31 @@ function lineStateBadge(v) {
 	return badge(_('unavailable'), 'ai-muted');
 }
 
+function fmtPloamState(mode, raw) {
+	if (raw == null)
+		return null;
+	var n = parseInt(String(raw), 10);
+	if (!isNum(n))
+		return String(raw);
+	if (mode === 4 || mode === 5 || mode === 6) {
+		if (n === 0) return _('Offline') + ' (0)';
+		if (n === 3) return _('Discovery / Registering') + ' (3)';
+		if (n === 5) return _('Registered / Operational') + ' (5)';
+		return String(n);
+	}
+	var names = [
+		_('Off'),
+		_('O1 Initial'),
+		_('O2 Standby'),
+		_('O3 Serial Number'),
+		_('O4 Ranging'),
+		_('O5 Operation'),
+		_('O6 POPUP'),
+		_('O7 Emergency Stop')
+	];
+	return (n >= 0 && n < names.length) ? (names[n] + ' (' + n + ')') : String(n);
+}
+
 function boxErrorText(box) {
 	if (box && box.__rpcError)
 		return _('RPC request failed') + (box.__rpcError ? ': ' + box.__rpcError : '');
@@ -237,11 +268,14 @@ return view.extend({
 
 		var alerts = E('div', {});
 		var lineCards = E('div', { 'class': 'ai-grid' });
+		var recoveryCards = E('div', { 'class': 'ai-grid' });
 		var opticalCards = E('div', { 'class': 'ai-grid' });
+		var omciCards = E('div', { 'class': 'ai-grid' });
 		var ppeCards = E('div', { 'class': 'ai-grid' });
 		var tcontsBox = E('div', {});
 		var eventsBox = E('div', {});
 		var updatedLabel = E('span', { 'class': 'ai-muted' });
+		var supportedHint = E('div', { 'class': 'ai-hint' });
 
 		var modeSelect = E('select', { 'class': 'ai-input cbi-input-select' });
 		for (var m = 0; m < MODE_LABELS.length; m++)
@@ -267,15 +301,24 @@ return view.extend({
 			}
 
 			modeSelect.textContent = '';
-			for (i = 0; i < list.length; i++)
-				modeSelect.appendChild(E('option', { 'value': String(list[i]) }, MODE_LABELS[list[i]]));
+			for (i = 0; i < MODE_LABELS.length; i++) {
+				var ok = (list.indexOf(i) !== -1);
+				var attrs = { 'value': String(i) };
+				if (!ok)
+					attrs.disabled = 'disabled';
+				modeSelect.appendChild(E('option', attrs,
+					ok ? MODE_LABELS[i] : (MODE_LABELS[i] + ' (' + _('unsupported') + ')')));
+			}
 
-			if (currentMode != null && currentMode >= 0 && currentMode < MODE_LABELS.length &&
-			    list.indexOf(currentMode) === -1)
-				modeSelect.appendChild(E('option', {
-					'value': String(currentMode),
-					'disabled': 'disabled'
-				}, MODE_LABELS[currentMode] + ' (' + _('unsupported') + ')'));
+			if (supportedModes !== null) {
+				var names = [];
+				for (i = 0; i < list.length; i++)
+					names.push(MODE_LABELS[list[i]]);
+				supportedHint.textContent = _('Supported by optical frontend') + ': ' + names.join(', ');
+			}
+			else {
+				supportedHint.textContent = '';
+			}
 
 			if (currentMode != null)
 				modeSelect.value = String(currentMode);
@@ -306,6 +349,21 @@ return view.extend({
 			'type': 'button',
 			'class': 'btn cbi-button cbi-button-save'
 		}, _('Save authentication'));
+
+		var oamdMsg = E('span', { 'class': 'ai-msg' });
+		var inOamdOui = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': '111111' }, '11:11:11 (' + _('CTC default') + ')'),
+			E('option', { 'value': 'bc614e' }, 'bc:61:4e (Huawei)')
+		]);
+		var inOamdLoidPad = E('select', { 'class': 'ai-input cbi-input-select' }, [
+			E('option', { 'value': 'right' }, _('Right (CTC default)')),
+			E('option', { 'value': 'left' }, _('Left'))
+		]);
+		var inOamdEquipId = E('input', { 'type': 'text', 'class': 'ai-input cbi-input-text', 'maxlength': '20', 'placeholder': 'AIROHA-OPEN-ONU', 'autocomplete': 'off' });
+		var oamdBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-save'
+		}, _('Save OAM settings'));
 
 		var clearEventsBtn = E('button', {
 			'type': 'button',
@@ -349,7 +407,7 @@ return view.extend({
 
 		function renderLineState(box) {
 			if (!box || !box.ok) {
-				fill(lineCards, [metric(_('Line state'), null), metric(_('Mode'), null), metric(_('PLOAM state'), null), metric(_('Network device'), null)]);
+				fill(lineCards, [metric(_('Line state'), null), metric(_('Mode'), null), metric(_('PLOAM / Link state'), null), metric(_('Network device'), null)]);
 				return;
 			}
 
@@ -365,8 +423,59 @@ return view.extend({
 			fill(lineCards, [
 				badgeMetric(_('Line state'), lineStateBadge(d.line_state)),
 				metric(_('Mode'), d.mode != null ? (MODE_LABELS[d.mode] + ' (' + d.mode + ')') : null),
-				metric(_('PLOAM state'), d.ploam_state != null ? String(d.ploam_state) : null),
+				metric(_('PLOAM / Link state'), fmtPloamState(d.mode, d.ploam_state)),
 				metric(_('Network device'), d.netdev != null ? String(d.netdev) : null)
+			]);
+		}
+
+		function renderRecovery(box) {
+			if (!box || !box.ok) {
+				fill(recoveryCards, [
+					metric(_('EPON reopens'), null),
+					metric(_('EPON strikes'), null),
+					metric(_('Frontend resets'), null),
+					metric(_('XG MBI overruns'), null),
+					metric(_('XG MBI resets'), null),
+					metric(_('TX timeouts'), null)
+				]);
+				return;
+			}
+			var r = box.data;
+			fill(recoveryCards, [
+				metric(_('EPON reopens'), fmtInt(r.epon_reopens), null, r.epon_recovery === 1 ? _('enabled') : _('disabled')),
+				metric(_('EPON strikes'), fmtInt(r.epon_strikes)),
+				metric(_('Frontend resets'), fmtInt(r.epon_fe_resets)),
+				metric(_('XG MBI overruns'), fmtInt(r.xg_mbi_overruns), null, r.xg_mbi_recovery === 1 ? _('enabled') : _('disabled')),
+				metric(_('XG MBI resets'), fmtInt(r.xg_mbi_resets)),
+				metric(_('TX timeouts'), fmtInt(r.tx_timeouts))
+			]);
+		}
+
+		function renderOmci(box) {
+			if (!box || !box.ok) {
+				fill(omciCards, [
+					metric(_('OMCI daemon'), null),
+					metric(_('Vendor profile'), null),
+					metric(_('Vendor ID'), null),
+					metric(_('Equipment ID'), null)
+				]);
+				return;
+			}
+			var o = box.data;
+			var id = o.identity || {};
+			var enNode = (typeof o.enabled === 'boolean')
+				? badge(o.enabled ? _('enabled') : _('disabled'), o.enabled ? 'ai-ok' : 'ai-muted')
+				: E('span', { 'class': 'ai-unavailable' }, _('unavailable'));
+			fill(omciCards, [
+				E('div', { 'class': 'ai-card' }, [
+					E('div', { 'class': 'ai-metric-label' }, _('OMCI daemon')),
+					E('div', { 'class': 'ai-metric-value' }, [enNode])
+				]),
+				metric(_('Vendor profile'), o.vendor_profile != null ? String(o.vendor_profile) : null),
+				metric(_('Vendor ID'), id.vendor_id != null ? String(id.vendor_id) : (id.vendor_name != null ? String(id.vendor_name) : null)),
+				metric(_('Equipment ID'), id.equipment_id != null ? String(id.equipment_id) : null),
+				metric(_('Serial (override)'), id.serial_hex != null ? String(id.serial_hex) : null),
+				metric(_('Key rotate interval'), isNum(o.key_rotate_seconds) ? fmtInt(o.key_rotate_seconds) + ' s' : null)
 			]);
 		}
 
@@ -416,7 +525,7 @@ return view.extend({
 
 		function renderOpticalState(box, isError) {
 			if (!box || !box.ok) {
-				fill(lineCards, [metric(_('Line state'), null), metric(_('Mode'), null), metric(_('PLOAM state'), null), metric(_('Network device'), null)]);
+				fill(lineCards, [metric(_('Line state'), null), metric(_('Mode'), null), metric(_('PLOAM / Link state'), null), metric(_('Network device'), null)]);
 				if (lastLineState !== null) {
 					lastLineState = null;
 					addEvent(_('Line state became unavailable'), 'ai-warn');
@@ -534,6 +643,8 @@ return view.extend({
 			if (!res) {
 				fill(alerts, [E('div', { 'class': 'ai-alert' }, _('The Airoha control backend did not answer.'))]);
 				renderLineState(null);
+				renderRecovery(null);
+				renderOmci(null);
 				renderPpe(null);
 				renderTconts(null);
 				return;
@@ -557,8 +668,29 @@ return view.extend({
 			}
 
 			renderLineState(res.state);
+			renderRecovery(res.recovery);
+			renderOmci(res.omci);
 			renderPpe(res.ppe);
 			renderTconts(res.tconts);
+
+			if (res.oamd && res.oamd.ok && res.oamd.data) {
+				var oc = res.oamd.data;
+				var normOui = String(oc.oui || '111111').toLowerCase().replace(/[:-]/g, '');
+				if (normOui === '111111' || normOui === 'bc614e')
+					inOamdOui.value = normOui;
+				else {
+					var found = false;
+					for (var oi = 0; oi < inOamdOui.options.length; oi++) {
+						if (inOamdOui.options[oi].value === normOui)
+							found = true;
+					}
+					if (!found)
+						inOamdOui.appendChild(E('option', { 'value': normOui }, normOui));
+					inOamdOui.value = normOui;
+				}
+				inOamdLoidPad.value = (oc.loid_pad === 'left') ? 'left' : 'right';
+				inOamdEquipId.value = oc.equipment_id || '';
+			}
 
 			if (res.state && res.state.ok)
 				updateModeOptions(res.state.data.supported_modes, res.state.data.mode);
@@ -710,6 +842,29 @@ return view.extend({
 			});
 		});
 
+		oamdBtn.addEventListener('click', function() {
+			var oui = inOamdOui.value;
+			var loidPad = inOamdLoidPad.value;
+			var equipId = inOamdEquipId.value.trim();
+
+			if (equipId.length > 20) {
+				setMsg(oamdMsg, _('Equipment ID must be at most 20 characters.'), 'ai-bad');
+				return;
+			}
+			setMsg(oamdMsg, _('Saving OAM settings…'), 'ai-muted');
+			oamdBtn.disabled = true;
+			callSafe(function() { return callSetOamd(oui, loidPad, equipId); }).then(function(res) {
+				oamdBtn.disabled = false;
+				if (res && res.ok) {
+					setMsg(oamdMsg, _('OAM settings saved'), 'ai-ok');
+					refreshOverview();
+				}
+				else {
+					setMsg(oamdMsg, _('Saving OAM settings failed') + ': ' + (res && res.error ? res.error : _('no response')), 'ai-bad');
+				}
+			});
+		});
+
 		clearEventsBtn.addEventListener('click', function() {
 			events = [];
 			renderEvents();
@@ -736,7 +891,12 @@ return view.extend({
 						modeBtn
 					]),
 					modeMsg
-				])
+				]),
+				supportedHint
+			]),
+			E('div', { 'class': 'ai-section' }, [
+				E('h3', { 'class': 'ai-heading' }, _('Carrier recovery counters')),
+				recoveryCards
 			]),
 			E('div', { 'class': 'ai-section' }, [
 				E('h3', { 'class': 'ai-heading' }, _('Optical module (A2h DDMI)')),
@@ -761,6 +921,23 @@ return view.extend({
 				E('div', { 'class': 'ai-row', 'style': 'margin-top: 8px' }, [authMsg]),
 				E('div', { 'class': 'ai-hint' }, _('Leave the password field empty to keep the currently configured password. The configured password is never read back into the browser.'))
 			]),
+			E('div', { 'class': 'ai-section ai-card' }, [
+				E('h4', { 'class': 'ai-heading' }, _('EPON OAM interoperability (airoha-oamd)')),
+				E('div', { 'class': 'ai-form-grid' }, [
+					field(_('Organization OUI'), inOamdOui),
+					field(_('LOID padding'), inOamdLoidPad),
+					field(_('Equipment ID'), inOamdEquipId),
+					E('div', { 'class': 'ai-field' }, [
+						E('label', {}, ' '),
+						oamdBtn
+					])
+				]),
+				E('div', { 'class': 'ai-row', 'style': 'margin-top: 8px' }, [oamdMsg])
+			]),
+			E('div', { 'class': 'ai-section' }, [
+				E('h3', { 'class': 'ai-heading' }, _('OMCI identity & profile')),
+				omciCards
+			]),
 			E('div', { 'class': 'ai-section' }, [
 				E('h3', { 'class': 'ai-heading' }, _('PPE offload overview')),
 				ppeCards
@@ -781,6 +958,8 @@ return view.extend({
 
 		renderEvents();
 		renderLineState(null);
+		renderRecovery(null);
+		renderOmci(null);
 		renderOptical(null);
 		renderPpe(null);
 		renderTconts(null);

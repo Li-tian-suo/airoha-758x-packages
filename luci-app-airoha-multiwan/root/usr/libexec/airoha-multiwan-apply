@@ -5,12 +5,31 @@
 
 'use strict';
 
-import { access, popen, readfile, unlink, writefile } from 'fs';
+import { access, open, popen, readfile, unlink, writefile } from 'fs';
 import { cursor } from 'uci';
 
 const NFT_TABLE = 'airoha_mwan';
 const NFT_FILE = '/tmp/airoha-multiwan.nft';
 const STATUS_FILE = '/var/run/airoha-multiwan/status.json';
+const PPE_SRCMAC_PROC = '/proc/net/airoha_ppe_srcmac';
+
+function write_srcmac_proc(line) {
+	if (!access(PPE_SRCMAC_PROC, 'w'))
+		return false;
+	let fd = open(PPE_SRCMAC_PROC, 'w');
+	if (!fd) return false;
+	fd.write(line);
+	fd.close();
+	return true;
+}
+
+function valid_mac(m) {
+	return type(m) == 'string' && match(m, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) != null;
+}
+
+function valid_wan_name(w) {
+	return type(w) == 'string' && match(w, /^[A-Za-z0-9_.-]{1,15}$/) != null;
+}
 
 function nft_bin() {
 	if (access('/usr/sbin/nft', 'x')) return '/usr/sbin/nft';
@@ -29,15 +48,16 @@ function read_cmd(cmd) {
 function cleanup_rules() {
 	let raw = read_cmd('ip -4 rule show');
 	for (let line in split(raw, '\n')) {
-		let m = match(line, /^([0-9]+):.*fwmark 0x[0-9a-fA-F]+\/0xff0000 lookup ([0-9]+)/);
+		let m = match(line, /^([0-9]+):.*fwmark 0x[0-9a-fA-F]+\/0x(00)?ff0000 lookup ([0-9]+)/);
 		if (m && int(m[1]) >= 2010 && int(m[1]) <= 2200) {
 			system(['ip', '-4', 'rule', 'del', 'pref', m[1]]);
-			system(['ip', '-4', 'route', 'flush', 'table', m[2]]);
+			system(['ip', '-4', 'route', 'flush', 'table', m[3]]);
 		}
 	}
 	let nft = nft_bin();
 	if (nft)
 		system([nft, 'delete', 'table', 'inet', NFT_TABLE]);
+	write_srcmac_proc('clear\n');
 }
 
 function ubus_wan_ifaces() {
@@ -101,17 +121,26 @@ catch (e) {}
 let wans = ubus_wan_ifaces();
 let wan_list = sort(keys(wans));
 let bindings = [];
-u.foreach('airoha_multiwan', 'binding', function(s) {
+let seen_mac = {};
+function add_binding_rule(s) {
 	if ((s.enabled ?? '1') != '1') return;
-	let mac = lc(trim('' + (s.mac || '')));
-	let wan = trim('' + (s.wan || ''));
-	if (match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) && wan != '')
+	let mac = lc(trim('' + (s.mac || s.source_mac || '')));
+	let wan = trim('' + (s.wan || s.interface || ''));
+	if (valid_mac(mac) && valid_wan_name(wan) && !seen_mac[mac]) {
+		seen_mac[mac] = true;
 		push(bindings, { mac: mac, wan: wan });
-});
+	}
+}
+u.foreach('airoha_multiwan', 'binding', add_binding_rule);
+u.foreach('airoha_multiwan', 'source_mac', add_binding_rule);
 
 cleanup_rules();
 if (length(bindings) == 0)
 	exit(0);
+
+// Push source_mac bindings into kmod-airoha-ppe-ext policy table when loaded.
+for (let b in bindings)
+	write_srcmac_proc(sprintf('add %s %s\n', b.mac, b.wan));
 
 let mark_map = {};
 let next_id = 1;

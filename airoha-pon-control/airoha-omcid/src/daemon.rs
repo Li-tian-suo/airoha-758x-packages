@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use crate::error::Error;
 use crate::identity::{Identity, NvmemPaths};
 use crate::me::{
-    spec_for_class, Creator, ExtendedVlan, ManagedEntity, MeKind, CLASS_ANI_G,
-    CLASS_CIRCUIT_PACK, CLASS_EXTENDED_VLAN, CLASS_GEM_PORT_NETWORK_CTP, CLASS_ONU2_G,
-    CLASS_ONU_DATA, CLASS_ONU_G, CLASS_ONU_REMOTE_DEBUG, CLASS_PRIORITY_QUEUE,
-    CLASS_SOFTWARE_IMAGE, CLASS_T_CONT,
+    is_vendor_extended_class, spec_for_class, Creator, ExtendedVlan, ManagedEntity, MeKind,
+    CLASS_ANI_G, CLASS_CIRCUIT_PACK, CLASS_ENHANCED_SECURITY_CTRL, CLASS_EXTENDED_VLAN,
+    CLASS_GEM_PORT_NETWORK_CTP, CLASS_ONU2_G, CLASS_ONU_DATA, CLASS_ONU_DYNAMIC_POWER_MGMT,
+    CLASS_ONU_G, CLASS_ONU_REMOTE_DEBUG, CLASS_PRIORITY_QUEUE, CLASS_SOFTWARE_IMAGE, CLASS_T_CONT,
 };
 use crate::netlink::{open_event_client, wait_readable_fd, Attr, NetlinkClient};
 use crate::omci::{
@@ -139,12 +139,19 @@ pub struct UploadChunk {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct VendorMeRecord {
+    pub create_payload: Vec<u8>,
+    pub sets: BTreeMap<u16, Vec<u8>>,
+}
+
 #[derive(Clone)]
 pub struct MibDb {
     identity: Identity,
     profile: &'static VendorProfile,
     prefer_veip: Option<bool>,
     pub entities: BTreeMap<(u16, u16), ManagedEntity>,
+    pub vendor_store: BTreeMap<(u16, u16), VendorMeRecord>,
     snapshot: Vec<UploadChunk>,
     table_written: BTreeSet<(u16, u16, u8)>,
 }
@@ -160,6 +167,7 @@ impl MibDb {
             profile,
             prefer_veip,
             entities: BTreeMap::new(),
+            vendor_store: BTreeMap::new(),
             snapshot: Vec::new(),
             table_written: BTreeSet::new(),
         };
@@ -177,6 +185,7 @@ impl MibDb {
 
     pub fn reset_to_defaults(&mut self) {
         self.entities.clear();
+        self.vendor_store.clear();
         self.snapshot.clear();
         self.table_written.clear();
         self.build_onu_entities();
@@ -293,6 +302,30 @@ impl MibDb {
         ani.set_attr(15, vec![129]);
         ani.set_attr(16, vec![129]);
         self.entities.insert((CLASS_ANI_G, 0), ani);
+
+        // Enhanced security control (class 332, G.988 9.13.11).
+        let mut esc = ManagedEntity::new(CLASS_ENHANCED_SECURITY_CTRL, 0);
+        esc.set_attr(1, vec![0u8; 16]); // OLT crypto capabilities
+        esc.set_attr(3, vec![0]); // OLT challenge status
+        esc.set_attr(4, vec![0]); // ONU selected crypto capabilities
+        esc.set_attr(8, vec![0]); // OLT result status
+        esc.set_attr(9, vec![0]); // ONU authentication status
+        esc.set_attr(10, vec![0u8; 16]); // Master session key name
+        esc.set_attr(12, vec![0x00, 0x80]); // Effective key length: 128 bits
+        self.entities.insert((CLASS_ENHANCED_SECURITY_CTRL, 0), esc);
+
+        // ONU dynamic power management control (class 334, G.988 9.1.14).
+        let mut dpm = ManagedEntity::new(CLASS_ONU_DYNAMIC_POWER_MGMT, 0);
+        dpm.set_attr(1, vec![0]); // Power reduction management capability: none
+        dpm.set_attr(2, vec![0]); // Power reduction management mode: disabled
+        dpm.set_attr(3, vec![0, 0]); // Itransinit
+        dpm.set_attr(4, vec![0, 0]); // Itxinit
+        dpm.set_attr(5, vec![0, 0, 0, 0]); // Max sleep interval
+        dpm.set_attr(6, vec![0, 0, 0, 0]); // Max receiver-off interval
+        dpm.set_attr(7, vec![0, 0, 0, 0]); // Min aware interval
+        dpm.set_attr(8, vec![0, 0, 0, 0]); // Min active held interval
+        dpm.set_attr(9, vec![0u8; 8]); // Max sleep interval extension
+        self.entities.insert((CLASS_ONU_DYNAMIC_POWER_MGMT, 0), dpm);
     }
 
     fn build_uni_entity(&mut self) {
@@ -403,6 +436,31 @@ impl MibDb {
 
     fn handle_create(&mut self, request: &OmciMessage) -> Option<OmciMessage> {
         let Some(spec) = spec_for_class(request.me_class) else {
+            if is_vendor_extended_class(request.me_class) {
+                let key = (request.me_class, request.me_instance);
+                if self.vendor_store.contains_key(&key) {
+                    return Some(OmciMessage::create_response(
+                        request.me_class,
+                        request.me_instance,
+                        request.transaction_id,
+                        RESULT_INSTANCE_EXISTS,
+                    ));
+                }
+                self.vendor_store.insert(
+                    key,
+                    VendorMeRecord {
+                        create_payload: request.content.clone(),
+                        sets: BTreeMap::new(),
+                    },
+                );
+                self.bump_mib_data_sync();
+                return Some(OmciMessage::create_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    RESULT_SUCCESS,
+                ));
+            }
             return Some(OmciMessage::create_response(
                 request.me_class,
                 request.me_instance,
@@ -490,6 +548,21 @@ impl MibDb {
 
     fn handle_delete(&mut self, request: &OmciMessage) -> Option<OmciMessage> {
         let Some(spec) = spec_for_class(request.me_class) else {
+            if is_vendor_extended_class(request.me_class) {
+                let removed = self
+                    .vendor_store
+                    .remove(&(request.me_class, request.me_instance))
+                    .is_some();
+                if removed {
+                    self.bump_mib_data_sync();
+                }
+                return Some(OmciMessage::delete_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    if removed { RESULT_SUCCESS } else { RESULT_UNKNOWN_INSTANCE },
+                ));
+            }
             return Some(OmciMessage::delete_response(
                 request.me_class,
                 request.me_instance,
@@ -530,6 +603,22 @@ impl MibDb {
             ));
         }
         let Some(spec) = spec_for_class(request.me_class) else {
+            if is_vendor_extended_class(request.me_class) {
+                let mask = u16::from_be_bytes([request.content[0], request.content[1]]);
+                let entry = self
+                    .vendor_store
+                    .entry((request.me_class, request.me_instance))
+                    .or_default();
+                entry.sets.insert(mask, request.content[2..].to_vec());
+                self.bump_mib_data_sync();
+                return Some(OmciMessage::set_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    RESULT_SUCCESS,
+                    0,
+                ));
+            }
             return Some(OmciMessage::set_response(
                 request.me_class,
                 request.me_instance,
@@ -656,6 +745,16 @@ impl MibDb {
         let mask = u16::from_be_bytes([request.content[0], request.content[1]]);
         let seq = u16::from_be_bytes([request.content[2], request.content[3]]) as usize;
         let Some(entity) = self.entities.get(&(request.me_class, request.me_instance)) else {
+            if is_vendor_extended_class(request.me_class) {
+                return Some(OmciMessage::get_next_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    RESULT_SUCCESS,
+                    mask,
+                    &[],
+                ));
+            }
             return Some(OmciMessage::get_next_response(
                 request.me_class,
                 request.me_instance,
@@ -705,6 +804,35 @@ impl MibDb {
             ));
         }
         let Some(spec) = spec_for_class(request.me_class) else {
+            if is_vendor_extended_class(request.me_class) {
+                let mask = u16::from_be_bytes([request.content[0], request.content[1]]);
+                let max_attrs = if request.extended {
+                    EXTENDED_MAX_CONTENT - 3
+                } else {
+                    32 - 3
+                };
+                if let Some(rec) = self.vendor_store.get(&(request.me_class, request.me_instance)) {
+                    if let Some(payload) = rec.sets.get(&mask) {
+                        let clipped = &payload[..payload.len().min(max_attrs)];
+                        return Some(OmciMessage::get_response(
+                            request.me_class,
+                            request.me_instance,
+                            request.transaction_id,
+                            RESULT_SUCCESS,
+                            mask,
+                            clipped,
+                        ));
+                    }
+                }
+                return Some(OmciMessage::get_response(
+                    request.me_class,
+                    request.me_instance,
+                    request.transaction_id,
+                    RESULT_SUCCESS,
+                    0,
+                    &[],
+                ));
+            }
             return Some(OmciMessage::get_response(
                 request.me_class,
                 request.me_instance,
@@ -1669,5 +1797,130 @@ mod tests {
         let entity = vlan.to_entity().unwrap();
         let decoded = ExtendedVlan::from_entity(&entity).unwrap();
         assert_eq!(decoded.rules, vlan.rules);
+    }
+
+    #[test]
+    fn carrier_extended_standard_mes_crud() {
+        use crate::me::{
+            CLASS_ENHANCED_SECURITY_CTRL, CLASS_GAL_ETHERNET_PROFILE,
+            CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN, CLASS_MULTICAST_OPS_PROFILE,
+            CLASS_MULTICAST_SUBSCRIBER_CFG, CLASS_MULTICAST_SUBSCRIBER_MON,
+            CLASS_ONU_DYNAMIC_POWER_MGMT,
+        };
+        let mut mib = test_mib();
+
+        // ME 332 and ME 334 are auto-created by the ONU.
+        assert!(mib.entities.contains_key(&(CLASS_ENHANCED_SECURITY_CTRL, 0)));
+        assert!(mib.entities.contains_key(&(CLASS_ONU_DYNAMIC_POWER_MGMT, 0)));
+        let get332 = OmciMessage::get(CLASS_ENHANCED_SECURITY_CTRL, 0, 0x30, mask_bit(12));
+        let resp332 = mib.handle_request(&get332).unwrap();
+        assert_eq!(resp332.result(), Some(RESULT_SUCCESS));
+        assert_eq!(&resp332.content[3..5], &[0x00, 0x80]);
+
+        let set334 = OmciMessage::set(CLASS_ONU_DYNAMIC_POWER_MGMT, 0, 0x31, mask_bit(2), &[1]);
+        assert_eq!(mib.handle_request(&set334).unwrap().result(), Some(RESULT_SUCCESS));
+        let get334 = OmciMessage::get(CLASS_ONU_DYNAMIC_POWER_MGMT, 0, 0x32, mask_bit(2));
+        assert_eq!(mib.handle_request(&get334).unwrap().content[3], 1);
+
+        // ME 52 MAC bridge port filter pre-assign table.
+        let create52 = OmciMessage::create(CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN, 5, 0x33, vec![0; 32]);
+        assert_eq!(mib.handle_request(&create52).unwrap().result(), Some(RESULT_SUCCESS));
+        let set52 = OmciMessage::set(CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN, 5, 0x34, mask_bit(1) | mask_bit(10), &[1, 2]);
+        assert_eq!(mib.handle_request(&set52).unwrap().result(), Some(RESULT_SUCCESS));
+        let get52 = OmciMessage::get(CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN, 5, 0x35, mask_bit(1) | mask_bit(10));
+        let resp52 = mib.handle_request(&get52).unwrap();
+        assert_eq!(resp52.result(), Some(RESULT_SUCCESS));
+        assert_eq!(&resp52.content[3..5], &[1, 2]);
+        assert_eq!(mib.handle_request(&OmciMessage::delete(CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN, 5, 0x36)).unwrap().result(), Some(RESULT_SUCCESS));
+
+        // ME 272 GAL Ethernet Profile.
+        let mut gal_create = vec![0u8; 32];
+        gal_create[0..2].copy_from_slice(&1518u16.to_be_bytes());
+        assert_eq!(mib.handle_request(&OmciMessage::create(CLASS_GAL_ETHERNET_PROFILE, 1, 0x37, gal_create)).unwrap().result(), Some(RESULT_SUCCESS));
+        let resp272 = mib.handle_request(&OmciMessage::get(CLASS_GAL_ETHERNET_PROFILE, 1, 0x38, mask_bit(1))).unwrap();
+        assert_eq!(&resp272.content[3..5], &1518u16.to_be_bytes());
+        assert_eq!(mib.handle_request(&OmciMessage::delete(CLASS_GAL_ETHERNET_PROFILE, 1, 0x39)).unwrap().result(), Some(RESULT_SUCCESS));
+
+        // ME 309 Multicast Operations Profile (SBC total = 23 bytes).
+        let mut mop_create = vec![0u8; 32];
+        mop_create[0] = 2; // IGMPv2
+        mop_create[1] = 0; // snooping
+        mop_create[2] = 1; // immediate leave
+        assert_eq!(mib.handle_request(&OmciMessage::create(CLASS_MULTICAST_OPS_PROFILE, 10, 0x3a, mop_create)).unwrap().result(), Some(RESULT_SUCCESS));
+        let resp309 = mib.handle_request(&OmciMessage::get(CLASS_MULTICAST_OPS_PROFILE, 10, 0x3b, mask_bit(1) | mask_bit(3))).unwrap();
+        assert_eq!(&resp309.content[3..5], &[2, 1]);
+        assert_eq!(mib.handle_request(&OmciMessage::set(CLASS_MULTICAST_OPS_PROFILE, 10, 0x3c, mask_bit(15), &[1])).unwrap().result(), Some(RESULT_SUCCESS));
+        assert_eq!(mib.handle_request(&OmciMessage::delete(CLASS_MULTICAST_OPS_PROFILE, 10, 0x3d)).unwrap().result(), Some(RESULT_SUCCESS));
+
+        // ME 310 Multicast Subscriber Config Info (SBC total = 10 bytes).
+        let mut msc_create = vec![0u8; 32];
+        msc_create[0] = 0; // ME type: MAC bridge port
+        msc_create[1..3].copy_from_slice(&10u16.to_be_bytes());
+        assert_eq!(mib.handle_request(&OmciMessage::create(CLASS_MULTICAST_SUBSCRIBER_CFG, 11, 0x3e, msc_create)).unwrap().result(), Some(RESULT_SUCCESS));
+        let resp310 = mib.handle_request(&OmciMessage::get(CLASS_MULTICAST_SUBSCRIBER_CFG, 11, 0x3f, mask_bit(2))).unwrap();
+        assert_eq!(&resp310.content[3..5], &10u16.to_be_bytes());
+        assert_eq!(mib.handle_request(&OmciMessage::delete(CLASS_MULTICAST_SUBSCRIBER_CFG, 11, 0x40)).unwrap().result(), Some(RESULT_SUCCESS));
+
+        // ME 311 Multicast Subscriber Monitor (SBC total = 1 byte).
+        let mut msm_create = vec![0u8; 32];
+        msm_create[0] = 1; // VEIP
+        assert_eq!(mib.handle_request(&OmciMessage::create(CLASS_MULTICAST_SUBSCRIBER_MON, 12, 0x41, msm_create)).unwrap().result(), Some(RESULT_SUCCESS));
+        let resp311 = mib.handle_request(&OmciMessage::get(CLASS_MULTICAST_SUBSCRIBER_MON, 12, 0x42, mask_bit(1))).unwrap();
+        assert_eq!(resp311.content[3], 1);
+        assert_eq!(mib.handle_request(&OmciMessage::delete(CLASS_MULTICAST_SUBSCRIBER_MON, 12, 0x43)).unwrap().result(), Some(RESULT_SUCCESS));
+    }
+
+    #[test]
+    fn vendor_extended_mes_store_and_ack() {
+        use crate::me::{
+            CLASS_VENDOR_CUC_EXT_351, CLASS_VENDOR_HW_65330, CLASS_VENDOR_HW_65346,
+            CLASS_VENDOR_HW_FFB1, CLASS_VENDOR_HW_FFF9,
+        };
+        let mut mib = test_mib();
+        for &class_id in &[
+            CLASS_VENDOR_CUC_EXT_351,
+            400u16,
+            CLASS_VENDOR_HW_65330,
+            CLASS_VENDOR_HW_65346,
+            CLASS_VENDOR_HW_FFB1,
+            CLASS_VENDOR_HW_FFF9,
+            65400u16,
+        ] {
+            let create = OmciMessage::create(class_id, 0x0101, 0x50, vec![0xaa; 32]);
+            assert_eq!(mib.handle_request(&create).unwrap().result(), Some(RESULT_SUCCESS));
+            // Duplicate create returns INSTANCE_EXISTS.
+            assert_eq!(mib.handle_request(&create).unwrap().result(), Some(RESULT_INSTANCE_EXISTS));
+
+            let set = OmciMessage::set(class_id, 0x0101, 0x51, mask_bit(1), &[0x12, 0x34]);
+            assert_eq!(mib.handle_request(&set).unwrap().result(), Some(RESULT_SUCCESS));
+
+            let get = OmciMessage::get(class_id, 0x0101, 0x52, mask_bit(1));
+            let resp = mib.handle_request(&get).unwrap();
+            assert_eq!(resp.result(), Some(RESULT_SUCCESS));
+            assert_eq!(&resp.content[3..5], &[0x12, 0x34]);
+
+            let get_unset = OmciMessage::get(class_id, 0x0101, 0x53, mask_bit(2));
+            let resp_unset = mib.handle_request(&get_unset).unwrap();
+            assert_eq!(resp_unset.result(), Some(RESULT_SUCCESS));
+            assert_eq!(&resp_unset.content[1..3], &[0, 0]);
+
+            let get_next = OmciMessage::get_next(class_id, 0x0101, 0x54, mask_bit(1), 0);
+            assert_eq!(mib.handle_request(&get_next).unwrap().result(), Some(RESULT_SUCCESS));
+
+            let del = OmciMessage::delete(class_id, 0x0101, 0x55);
+            assert_eq!(mib.handle_request(&del).unwrap().result(), Some(RESULT_SUCCESS));
+            assert_eq!(mib.handle_request(&del).unwrap().result(), Some(RESULT_UNKNOWN_INSTANCE));
+        }
+
+        // Direct Set without Create still store-and-acks, and MIB reset clears store.
+        let direct_set = OmciMessage::set(CLASS_VENDOR_HW_65330, 9, 0x56, mask_bit(3), &[0x55]);
+        assert_eq!(mib.handle_request(&direct_set).unwrap().result(), Some(RESULT_SUCCESS));
+        assert!(mib.vendor_store.contains_key(&(CLASS_VENDOR_HW_65330, 9)));
+        assert_eq!(mib.handle_request(&OmciMessage::mib_reset(ONU_DATA_CLASS, 0, 0x57)).unwrap().result(), Some(RESULT_SUCCESS));
+        assert!(mib.vendor_store.is_empty());
+
+        // Non-vendor unknown class (e.g. 299) still returns UNKNOWN_ME.
+        let unknown = OmciMessage::get(299, 0, 0x58, mask_bit(1));
+        assert_eq!(mib.handle_request(&unknown).unwrap().result(), Some(RESULT_UNKNOWN_ME));
     }
 }

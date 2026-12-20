@@ -68,6 +68,10 @@
 #define OAM_LOOPBACK_DISABLE 0x02U
 #define OAM_LOOPBACK_ENABLE 0x01U
 
+#define OAM_VAR_EXT_REQ_OPCODE 0x01U
+#define OAM_VAR_EXT_RESP_OPCODE 0x02U
+#define OAM_SET_EXT_REQ_OPCODE 0x03U
+#define OAM_SET_EXT_RESP_OPCODE 0x04U
 #define OAM_CTRL_EXT_OPCODE 0x05U
 #define OAM_AUTH_REQUEST 0x01U
 #define OAM_AUTH_RESPONSE 0x02U
@@ -76,6 +80,31 @@
 #define OAM_AUTH_TYPE_LOID_PASSWORD 0x01U
 #define OAM_LOID_LEN 24U
 #define OAM_PASSWORD_LEN 12U
+
+/* CTC 2.1 / 3.0 extended OAM branch and leaf identifiers. */
+#define CTC_BRANCH_STD_ATTR 0x07U
+#define CTC_BRANCH_OBJ_INST_21 0x36U
+#define CTC_BRANCH_OBJ_INST_30 0x37U
+#define CTC_BRANCH_EXT_ATTR 0xC7U
+#define CTC_LEAF_ONU_SN 0x0001U
+#define CTC_LEAF_VLAN 0x0017U
+
+#define CTC_SET_OK 0x80U
+#define CTC_SET_BAD_PARAM 0x81U
+#define CTC_SET_NO_RESOURCE 0x86U
+#define CTC_VAR_BAD_LEAF 0x86U
+
+#define MAX_VLAN_OBJECTS 32U
+#define CTC_VLAN_MAX_DATA 64U
+#define CTC_EQUIPMENT_ID_LEN 20U
+
+struct ctc_vlan_entry {
+	bool valid;
+	uint32_t object_id;
+	uint8_t mode;
+	uint8_t data[CTC_VLAN_MAX_DATA];
+	uint8_t data_len;
+};
 
 #define ETH_HDR_LEN 14U
 #define ETH_DST_MPCP "\x01\x80\xc2\x00\x00\x01"
@@ -125,6 +154,9 @@ struct oamd {
 	bool mode_forced;
 	bool loid_left_pad;
 	uint8_t ctc_oui[3];
+	char equipment_id[CTC_EQUIPMENT_ID_LEN + 1];
+	struct ctc_vlan_entry vlan_table[MAX_VLAN_OBJECTS];
+	uint32_t active_ctc_obj;
 
 	struct auth_config auth;
 	int poll_ms;
@@ -261,14 +293,24 @@ static bool parse_hex_serial(const char *text, uint8_t out[AIROHA_NL_SERIAL_NUMB
 
 static bool parse_ctc_oui(const char *text, uint8_t out[3])
 {
-	size_t i;
+	char compact[6];
+	size_t i, n = 0;
 
-	if (text == NULL || strlen(text) != 6)
+	if (text == NULL)
+		return false;
+	for (i = 0; text[i] != '\0'; i++) {
+		if (text[i] == ':' || text[i] == '-')
+			continue;
+		if (n >= sizeof(compact))
+			return false;
+		compact[n++] = text[i];
+	}
+	if (n != sizeof(compact))
 		return false;
 	for (i = 0; i < 3; i++) {
 		uint8_t hi, lo;
 
-		if (!hex_nibble(text[i * 2], &hi) || !hex_nibble(text[i * 2 + 1], &lo))
+		if (!hex_nibble(compact[i * 2], &hi) || !hex_nibble(compact[i * 2 + 1], &lo))
 			return false;
 		out[i] = (uint8_t)((hi << 4) | lo);
 	}
@@ -887,19 +929,249 @@ static void handle_oam_event(struct oamd *o, const uint8_t *data, size_t len)
 	}
 }
 
+static struct ctc_vlan_entry *ctc_vlan_find(struct oamd *o, uint32_t object_id)
+{
+	size_t i;
+
+	for (i = 0; i < MAX_VLAN_OBJECTS; i++) {
+		if (o->vlan_table[i].valid && o->vlan_table[i].object_id == object_id)
+			return &o->vlan_table[i];
+	}
+	return NULL;
+}
+
+static struct ctc_vlan_entry *ctc_vlan_alloc(struct oamd *o, uint32_t object_id)
+{
+	struct ctc_vlan_entry *slot = ctc_vlan_find(o, object_id);
+	size_t i;
+
+	if (slot != NULL)
+		return slot;
+	for (i = 0; i < MAX_VLAN_OBJECTS; i++) {
+		if (!o->vlan_table[i].valid) {
+			memset(&o->vlan_table[i], 0, sizeof(o->vlan_table[i]));
+			o->vlan_table[i].valid = true;
+			o->vlan_table[i].object_id = object_id;
+			return &o->vlan_table[i];
+		}
+	}
+	return NULL;
+}
+
+static void build_ctc_onu_sn(const struct oamd *o, uint8_t out[38])
+{
+	uint8_t sn8[8];
+	bool has_sn = false;
+	size_t i;
+
+	memset(out, 0, 38);
+	for (i = 0; i < sizeof(o->auth.serial); i++) {
+		if (o->auth.serial[i] != 0)
+			has_sn = true;
+	}
+	if (has_sn) {
+		memcpy(sn8, o->auth.serial, 8);
+	} else {
+		/* Consistent 8B vendor+serial fallback derived from vendor/MAC. */
+		memset(sn8, 0, sizeof(sn8));
+		if (o->auth.vendor[0] != '\0')
+			memcpy(sn8, o->auth.vendor, strnlen(o->auth.vendor, 4));
+		else
+			memcpy(sn8, "ARHA", 4);
+		memcpy(sn8 + 4, o->mac + 2, 4);
+	}
+	/* Vendor ID (4B) + ONU Model/Serial suffix (4B) => consistent 8B vendor+serial. */
+	memcpy(out + 0, sn8, 4);
+	memcpy(out + 4, sn8 + 4, 4);
+	/* ONU ID (6B MAC) */
+	memcpy(out + 8, o->mac, 6);
+	/* Hardware version (8B) */
+	memcpy(out + 14, "AN7581  ", 8);
+	/* Software version / CTC 3.0 equipment_id consistency (16B) */
+	if (o->equipment_id[0] != '\0')
+		memcpy(out + 22, o->equipment_id,
+		       strnlen(o->equipment_id, 16));
+	else
+		memcpy(out + 22, "AIROHA-OPEN-ONU", 15);
+}
+
+static void handle_ctc_var_request(struct oamd *o, const uint8_t *data, size_t len)
+{
+	uint8_t resp[512];
+	uint8_t frame[600];
+	size_t rpos = 0, pos = 4;
+
+	memcpy(resp + rpos, o->ctc_oui, 3);
+	rpos += 3;
+	resp[rpos++] = OAM_VAR_EXT_RESP_OPCODE;
+
+	while (pos + 3 <= len) {
+		uint8_t branch = data[pos];
+		uint16_t leaf = get_be16(data + pos + 1);
+
+		if (branch == 0x00)
+			break;
+		pos += 3;
+		if (branch == CTC_BRANCH_OBJ_INST_21 || branch == CTC_BRANCH_OBJ_INST_30) {
+			size_t obj_len = (branch == CTC_BRANCH_OBJ_INST_21) ? 1U : 4U;
+
+			if (pos + obj_len > len || rpos + 4 + obj_len > sizeof(resp))
+				break;
+			if (obj_len == 1U)
+				o->active_ctc_obj = data[pos];
+			else
+				o->active_ctc_obj = get_be32(data + pos);
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = (uint8_t)obj_len;
+			memcpy(resp + rpos, data + pos, obj_len);
+			rpos += obj_len;
+			pos += obj_len;
+			continue;
+		}
+		if ((branch == CTC_BRANCH_EXT_ATTR || branch == CTC_BRANCH_STD_ATTR) &&
+		    leaf == CTC_LEAF_ONU_SN) {
+			uint8_t sn[38];
+
+			if (rpos + 4 + sizeof(sn) > sizeof(resp))
+				break;
+			build_ctc_onu_sn(o, sn);
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = (uint8_t)sizeof(sn);
+			memcpy(resp + rpos, sn, sizeof(sn));
+			rpos += sizeof(sn);
+		} else if (branch == CTC_BRANCH_EXT_ATTR && leaf == CTC_LEAF_VLAN) {
+			struct ctc_vlan_entry *ve = ctc_vlan_find(o, o->active_ctc_obj);
+			uint8_t vlen = ve ? (uint8_t)(1U + ve->data_len) : 1U;
+
+			if (rpos + 4 + vlen > sizeof(resp))
+				break;
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = vlen;
+			resp[rpos++] = ve ? ve->mode : 0U;
+			if (ve && ve->data_len > 0) {
+				memcpy(resp + rpos, ve->data, ve->data_len);
+				rpos += ve->data_len;
+			}
+		} else {
+			if (rpos + 4 > sizeof(resp))
+				break;
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = CTC_VAR_BAD_LEAF;
+		}
+	}
+
+	if (rpos > 4) {
+		size_t flen = build_oam_frame(frame, sizeof(frame), o->mac, 0,
+					      OAM_CODE_ORG_SPECIFIC, resp, rpos);
+		if (flen != 0)
+			raw_send(o, frame, flen);
+	}
+}
+
+static void handle_ctc_set_request(struct oamd *o, const uint8_t *data, size_t len)
+{
+	uint8_t resp[512];
+	uint8_t frame[600];
+	size_t rpos = 0, pos = 4;
+
+	memcpy(resp + rpos, o->ctc_oui, 3);
+	rpos += 3;
+	resp[rpos++] = OAM_SET_EXT_RESP_OPCODE;
+
+	while (pos + 4 <= len) {
+		uint8_t branch = data[pos];
+		uint16_t leaf = get_be16(data + pos + 1);
+		uint8_t vlen = data[pos + 3];
+
+		if (branch == 0x00)
+			break;
+		pos += 4;
+		if (pos + vlen > len || rpos + 4 > sizeof(resp))
+			break;
+		if (branch == CTC_BRANCH_OBJ_INST_21 || branch == CTC_BRANCH_OBJ_INST_30) {
+			if (vlen == 1U)
+				o->active_ctc_obj = data[pos];
+			else if (vlen == 4U)
+				o->active_ctc_obj = get_be32(data + pos);
+			if (rpos + 4 + vlen > sizeof(resp))
+				break;
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = vlen;
+			memcpy(resp + rpos, data + pos, vlen);
+			rpos += vlen;
+			pos += vlen;
+			continue;
+		}
+		if (branch == CTC_BRANCH_EXT_ATTR && leaf == CTC_LEAF_VLAN) {
+			uint8_t status = CTC_SET_BAD_PARAM;
+
+			if (vlen >= 1U && (size_t)(vlen - 1U) <= CTC_VLAN_MAX_DATA) {
+				struct ctc_vlan_entry *ve = ctc_vlan_alloc(o, o->active_ctc_obj);
+
+				if (ve != NULL) {
+					ve->mode = data[pos];
+					ve->data_len = (uint8_t)(vlen - 1U);
+					if (ve->data_len > 0)
+						memcpy(ve->data, data + pos + 1, ve->data_len);
+					status = CTC_SET_OK;
+				} else {
+					status = CTC_SET_NO_RESOURCE;
+				}
+			}
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = status;
+		} else {
+			resp[rpos++] = branch;
+			put_be16(resp + rpos, leaf);
+			rpos += 2;
+			resp[rpos++] = CTC_SET_BAD_PARAM;
+		}
+		pos += vlen;
+	}
+
+	if (rpos > 4) {
+		size_t flen = build_oam_frame(frame, sizeof(frame), o->mac, 0,
+					      OAM_CODE_ORG_SPECIFIC, resp, rpos);
+		if (flen != 0)
+			raw_send(o, frame, flen);
+	}
+}
+
 static void parse_ctc_auth(struct oamd *o, const uint8_t *data, size_t len)
 {
 	uint8_t auth_code;
 	uint16_t auth_len;
 
-	if (len < 7)
+	if (len < 4)
 		return;
 	if (memcmp(data, o->ctc_oui, 3) != 0)
 		return;
+	if (data[3] == OAM_VAR_EXT_REQ_OPCODE) {
+		handle_ctc_var_request(o, data, len);
+		return;
+	}
+	if (data[3] == OAM_SET_EXT_REQ_OPCODE) {
+		handle_ctc_set_request(o, data, len);
+		return;
+	}
 	if (data[3] != OAM_CTRL_EXT_OPCODE) {
 		log_msg("CTC OAM extended opcode 0x%02x ignored", data[3]);
 		return;
 	}
+	if (len < 7)
+		return;
 	auth_code = data[4];
 	auth_len = get_be16(data + 5);
 	if ((size_t)auth_len + 7 > len) {
@@ -1360,7 +1632,9 @@ static void usage(FILE *out)
 	      "  --loid TEXT --password TEXT --sn HEX16 --reg-id N --vendor TEXT\n"
 	      "  --auth-file PATH          Read loid/password/sn/reg_id/vendor from 0600 file\n"
 	      "  --loid-pad right|left     CTC LOID/password NUL padding (default right)\n"
-	      "  --ctc-oui HEX6            CTC organization OUI (default 111111)\n"
+	      "  --ctc-oui HEX6|XX:XX:XX   CTC organization OUI (default 111111, Huawei bc:61:4e)\n"
+	      "  --oui HEX6|XX:XX:XX       Alias for --ctc-oui\n"
+	      "  --equipment-id TEXT       CTC 3.0 equipment ID (max 20 chars)\n"
 	      "  --poll-ms N               line-state polling interval (default 1000)\n"
 	      "  --oam-interval-ms N       steady OAM Information interval (default 1000)\n"
 	      "  --report-interval-ms N    MPCP REPORT interval (default 1000)\n"
@@ -1442,13 +1716,32 @@ int main(int argc, char **argv)
 		o.mode_forced = true;
 	}
 	value = option(argc, argv, "--ctc-oui");
+	if (value == NULL)
+		value = option(argc, argv, "--oui");
 	if (value != NULL && !parse_ctc_oui(value, o.ctc_oui)) {
-		log_msg("invalid --ctc-oui (need 6 hex digits)");
+		log_msg("invalid --ctc-oui (need 6 hex digits or XX:XX:XX)");
 		return 2;
 	}
 	value = option(argc, argv, "--loid-pad");
-	if (value != NULL && strcmp(value, "left") == 0)
-		o.loid_left_pad = true;
+	if (value != NULL) {
+		if (strcmp(value, "left") == 0) {
+			o.loid_left_pad = true;
+		} else if (strcmp(value, "right") == 0) {
+			o.loid_left_pad = false;
+		} else {
+			log_msg("invalid --loid-pad %s (expected right or left)", value);
+			return 2;
+		}
+	}
+	value = option(argc, argv, "--equipment-id");
+	if (value != NULL) {
+		if (strlen(value) > CTC_EQUIPMENT_ID_LEN) {
+			log_msg("--equipment-id is too long (max %u chars)",
+				CTC_EQUIPMENT_ID_LEN);
+			return 2;
+		}
+		snprintf(o.equipment_id, sizeof(o.equipment_id), "%s", value);
+	}
 	value = option(argc, argv, "--auth-file");
 	if (value != NULL) {
 		FILE *af = fopen(value, "r");
@@ -1465,17 +1758,21 @@ int main(int argc, char **argv)
 				if (strncmp(line, "loid=", 5) == 0 &&
 				    strlen(line + 5) <= AIROHA_NL_MAX_LOID_LEN) {
 					snprintf(cli_auth.loid, sizeof(cli_auth.loid),
-						 "%s", line + 5);
+						 "%.*s", (int)(sizeof(cli_auth.loid) - 1),
+						 line + 5);
 					cli_auth.loid_set = true;
 				} else if (strncmp(line, "password=", 9) == 0 &&
 					   strlen(line + 9) <= AIROHA_NL_MAX_PASSWORD_LEN) {
 					snprintf(cli_auth.password,
-						 sizeof(cli_auth.password), "%s", line + 9);
+						 sizeof(cli_auth.password), "%.*s",
+						 (int)(sizeof(cli_auth.password) - 1),
+						 line + 9);
 					cli_auth.password_set = true;
 				} else if (strncmp(line, "vendor=", 7) == 0 &&
 					   strlen(line + 7) <= AIROHA_NL_MAX_VENDOR_LEN) {
 					snprintf(cli_auth.vendor, sizeof(cli_auth.vendor),
-						 "%s", line + 7);
+						 "%.*s", (int)(sizeof(cli_auth.vendor) - 1),
+						 line + 7);
 					cli_auth.vendor_set = true;
 				}
 			}

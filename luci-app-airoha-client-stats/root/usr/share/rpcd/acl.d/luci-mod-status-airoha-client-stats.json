@@ -1,0 +1,12 @@
+{
+	"luci-mod-status-airoha-client-stats": {
+		"description": "Allow read-only access to per-client rate and traffic telemetry",
+		"read": {
+			"ubus": {
+				"luci.airoha-client-stats": [ "stats" ],
+				"luci-rpc": [ "getHostHints" ]
+			},
+			"uci": [ "luci" ]
+		}
+	}
+}

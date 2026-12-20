@@ -53,4 +53,31 @@ void npu_pkt_emit(uint32_t hart_id, const struct npu_pkt_desc *pkt);
 int npu_pkt_emit_cookie(uint32_t hart_id, const struct npu_pkt_desc *pkt,
                         uint32_t cookie);
 
+/*
+ * Dispatch one packet across apps bound to a hart (e.g. AN7552 Hart 1 hosts
+ * tunnel, m2u, and sqm).  An app returns NPU_RPC_ENOTSUP when a frame is not
+ * meant for it; the first app that claims the frame stops further dispatch so
+ * sibling apps cannot double-process or corrupt transformed frames.
+ */
+static inline int npu_dispatch_packet(const struct npu_hart_app *const *apps,
+                                      uint32_t count, uint32_t hart_id,
+                                      struct npu_pkt_desc *pkt)
+{
+    uint32_t i;
+
+    if (!apps || !pkt)
+        return NPU_RPC_EINVAL;
+    for (i = 0; i < count; i++) {
+        const struct npu_hart_app *app = apps[i];
+        int rc;
+
+        if (!app || !app->on_packet)
+            continue;
+        rc = app->on_packet(hart_id, pkt);
+        if (rc != NPU_RPC_ENOTSUP)
+            return rc;
+    }
+    return NPU_RPC_ENOTSUP;
+}
+
 #endif /* NPU_APP_H */

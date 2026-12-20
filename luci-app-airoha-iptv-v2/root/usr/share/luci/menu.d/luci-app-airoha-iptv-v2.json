@@ -1,0 +1,15 @@
+{
+	"admin/network/airoha-iptv-v2": {
+		"title": "Airoha IPTV v2",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "airoha-iptv-v2/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-iptv-v2"
+			]
+		}
+	}
+}

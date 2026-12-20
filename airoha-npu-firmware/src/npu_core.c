@@ -356,8 +356,7 @@ NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
             uintptr_t bptr = NPU_HOST_DMA_XLAT(paddr);
             uint8_t *orig_data = (uint8_t *)bptr;
             struct npu_pkt_desc pkt;
-            uint32_t i;
-            int handled = 0;
+            int rc;
 
             npu_dcache_inv_range(bptr - NPU_HOSTADPT_HEADROOM,
                                  plen + NPU_HOSTADPT_HEADROOM);
@@ -372,16 +371,9 @@ NPU_HOT static void npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
             pkt.channel = (uint8_t)((vend >> 24) & 0x1Fu);
             pkt.qid = (uint8_t)((vend >> 29) & 0x07u);
 
-            for (i = 0; i < g_hart_app_count[hart]; i++) {
-                const struct npu_hart_app *app = g_hart_apps[hart][i];
-
-                if (!app || !app->on_packet)
-                    continue;
-                if (app->on_packet(hart, &pkt) == NPU_RPC_OK)
-                    handled = 1;
-            }
-
-            if (handled) {
+            rc = npu_dispatch_packet(g_hart_apps[hart], g_hart_app_count[hart],
+                                     hart, &pkt);
+            if (rc == NPU_RPC_OK) {
                 npu_dcache_clean_inv_range((uintptr_t)pkt.data, pkt.len);
                 /* Emit in-place tunnel transforms onto pkt_out egress ring. */
                 if (pkt.data != orig_data || pkt.len != (uint16_t)plen)

@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+case "$INTERFACE" in
+	pb_*) ;;
+	*) exit 0 ;;
+esac
+
+enabled="$(uci -q get airoha_pon_bridge.global.enabled || echo 0)"
+[ "$enabled" = "1" ] || exit 0
+
+ubus call luci.airoha-pon-bridge apply_sysfs '{}' >/dev/null 2>&1 || true

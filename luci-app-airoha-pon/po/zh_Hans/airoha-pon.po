@@ -311,3 +311,123 @@ msgstr "有效"
 
 msgid "xPON line"
 msgstr "xPON 线路"
+
+msgid "CTC default"
+msgstr "CTC 默认"
+
+msgid "Carrier recovery counters"
+msgstr "运营商级恢复计数"
+
+msgid "Discovery / Registering"
+msgstr "发现 / 注册中"
+
+msgid "EPON OAM interoperability (airoha-oamd)"
+msgstr "EPON OAM 互通设置（airoha-oamd）"
+
+msgid "EPON reopens"
+msgstr "EPON 重开次数"
+
+msgid "EPON strikes"
+msgstr "EPON 连续失败"
+
+msgid "Equipment ID"
+msgstr "设备型号 ID"
+
+msgid "Equipment ID must be at most 20 characters."
+msgstr "设备型号 ID 长度不能超过 20 个字符。"
+
+msgid "Frontend resets"
+msgstr "光前端复位次数"
+
+msgid "Key rotate interval"
+msgstr "密钥轮换周期"
+
+msgid "LOID padding"
+msgstr "LOID 填充方式"
+
+msgid "Left"
+msgstr "左填充"
+
+msgid "O1 Initial"
+msgstr "O1 初始"
+
+msgid "O2 Standby"
+msgstr "O2 待机"
+
+msgid "O3 Serial Number"
+msgstr "O3 序列号"
+
+msgid "O4 Ranging"
+msgstr "O4 测距"
+
+msgid "O5 Operation"
+msgstr "O5 运行"
+
+msgid "O6 POPUP"
+msgstr "O6 恢复（POPUP）"
+
+msgid "O7 Emergency Stop"
+msgstr "O7 紧急停机"
+
+msgid "OAM settings saved"
+msgstr "OAM 设置已保存"
+
+msgid "OMCI daemon"
+msgstr "OMCI 守护进程"
+
+msgid "OMCI identity & profile"
+msgstr "OMCI 身份与模板"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "Organization OUI"
+msgstr "组织 OUI"
+
+msgid "PLOAM / Link state"
+msgstr "PLOAM / 链路状态"
+
+msgid "Registered / Operational"
+msgstr "已注册 / 运行"
+
+msgid "Right (CTC default)"
+msgstr "右填充（CTC 默认）"
+
+msgid "Save OAM settings"
+msgstr "保存 OAM 设置"
+
+msgid "Saving OAM settings failed"
+msgstr "保存 OAM 设置失败"
+
+msgid "Saving OAM settings…"
+msgstr "正在保存 OAM 设置…"
+
+msgid "Serial (override)"
+msgstr "序列号（覆盖）"
+
+msgid "Supported by optical frontend"
+msgstr "光前端支持模式"
+
+msgid "TX timeouts"
+msgstr "发送超时次数"
+
+msgid "Vendor ID"
+msgstr "厂商 ID"
+
+msgid "Vendor profile"
+msgstr "厂商模板"
+
+msgid "XG MBI overruns"
+msgstr "XG MBI 溢出次数"
+
+msgid "XG MBI resets"
+msgstr "XG MBI 复位次数"
+
+msgid "disabled"
+msgstr "已禁用"
+
+msgid "enabled"
+msgstr "已启用"
+
+msgid "unsupported"
+msgstr "不支持"

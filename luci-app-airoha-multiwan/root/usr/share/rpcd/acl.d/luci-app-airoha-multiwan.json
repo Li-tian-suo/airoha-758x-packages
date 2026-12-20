@@ -1,0 +1,33 @@
+{
+	"luci-app-airoha-multiwan": {
+		"description": "Grant access to the Airoha multi-WAN cockpit",
+		"read": {
+			"ubus": {
+				"luci.airoha-multiwan": [
+					"overview"
+				]
+			},
+			"uci": [
+				"network",
+				"airoha_multiwan"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-multiwan": [
+					"addDial",
+					"deleteDial",
+					"attachBridge",
+					"detachBridge",
+					"addBinding",
+					"delBinding",
+					"setTracking"
+				]
+			},
+			"uci": [
+				"network",
+				"airoha_multiwan"
+			]
+		}
+	}
+}

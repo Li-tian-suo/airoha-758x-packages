@@ -392,9 +392,13 @@ static int airoha_bosa_load_nvmem(struct airoha_bosa *b)
 		ret = PTR_ERR(cell);
 		if (ret == -EPROBE_DEFER)
 			return ret;
-		dev_warn(b->dev,
-			 "NVMEM cell \"bosa\" unavailable (%d); calibration invalid, TX stays locked\n",
-			 ret);
+		if (ret == -ENOENT)
+			dev_info(b->dev,
+				 "no NVMEM cell \"bosa\" in DT (expected on EN7572/optical-frontend boards); standalone BOSA TX stays locked\n");
+		else
+			dev_warn(b->dev,
+				 "NVMEM cell \"bosa\" unavailable (%d); calibration invalid, TX stays locked\n",
+				 ret);
 		airoha_bosa_cal_defaults(AIROHA_BOSA_VENDOR_UNKNOWN, &b->cal);
 		return 0;
 	}
@@ -464,7 +468,9 @@ static int airoha_bosa_probe(struct platform_device *pdev)
 		return ret;
 
 	/* Probe the optical module.  Absence is not a probe failure: hwmon and
-	 * netlink reads then report -ENODEV and TX remains locked. */
+	 * netlink reads then report -ENODEV and TX remains locked.  On boards
+	 * using a standalone optical frontend (e.g. EN7572) the legacy SIF
+	 * BOSA probe is safely inert. */
 	ret = airoha_sif_i2c_read_byte(&b->i2c, AIROHA_BOSA_I2C_A2,
 				       AIROHA_BOSA_A2_STATUS_CTRL, &status);
 	b->module_present = (ret == 0);
@@ -482,7 +488,8 @@ static int airoha_bosa_probe(struct platform_device *pdev)
 			 b->eeprom_vendor[0] ? ", EEPROM vendor: " : "",
 			 b->eeprom_vendor[0] ? b->eeprom_vendor : "");
 	} else {
-		dev_info(dev, "no BOSA EEPROM ACK at 0x51 (%d); TX locked\n", ret);
+		dev_info(dev, "no legacy BOSA EEPROM ACK at 0x51 (%d); standalone TX locked\n",
+			 ret);
 	}
 
 	ret = airoha_bosa_load_nvmem(b);

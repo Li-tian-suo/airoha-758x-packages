@@ -1,0 +1,22 @@
+{
+	"admin/network/airoha-fttr": {
+		"title": "Airoha FTTR",
+		"order": 64,
+		"action": {
+			"type": "view",
+			"path": "airoha-fttr/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-fttr"
+			],
+			"uci": {
+				"airoha_fttr": {
+					"capability": {
+						"has_fttr_olt": "1"
+					}
+				}
+			}
+		}
+	}
+}

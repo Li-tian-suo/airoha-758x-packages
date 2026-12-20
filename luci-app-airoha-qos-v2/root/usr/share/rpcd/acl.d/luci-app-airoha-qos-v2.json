@@ -1,0 +1,22 @@
+{
+	"luci-app-airoha-qos-v2": {
+		"description": "Grant access to the Airoha QoS v2 cockpit",
+		"read": {
+			"ubus": {
+				"luci.airoha-qos-v2": [
+					"overview"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-qos-v2": [
+					"setDpi",
+					"delDpi",
+					"setWrr",
+					"setShaper"
+				]
+			}
+		}
+	}
+}

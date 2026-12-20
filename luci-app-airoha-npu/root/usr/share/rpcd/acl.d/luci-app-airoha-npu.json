@@ -1,0 +1,21 @@
+{
+	"luci-app-airoha-npu": {
+		"description": "Grant access to the Airoha OpenNPU cockpit",
+		"read": {
+			"ubus": {
+				"luci.airoha-npu": [
+					"overview"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-npu": [
+					"setRole",
+					"resetHart",
+					"setPower"
+				]
+			}
+		}
+	}
+}

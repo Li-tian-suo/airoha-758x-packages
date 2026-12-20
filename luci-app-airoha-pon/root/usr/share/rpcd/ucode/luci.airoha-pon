@@ -6,7 +6,7 @@
 
 'use strict';
 
-import { popen, access, open, unlink } from 'fs';
+import { popen, access, open, unlink, glob } from 'fs';
 import { cursor } from 'uci';
 
 const CLI_PATHS = [
@@ -393,6 +393,115 @@ function wrap_run(args, norm) {
 	return { ok: true, data: d };
 }
 
+function read_recovery() {
+	try {
+		const paths = glob('/sys/bus/platform/devices/*/recovery_status') ?? [];
+
+		for (let p in paths) {
+			const f = open(p, 'r');
+			if (!f)
+				continue;
+			const raw = trim(f.read('all') ?? '');
+			f.close();
+			if (!length(raw))
+				continue;
+			const out = {};
+			for (let tok in split(raw, /\s+/)) {
+				const kv = split(tok, '=');
+				if (length(kv) != 2)
+					continue;
+				const n = as_int(kv[1]);
+				out[kv[0]] = n != null ? n : kv[1];
+			}
+			return { ok: true, data: out };
+		}
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to read recovery_status' };
+	}
+	return { ok: false, error: 'recovery_status unavailable' };
+}
+
+function read_oamd_cfg() {
+	try {
+		const u = cursor();
+		u.load('airoha-oamd');
+		const oui = u.get('airoha-oamd', 'main', 'ctc_oui') ?? u.get('airoha-oamd', 'main', 'oui') ?? '111111';
+		const loid_pad = u.get('airoha-oamd', 'main', 'loid_pad') ?? 'right';
+		const equipment_id = u.get('airoha-oamd', 'main', 'equipment_id') ?? '';
+		const enabled = as_bool(u.get('airoha-oamd', 'main', 'enabled')) ?? false;
+		return {
+			ok: true,
+			data: {
+				enabled: enabled,
+				oui: '' + oui,
+				loid_pad: (loid_pad == 'left') ? 'left' : 'right',
+				equipment_id: '' + equipment_id
+			}
+		};
+	}
+	catch (e) {
+		return { ok: false, error: 'airoha-oamd config unavailable' };
+	}
+}
+
+function read_omci_info() {
+	const info = {
+		enabled: null,
+		vendor_profile: null,
+		identity_override: '/etc/airoha/omci-identity.conf',
+		key_rotate_seconds: null,
+		identity: {}
+	};
+
+	try {
+		const u = cursor();
+		u.load('airoha-omcid');
+		info.enabled = as_bool(u.get('airoha-omcid', 'main', 'enabled'));
+		info.vendor_profile = as_string(u.get('airoha-omcid', 'main', 'vendor_profile'));
+		info.identity_override = as_string(u.get('airoha-omcid', 'main', 'identity_override')) ?? '/etc/airoha/omci-identity.conf';
+		info.key_rotate_seconds = as_int(u.get('airoha-omcid', 'main', 'key_rotate_seconds'));
+	}
+	catch (e) {
+		/* leave defaults */
+	}
+
+	const safe_keys = {
+		'vendor_id': true,
+		'vendor_name': true,
+		'serial_hex': true,
+		'equipment_id': true,
+		'version': true,
+		'loid': true,
+		'bosa_vendor': true
+	};
+
+	try {
+		const f = open(info.identity_override, 'r');
+		if (f) {
+			const text = f.read('all') ?? '';
+			f.close();
+			for (let raw in split(text, /\r?\n/)) {
+				const line = trim(raw);
+				if (!length(line) || substr(line, 0, 1) == '#')
+					continue;
+				const idx = index(line, '=');
+				if (idx <= 0)
+					continue;
+				const k = trim(substr(line, 0, idx));
+				const v = trim(substr(line, idx + 1));
+				if (k in safe_keys && length(v))
+					info.identity[k] = v;
+			}
+		}
+	}
+	catch (e) {
+		/* optional file */
+	}
+
+	return { ok: true, data: info };
+}
+
 function overview() {
 	const res = {
 		cli: cli_path(),
@@ -409,6 +518,9 @@ function overview() {
 	res.auth = wrap_run(['xpon', 'auth'], norm_auth);
 	res.tconts = wrap_run(['xpon', 'tconts'], norm_tconts);
 	res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);
+	res.recovery = read_recovery();
+	res.oamd = read_oamd_cfg();
+	res.omci = read_omci_info();
 
 	return res;
 }
@@ -517,6 +629,34 @@ function set_tx_disable(req) {
 	return cli_result(r.data, { disabled: disabled });
 }
 
+function set_oamd(req) {
+	const a = req.args ?? {};
+	const oui_raw = trim('' + (a.oui ?? '111111'));
+	const oui_compact = replace(lc(oui_raw), /[:-]/g, '');
+	const loid_pad = '' + (a.loid_pad ?? 'right');
+	const equipment_id = trim('' + (a.equipment_id ?? ''));
+
+	if (!match(oui_compact, /^[0-9a-f]{6}$/))
+		return { ok: false, error: 'OUI must be 6 hex digits (e.g. 111111 or bc:61:4e)' };
+	if (loid_pad != 'right' && loid_pad != 'left')
+		return { ok: false, error: 'loid_pad must be right or left' };
+	if (length(equipment_id) > 20)
+		return { ok: false, error: 'equipment_id must be at most 20 characters' };
+
+	try {
+		const u = cursor();
+		u.load('airoha-oamd');
+		u.set('airoha-oamd', 'main', 'ctc_oui', oui_compact);
+		u.set('airoha-oamd', 'main', 'loid_pad', loid_pad);
+		u.set('airoha-oamd', 'main', 'equipment_id', equipment_id);
+		u.commit('airoha-oamd');
+		return { ok: true, oui: oui_compact, loid_pad: loid_pad, equipment_id: equipment_id };
+	}
+	catch (e) {
+		return { ok: false, error: 'failed to update airoha-oamd configuration' };
+	}
+}
+
 return {
 	'luci.airoha-pon': {
 		overview: {
@@ -536,6 +676,10 @@ return {
 		setTxDisable: {
 			args: { disabled: 0 },
 			call: set_tx_disable
+		},
+		setOamd: {
+			args: { oui: '111111', loid_pad: 'right', equipment_id: '' },
+			call: set_oamd
 		}
 	}
 };

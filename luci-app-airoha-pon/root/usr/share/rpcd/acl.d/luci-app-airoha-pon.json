@@ -1,0 +1,32 @@
+{
+	"luci-app-airoha-pon": {
+		"description": "Grant access to the Airoha xPON cockpit",
+		"read": {
+			"ubus": {
+				"luci.airoha-pon": [
+					"overview",
+					"optical"
+				]
+			},
+			"uci": [
+				"airoha-xpon",
+				"airoha-oamd",
+				"airoha-omcid"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-pon": [
+					"setMode",
+					"setAuth",
+					"setTxDisable",
+					"setOamd"
+				]
+			},
+			"uci": [
+				"airoha-xpon",
+				"airoha-oamd"
+			]
+		}
+	}
+}

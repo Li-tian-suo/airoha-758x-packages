@@ -13,6 +13,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/leds.h>
+#include <linux/atomic.h>
 
 #include "airoha_soc_map.h"
 #include "airoha_hw_extra.h"
@@ -34,6 +35,25 @@ struct airoha_xpon_tcont {
 	u8 pbit_override;
 	u16 ani_tpid;
 };
+
+/* Normalized p->ploam_state values:
+ *   GPON / XG(S)-PON: ITU-T G.984/G.987/G.9807 O1..O7 (0 = off/uninitialized).
+ *   EPON / 10G-EPON:  0 = offline, 3 = discovery/registering, 5 = registered.
+ */
+enum airoha_xpon_ploam_state {
+	AIROHA_PLOAM_OFF = 0,
+	AIROHA_PLOAM_O1_INITIAL = 1,
+	AIROHA_PLOAM_O2_STANDBY = 2,
+	AIROHA_PLOAM_O3_SERIAL = 3,
+	AIROHA_PLOAM_O4_RANGING = 4,
+	AIROHA_PLOAM_O5_OPERATION = 5,
+	AIROHA_PLOAM_O6_POPUP = 6,
+	AIROHA_PLOAM_O7_EMERGENCY = 7,
+};
+
+#define AIROHA_EPON_LINK_OFFLINE	0U
+#define AIROHA_EPON_LINK_REGISTERING	3U
+#define AIROHA_EPON_LINK_OPERATIONAL	5U
 
 struct airoha_pon_frontend;
 
@@ -69,6 +89,24 @@ struct airoha_xpon_dev {
 	struct led_trigger *led_reg;
 	struct led_trigger *led_los;
 	struct delayed_work recover_work;
+	struct delayed_work reopen_work;
+	struct mutex reopen_lock;	/* never held while holding p->lock */
+	atomic_t reopen_holding;
+	atomic_t tx_disable_state;	/* 1 = laser TX disabled (safe default) */
+	atomic_t frontend_parked;	/* 1 = optical frontend unprepared/parked */
+	atomic64_t tx_timeouts;
+	bool epon_admin_up;
+	bool epon_reopen_armed;
+	u32 epon_reopen_strikes;
+	u32 epon_reopen_count;
+	u32 epon_fe_reset_count;
+	unsigned long epon_stall_since;
+	/* XG(S)-PON O5 RX MBI overrun storm monitor */
+	u64 xg_mbi_overruns;
+	u64 xg_mbi_window_base;
+	unsigned long xg_mbi_window_start;
+	unsigned long xg_mbi_last_reset;
+	u32 xg_mbi_resets;
 	bool los_active;
 	struct {
 		char loid[AIROHA_NL_MAX_LOID_LEN + 1];

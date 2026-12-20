@@ -1,0 +1,10 @@
+{
+	"luci-mod-status-airoha": {
+		"description": "Allow read-only access to Airoha SoC thermal sensors and capabilities",
+		"read": {
+			"ubus": {
+				"luci.airoha-system": [ "status", "caps" ]
+			}
+		}
+	}
+}

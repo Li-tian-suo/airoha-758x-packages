@@ -233,6 +233,42 @@ static const char *line_state_name(uint32_t state)
 	}
 }
 
+static const char *ploam_state_name(uint32_t mode, uint32_t state)
+{
+	if (mode == 4 || mode == 5 || mode == 6) {
+		switch (state) {
+		case 0:
+			return "offline";
+		case 3:
+			return "registering/discovery";
+		case 5:
+			return "registered/operational";
+		default:
+			return "unknown";
+		}
+	}
+	switch (state) {
+	case 0:
+		return "off";
+	case 1:
+		return "O1 initial";
+	case 2:
+		return "O2 standby";
+	case 3:
+		return "O3 serial number";
+	case 4:
+		return "O4 ranging";
+	case 5:
+		return "O5 operation";
+	case 6:
+		return "O6 popup";
+	case 7:
+		return "O7 emergency stop";
+	default:
+		return "unknown";
+	}
+}
+
 static const char *npu_role_name(uint32_t role)
 {
 	switch (role) {
@@ -483,7 +519,8 @@ static int cmd_xpon_state(void)
 	} else {
 		printf("Mode: %s (%" PRIu32 ")\n", pon_mode_name(st.mode), st.mode);
 		printf("Line state: %s (%" PRIu32 ")\n", line_state_name(st.line_state), st.line_state);
-		printf("PLOAM state: %" PRIu32 "\n", st.ploam_state);
+		printf("PLOAM state: %s (%" PRIu32 ")\n",
+		       ploam_state_name(st.mode, st.ploam_state), st.ploam_state);
 		printf("Netdev: %s\n", st.netdev[0] != '\0' ? st.netdev : "(none)");
 		printf("TX disable: %s\n", st.tx_disable ? "yes" : "no");
 		if (st.has_supported_modes) {

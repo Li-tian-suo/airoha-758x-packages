@@ -97,10 +97,8 @@ static int m2u_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
     if (!pkt || !pkt->data)
         return NPU_RPC_EINVAL;
     if (npu_sh.m2u_ctrl.magic != NPU_M2U_CTRL_MAGIC || !npu_sh.m2u_ctrl.enabled)
-        return NPU_RPC_OK;
+        return NPU_RPC_ENOTSUP;
     m2u_reclaim(hart_id);
-    if (pkt->len > NPU_M2U_BUFFER_SIZE)
-        return NPU_RPC_EINVAL;
 
     for (i = 0; i < NPU_M2U_SUBS; i++) {
         const struct npu_m2u_sub *sub = &npu_sh.m2u_subs[i];
@@ -112,6 +110,10 @@ static int m2u_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
         if (!npu_m2u_sub_matches(sub, pkt->stag_or_gem))
             continue;
         any_match = 1;
+        if (pkt->len > NPU_M2U_BUFFER_SIZE) {
+            npu_sh.m2u_ctrl.drop_nobuf++;
+            return NPU_RPC_EINVAL;
+        }
         for (b = 0; b < NPU_M2U_POOL_BUFFERS; b++) {
             if ((g_m2u_used & (1u << b)) == 0u) {
                 found = 1;
@@ -141,8 +143,10 @@ static int m2u_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
         npu_sh.m2u_ctrl.duplicates++;
         emitted++;
     }
-    if (!any_match)
+    if (!any_match) {
         npu_sh.m2u_ctrl.unmatched++;
+        return NPU_RPC_ENOTSUP;
+    }
     if (emitted)
         npu_sh.m2u_ctrl.seq++;
     return NPU_RPC_OK;

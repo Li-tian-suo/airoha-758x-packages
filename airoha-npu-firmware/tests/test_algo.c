@@ -14,6 +14,7 @@
 #include "algo_m2u.h"
 #include "algo_wfo.h"
 #include "npu_shared.h"
+#include "npu_app.h"
 #include "wfo_layout.h"
 
 static int failures;
@@ -444,6 +445,141 @@ static void test_wfo(void)
     CHECK(npu_wfo_site_decide(&site, 1500, 101000) == WFO_DECIDE_DROP_AQM);
 }
 
+/* ------------------------------------------------------------------ */
+/* AN7552 2-hart shared-hart on_packet dispatch tests                */
+struct dispatch_probe {
+    int tunnel_calls;
+    int m2u_calls;
+    int sqm_calls;
+    int m2u_enabled;
+    uint16_t m2u_group;
+};
+
+static struct dispatch_probe g_probe;
+
+static int probe_tunnel_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
+{
+    (void)hart_id;
+    g_probe.tunnel_calls++;
+    if ((pkt->tunnel_id & 0x0fu) <= 5u) {
+        pkt->len = (uint16_t)(pkt->len + 50u);
+        return NPU_RPC_OK;
+    }
+    return NPU_RPC_ENOTSUP;
+}
+
+static int probe_m2u_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
+{
+    struct npu_m2u_sub sub;
+
+    (void)hart_id;
+    g_probe.m2u_calls++;
+    if (!g_probe.m2u_enabled)
+        return NPU_RPC_ENOTSUP;
+    memset(&sub, 0, sizeof(sub));
+    sub.valid = 1;
+    sub.group_id = g_probe.m2u_group;
+    if (!npu_m2u_sub_matches(&sub, pkt->stag_or_gem))
+        return NPU_RPC_ENOTSUP;
+    return NPU_RPC_OK;
+}
+
+static int probe_sqm_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
+{
+    (void)hart_id;
+    (void)pkt;
+    g_probe.sqm_calls++;
+    return NPU_RPC_OK;
+}
+
+static void test_dispatch_an7552(void)
+{
+    static const struct npu_hart_app t_app = { .name = "tunnel", .on_packet = probe_tunnel_on_packet };
+    static const struct npu_hart_app m_app = { .name = "m2u", .on_packet = probe_m2u_on_packet };
+    static const struct npu_hart_app s_app = { .name = "sqm", .on_packet = probe_sqm_on_packet };
+    const struct npu_hart_app *apps[3] = { &t_app, &m_app, &s_app };
+    uint8_t buf[256];
+    struct npu_pkt_desc pkt;
+    int rc;
+
+    memset(buf, 0, sizeof(buf));
+
+    /* Case 1: Tunnel frame claimed -> m2u and sqm MUST NOT run. */
+    memset(&g_probe, 0, sizeof(g_probe));
+    g_probe.m2u_enabled = 1;
+    g_probe.m2u_group = 55;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.data = buf + 128;
+    pkt.len = 64;
+    pkt.tunnel_id = 0; /* VXLAN encap */
+    pkt.stag_or_gem = 55;
+    rc = npu_dispatch_packet(apps, 3, 1, &pkt);
+    CHECK(rc == NPU_RPC_OK);
+    CHECK(pkt.len == 114);
+    CHECK(g_probe.tunnel_calls == 1);
+    CHECK(g_probe.m2u_calls == 0);
+    CHECK(g_probe.sqm_calls == 0);
+
+    /* Case 2: Non-tunnel, matching M2U frame -> claimed by m2u; sqm skipped. */
+    memset(&g_probe, 0, sizeof(g_probe));
+    g_probe.m2u_enabled = 1;
+    g_probe.m2u_group = 55;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.data = buf + 128;
+    pkt.len = 64;
+    pkt.tunnel_id = 0x0f; /* non-tunnel */
+    pkt.stag_or_gem = 55;
+    rc = npu_dispatch_packet(apps, 3, 1, &pkt);
+    CHECK(rc == NPU_RPC_OK);
+    CHECK(g_probe.tunnel_calls == 1);
+    CHECK(g_probe.m2u_calls == 1);
+    CHECK(g_probe.sqm_calls == 0);
+
+    /* Case 3: Non-tunnel, unmatched M2U frame -> ENOTSUP falls through to sqm. */
+    memset(&g_probe, 0, sizeof(g_probe));
+    g_probe.m2u_enabled = 1;
+    g_probe.m2u_group = 55;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.data = buf + 128;
+    pkt.len = 64;
+    pkt.tunnel_id = 0x0f;
+    pkt.stag_or_gem = 99;
+    rc = npu_dispatch_packet(apps, 3, 1, &pkt);
+    CHECK(rc == NPU_RPC_OK);
+    CHECK(g_probe.tunnel_calls == 1);
+    CHECK(g_probe.m2u_calls == 1);
+    CHECK(g_probe.sqm_calls == 1);
+
+    /* Case 4: M2U disabled -> returns ENOTSUP and falls through to sqm. */
+    memset(&g_probe, 0, sizeof(g_probe));
+    g_probe.m2u_enabled = 0;
+    g_probe.m2u_group = 55;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.data = buf + 128;
+    pkt.len = 64;
+    pkt.tunnel_id = 0x0f;
+    pkt.stag_or_gem = 55;
+    rc = npu_dispatch_packet(apps, 3, 1, &pkt);
+    CHECK(rc == NPU_RPC_OK);
+    CHECK(g_probe.tunnel_calls == 1);
+    CHECK(g_probe.m2u_calls == 1);
+    CHECK(g_probe.sqm_calls == 1);
+
+    /* Case 5: Only tunnel & m2u present, no match -> returns ENOTSUP. */
+    memset(&g_probe, 0, sizeof(g_probe));
+    g_probe.m2u_enabled = 1;
+    g_probe.m2u_group = 55;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.data = buf + 128;
+    pkt.len = 64;
+    pkt.tunnel_id = 0x0f;
+    pkt.stag_or_gem = 77;
+    rc = npu_dispatch_packet(apps, 2, 1, &pkt);
+    CHECK(rc == NPU_RPC_ENOTSUP);
+    CHECK(g_probe.tunnel_calls == 1);
+    CHECK(g_probe.m2u_calls == 1);
+}
+
 _Static_assert(NPU_SHMEM_OFF_WFO_SITES == WFO_SHMEM_SITES_OFF, "layout sync");
 _Static_assert(NPU_SHMEM_OFF_WFO_TX_RING == WFO_SHMEM_TX_RING_OFF, "layout sync");
 _Static_assert(NPU_SHMEM_OFF_WFO_RX_RING == WFO_SHMEM_RX_RING_OFF, "layout sync");
@@ -461,6 +597,7 @@ int main(void)
     test_dba();
     test_m2u();
     test_wfo();
+    test_dispatch_an7552();
     printf("test_algo: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -54,6 +54,7 @@ impl MeNaming {
             MeKind::SoftwareImage => "Software image",
             MeKind::MacBridgeSvc => "MAC bridge service profile",
             MeKind::MacBridgePortCfg => "MAC bridge port cfg",
+            MeKind::MacBridgePortFilterPreassign => "MAC bridge port filter pre-assign",
             MeKind::VlanTaggingFilter => "VLAN tagging filter data",
             MeKind::Dot1pMapper => "IEEE 802.1p mapper",
             MeKind::OnuRemoteDebug => "ONU remote debug",
@@ -63,10 +64,16 @@ impl MeNaming {
             MeKind::TCont => self.tcont,
             MeKind::GemIwTp => "GEM interworking TP",
             MeKind::GemPortNetworkCtp => self.gem_ctp,
+            MeKind::GalEthernetProfile => "GAL Ethernet profile",
             MeKind::PriorityQueue => self.priority_queue,
             MeKind::MulticastGemIw => self.multicast_gem,
+            MeKind::MulticastOpsProfile => "Multicast operations profile",
+            MeKind::MulticastSubscriberCfg => "Multicast subscriber config info",
+            MeKind::MulticastSubscriberMon => "Multicast subscriber monitor",
             MeKind::Veip => self.veip,
             MeKind::PptpEthernetUni => self.ethernet_uni,
+            MeKind::EnhancedSecurityCtrl => "Enhanced security control",
+            MeKind::OnuDynamicPowerMgmt => "ONU dynamic power management control",
             MeKind::ExtendedVlan => self.extended_vlan,
         }
     }
@@ -109,7 +116,15 @@ impl VendorProfile {
     pub fn me_name(&self, class_id: u16) -> &'static str {
         match crate::me::kind_for_class(class_id) {
             Some(kind) => self.naming.for_kind(kind),
-            None => "Unknown managed entity",
+            None => match class_id {
+                crate::me::CLASS_VENDOR_CUC_EXT_351 => "Carrier extended ME (351)",
+                crate::me::CLASS_VENDOR_HW_65330 => "Huawei vendor ME (65330)",
+                crate::me::CLASS_VENDOR_HW_65346 => "Huawei vendor ME (65346)",
+                crate::me::CLASS_VENDOR_HW_FFB1 => "Huawei vendor ME (0xffb1)",
+                crate::me::CLASS_VENDOR_HW_FFF9 => "Huawei vendor ME (0xfff9)",
+                c if crate::me::is_vendor_extended_class(c) => "Vendor-extended ME",
+                _ => "Unknown managed entity",
+            },
         }
     }
 }

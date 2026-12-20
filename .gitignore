@@ -10,6 +10,7 @@ airoha_sdk/
 *.bin
 *.map
 *.d
+!*.d/
 build/
 output/
 target/

@@ -1,0 +1,15 @@
+{
+	"admin/status/airoha-npu": {
+		"title": "Airoha NPU",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "airoha-npu/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-npu"
+			]
+		}
+	}
+}

@@ -1,0 +1,15 @@
+{
+	"luci-app-airoha-pon-bridge": {
+		"description": "Grant access to Airoha AN7581/AN7583 PON L2 Bridge configuration and hardware offload diagnostics",
+		"read": {
+			"ubus": {
+				"luci.airoha-pon-bridge": [ "status", "preview" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-pon-bridge": [ "save_config", "apply", "rollback", "apply_sysfs" ]
+			}
+		}
+	}
+}

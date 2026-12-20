@@ -18,6 +18,9 @@
 #define AIROHA_PSE_BASE                     0x1fb50100UL
 #define AIROHA_FE_RST_GLO_REG               0x0004U
 #define AIROHA_FE_RST_GLO_FE_RST            (1U << 0)
+/* PSE flow-control config: clear BIT(23) to unblock Port 7 / CDM4 / NPU pool. */
+#define AIROHA_FE_PSE_FC_CFG_REG            0x0098U
+#define AIROHA_FE_PSE_FC_P7_POOL_DIS        (1U << 23)
 #define AIROHA_PSE_OQ_PCNT_REG              0x0110U /* spec 2.3 full-port occupancy, first word */
 #define AIROHA_PSE_OQ_PCNT_REC_REG          0x0114U /* spec 2.3 full-port occupancy, recovery word */
 #define AIROHA_PSE_PORT_Q_USE_STA2_REG      0x0158U /* Bits[30:16] = P2_IQ_PCNT */

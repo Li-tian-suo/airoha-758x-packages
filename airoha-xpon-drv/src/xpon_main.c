@@ -35,10 +35,45 @@
 #include <linux/string.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/hex.h>
+#include <linux/jiffies.h>
+#include <linux/sysfs.h>
 
 #include "airoha_xpon.h"
 #include "airoha_pon_phy.h"
 #include "airoha-pon-frontend.h"
+
+static bool epon_recovery = true;
+module_param(epon_recovery, bool, 0644);
+MODULE_PARM_DESC(epon_recovery,
+		 "Enable escalating EPON netdev reopen recovery (default: 1)");
+
+static bool xgpon_mbi_recovery = true;
+module_param(xgpon_mbi_recovery, bool, 0644);
+MODULE_PARM_DESC(xgpon_mbi_recovery,
+		 "Enable XG(S)-PON O5 RX MBI overrun soft-reset recovery (default: 1)");
+
+static uint xgpon_mbi_err_mask;
+module_param(xgpon_mbi_err_mask, uint, 0644);
+MODULE_PARM_DESC(xgpon_mbi_err_mask,
+		 "XG(S)-PON INT_STATUS bitmask for RX MBI overrun events (0 = disabled)");
+
+#define XPON_EPON_REOPEN_STRIKE1_JIFFIES	(5UL * HZ)
+#define XPON_EPON_REOPEN_RETRY_JIFFIES		(30UL * HZ)
+#define XPON_XG_MBI_WINDOW_JIFFIES		(5UL * HZ)
+#define XPON_XG_MBI_OVERRUN_THRESHOLD		10ULL
+#define XPON_XG_MBI_COOLDOWN_JIFFIES		(60UL * HZ)
+
+static bool xpon_mode_is_epon(u32 mode)
+{
+	return mode == AIROHA_PON_EPON_1G ||
+	       mode == AIROHA_PON_10GEPON_ASY ||
+	       mode == AIROHA_PON_10GEPON_SYM;
+}
+
+static bool xpon_mode_is_xg(u32 mode)
+{
+	return mode == AIROHA_PON_XGPON || mode == AIROHA_PON_XGSPON;
+}
 
 static DEFINE_MUTEX(airoha_xpon_global_lock);
 static struct airoha_xpon_dev __rcu *airoha_xpon_global;
@@ -199,6 +234,7 @@ static void xpon_frontend_unprepare(struct airoha_xpon_dev *p)
 {
 	struct airoha_pon_frontend *f = xpon_frontend_get(p);
 
+	atomic_set(&p->frontend_parked, 1);
 	if (!f)
 		return;
 	if (f->ops->set_tx_enable)
@@ -252,6 +288,11 @@ int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable)
 	struct airoha_pon_frontend *f = xpon_frontend_get(p);
 	int ret;
 
+	if (disable) {
+		atomic_set(&p->tx_disable_state, 1);
+		cancel_delayed_work(&p->reopen_work);
+	}
+
 	if (f) {
 		if (!disable) {
 			struct airoha_pon_frontend_diagnostics d;
@@ -271,7 +312,10 @@ int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable)
 		}
 		if (!f->ops->set_tx_enable)
 			return -EOPNOTSUPP;
-		return f->ops->set_tx_enable(f, !disable);
+		ret = f->ops->set_tx_enable(f, !disable);
+		if (!ret)
+			atomic_set(&p->tx_disable_state, disable ? 1 : 0);
+		return ret;
 	}
 	if (of_property_present(p->dev->of_node, "optical-front-end"))
 		return -EPROBE_DEFER;
@@ -284,6 +328,8 @@ int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable)
 	else
 		ret = ops->set_tx_disable(disable);
 	symbol_put(airoha_bosa_get_ops);
+	if (!ret)
+		atomic_set(&p->tx_disable_state, disable ? 1 : 0);
 	return ret;
 }
 
@@ -376,9 +422,17 @@ int xpon_state_get(struct airoha_xpon_dev *p,
 
 static void xpon_update_leds_locked(struct airoha_xpon_dev *p)
 {
-	bool online = (p->line_state == 2);
-	bool reg = (p->line_state == 1);
-	bool los = (p->mode != AIROHA_PON_OFF && !online && p->los_active);
+	bool online = (p->line_state == 2 ||
+		       p->ploam_state == AIROHA_PLOAM_O5_OPERATION);
+	bool reg = (!online &&
+		    (p->line_state == 1 ||
+		     p->ploam_state == AIROHA_PLOAM_O2_STANDBY ||
+		     p->ploam_state == AIROHA_PLOAM_O3_SERIAL ||
+		     p->ploam_state == AIROHA_PLOAM_O4_RANGING ||
+		     p->ploam_state == AIROHA_PLOAM_O6_POPUP));
+	bool los = (p->mode != AIROHA_PON_OFF && !online &&
+		    (p->los_active ||
+		     p->ploam_state == AIROHA_PLOAM_O7_EMERGENCY));
 
 	if (p->led_online)
 		led_trigger_event(p->led_online, online ? LED_FULL : LED_OFF);
@@ -610,7 +664,7 @@ static int xpon_ploam_assign_locked(struct airoha_xpon_dev *p, u16 alloc_id)
 
 	if (p->line_state != 2) {
 		p->line_state = 2;
-		p->ploam_state = 5; /* O5 operational */
+		p->ploam_state = AIROHA_PLOAM_O5_OPERATION; /* O5 operational */
 		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_UP, ch,
 				   alloc_id);
 	}
@@ -854,12 +908,17 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 			if (dst_onu != 0xffU && dst_onu != (p->onu_id & 0xffU))
 				continue;
 		}
-		p->ploam_state = msg_id;
-
 		switch (msg_id) {
 		case XPON_PLOAM_MSG_OVERHEAD_PROFILE:
-			if (p->line_state == 0)
-				xpon_ploamu_tx_sn_locked(p, is_xg);
+			if (p->line_state == 0) {
+				if (xpon_has_serial(p)) {
+					if (p->ploam_state < AIROHA_PLOAM_O3_SERIAL)
+						p->ploam_state = AIROHA_PLOAM_O3_SERIAL;
+					xpon_ploamu_tx_sn_locked(p, is_xg);
+				} else if (p->ploam_state < AIROHA_PLOAM_O2_STANDBY) {
+					p->ploam_state = AIROHA_PLOAM_O2_STANDBY;
+				}
+			}
 			break;
 		case XPON_PLOAM_MSG_ASSIGN_ONU_ID:
 			if (is_xg) {
@@ -878,7 +937,8 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 				       p->gpon + XPON_GPON_ONU_ID);
 			}
 			p->onu_id = assigned_onu;
-			p->line_state = 1; /* O3/O4 ranging & registration */
+			p->line_state = 1; /* O4 ranging */
+			p->ploam_state = AIROHA_PLOAM_O4_RANGING;
 			break;
 		case XPON_PLOAM_MSG_REQ_REGISTRATION:
 			xpon_ploamu_tx_reg_locked(p, is_xg, seq);
@@ -886,6 +946,7 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 		case XPON_PLOAM_MSG_RANGING_TIME:
 			if (p->line_state < 2)
 				p->line_state = 2; /* O5 operational */
+			p->ploam_state = AIROHA_PLOAM_O5_OPERATION;
 			if (is_xg)
 				xpon_ploamu_tx_ack_locked(p, true, msg_id, seq,
 							  0x00, b);
@@ -938,14 +999,22 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 			if (xpon_has_serial(p) &&
 			    memcmp(sn, p->auth.serial, 8) != 0)
 				break;
-			fallthrough;
+			if (p->line_state == 2)
+				xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
+						   msg_id, 0);
+			p->line_state = 0;
+			p->ploam_state = AIROHA_PLOAM_O7_EMERGENCY;
+			p->onu_id = 0;
+			writel(0, is_xg ? (p->xgpon + XPON_XG_ONU_ID) :
+					  (p->gpon + XPON_GPON_ONU_ID));
+			break;
 		}
 		case XPON_PLOAM_MSG_DEACTIVATE_ONU:
 			if (p->line_state == 2)
 				xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
 						   msg_id, 0);
 			p->line_state = 0;
-			p->ploam_state = 0;
+			p->ploam_state = AIROHA_PLOAM_O1_INITIAL;
 			p->onu_id = 0;
 			writel(0, is_xg ? (p->xgpon + XPON_XG_ONU_ID) :
 					  (p->gpon + XPON_GPON_ONU_ID));
@@ -959,14 +1028,20 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status)
 {
 	if (status & XPON_EPON_INT_DISCOVERY_GATE) {
-		if (p->line_state == 0)
+		if (p->line_state == 0) {
 			p->line_state = 1;
+			p->ploam_state = AIROHA_EPON_LINK_REGISTERING;
+		}
 	}
 	if (status & XPON_EPON_INT_LLID_MASK) {
 		u32 llid = (status & XPON_EPON_INT_LLID_MASK) >> 1;
 		int ch = -1, i;
 
-		p->ploam_state = llid;
+		p->onu_id = (u16)llid;
+		p->ploam_state = AIROHA_EPON_LINK_OPERATIONAL;
+		p->epon_reopen_strikes = 0;
+		p->epon_reopen_armed = false;
+		p->epon_stall_since = 0;
 		for (i = 0; i < 32; i++) {
 			if (READ_ONCE(p->tconts[i].valid)) {
 				ch = i;
@@ -992,7 +1067,9 @@ static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status)
 		if (p->line_state == 2)
 			xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
 					   XPON_EPON_INT_MPCP_TIMEOUT, 0);
+		p->onu_id = 0;
 		p->line_state = 1;
+		p->ploam_state = AIROHA_EPON_LINK_REGISTERING;
 	}
 }
 
@@ -1017,8 +1094,12 @@ static irqreturn_t xpon_irq_thread_fn(int irq, void *data)
 	case AIROHA_PON_XGSPON:
 		st = readl(p->xgpon + XPON_XG_INT_STATUS);
 		if (st) {
+			u32 err_mask = READ_ONCE(xgpon_mbi_err_mask);
+
 			handled = true;
 			writel(st, p->xgpon + XPON_XG_INT_STATUS);
+			if (err_mask && (st & err_mask))
+				p->xg_mbi_overruns++;
 			if (st & XPON_INT_PLOAMD_RECV)
 				xpon_handle_ploam(p, true);
 		}
@@ -1143,13 +1224,22 @@ int xpon_set_mode(struct airoha_xpon_dev *p, u32 mode)
 		xpon_mac_tx_clear_stop_mode_unlocked(p, old_mode);
 	p->mode = mode;
 	p->line_state = 0;
-	p->ploam_state = 0;
+	p->onu_id = 0;
+	p->ploam_state = (mode == AIROHA_PON_OFF || xpon_mode_is_epon(mode)) ?
+			 AIROHA_PLOAM_OFF : AIROHA_PLOAM_O1_INITIAL;
+	p->epon_reopen_strikes = 0;
+	p->epon_reopen_armed = false;
+	p->epon_stall_since = 0;
+	p->xg_mbi_window_start = 0;
+	p->xg_mbi_window_base = p->xg_mbi_overruns;
+	cancel_delayed_work(&p->reopen_work);
 	if (mode != AIROHA_PON_OFF) {
 		ret = xpon_frontend_prepare(p, mode);
 		if (ret && p->frontend) {
 			dev_err(p->dev,
 				"optical frontend prepare(%u) failed (%d); rolling back mode\n",
 				mode, ret);
+			atomic_set(&p->frontend_parked, 1);
 			if (wan_changed)
 				writel(old_wan_conf, p->scu + AIROHA_SCU_WAN_CONF_REG);
 			if (phy_ops->set_mode)
@@ -1159,13 +1249,17 @@ int xpon_set_mode(struct airoha_xpon_dev *p, u32 mode)
 				xpon_irq_program(p, old_mode, true);
 			goto out_unlock;
 		}
-		if (ret)
+		if (ret) {
+			if (!of_property_present(p->dev->of_node, "optical-front-end"))
+				atomic_set(&p->frontend_parked, 0);
 			dev_warn(p->dev,
 				 "optical frontend prepare(%u) unavailable (%d)\n",
 				 mode, ret);
-		else
+		} else {
+			atomic_set(&p->frontend_parked, 0);
 			dev_info(p->dev, "optical frontend prepared for mode %u\n",
 				 mode);
+		}
 		/* Release any stop bits left in the newly selected engine by a
 		 * previous visit to that mode, program SN, then init GEM tbl. */
 		xpon_mac_tx_clear_stop_unlocked(p);
@@ -1415,14 +1509,58 @@ drop:
 
 static int xpon_netdev_open(struct net_device *ndev)
 {
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv ? priv->xpon : NULL;
+
+	if (p && !atomic_read(&p->reopen_holding)) {
+		WRITE_ONCE(p->epon_admin_up, true);
+		mutex_lock(&p->lock);
+		p->epon_reopen_strikes = 0;
+		p->epon_reopen_armed = false;
+		p->epon_stall_since = 0;
+		mutex_unlock(&p->lock);
+	}
 	netif_start_queue(ndev);
 	return 0;
 }
 
 static int xpon_netdev_stop(struct net_device *ndev)
 {
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv ? priv->xpon : NULL;
+
 	netif_stop_queue(ndev);
+	if (p && !atomic_read(&p->reopen_holding)) {
+		WRITE_ONCE(p->epon_admin_up, false);
+		cancel_delayed_work(&p->reopen_work);
+		mutex_lock(&p->lock);
+		p->epon_reopen_armed = false;
+		p->epon_reopen_strikes = 0;
+		p->epon_stall_since = 0;
+		mutex_unlock(&p->lock);
+	}
 	return 0;
+}
+
+static void xpon_netdev_tx_timeout(struct net_device *ndev,
+				   unsigned int txqueue)
+{
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv ? priv->xpon : NULL;
+	struct netdev_queue *txq = netdev_get_tx_queue(ndev, txqueue);
+
+	if (p)
+		atomic64_inc(&p->tx_timeouts);
+	ndev->stats.tx_errors++;
+	if (txq) {
+		netdev_tx_reset_queue(txq);
+		netif_tx_wake_queue(txq);
+	} else {
+		netif_wake_queue(ndev);
+	}
+	if (net_ratelimit())
+		netdev_warn(ndev, "TX timeout on queue %u; queue reset and woken\n",
+			    txqueue);
 }
 
 static void xpon_netdev_get_stats64(struct net_device *ndev,
@@ -1467,6 +1605,7 @@ static const struct net_device_ops xpon_netdev_ops = {
 	.ndo_open = xpon_netdev_open,
 	.ndo_stop = xpon_netdev_stop,
 	.ndo_start_xmit = xpon_netdev_start_xmit,
+	.ndo_tx_timeout = xpon_netdev_tx_timeout,
 	.ndo_get_stats64 = xpon_netdev_get_stats64,
 	.ndo_set_mac_address = xpon_netdev_set_mac_address,
 	.ndo_setup_tc = xpon_netdev_setup_tc,
@@ -1477,8 +1616,12 @@ static void xpon_netdev_setup(struct net_device *ndev)
 	ether_setup(ndev);
 	ndev->netdev_ops = &xpon_netdev_ops;
 	ndev->priv_flags |= IFF_NO_QUEUE;
-	ndev->hw_features |= NETIF_F_HW_TC;
+	/* Keep NETIF_F_GRO togglable via ethtool -K pon0 gro on, but leave it
+	 * disabled by default to avoid PPPoE IPv6 flowtable stalls. */
+	ndev->hw_features |= NETIF_F_HW_TC | NETIF_F_GRO;
 	ndev->features |= NETIF_F_HW_TC;
+	ndev->features &= ~NETIF_F_GRO;
+	ndev->watchdog_timeo = 5 * HZ;
 	ndev->needs_free_netdev = true;
 	ndev->min_mtu = ETH_MIN_MTU;
 	ndev->max_mtu = 2048;
@@ -1576,6 +1719,246 @@ static void xpon_parse_dt_tconts(struct airoha_xpon_dev *p)
 	smp_wmb();
 }
 
+static bool xpon_epon_recovery_allowed_locked(const struct airoha_xpon_dev *p)
+{
+	if (!READ_ONCE(epon_recovery))
+		return false;
+	if (p->mode == AIROHA_PON_OFF || !xpon_mode_is_epon(p->mode))
+		return false;
+	if (atomic_read(&p->tx_disable_state) != 0)
+		return false;
+	if (atomic_read(&p->frontend_parked) != 0)
+		return false;
+	if (!READ_ONCE(p->epon_admin_up) || !p->netdev)
+		return false;
+	if (p->los_active)
+		return false;
+	return p->line_state != 2;
+}
+
+static void xpon_epon_cycle_frontend(struct airoha_xpon_dev *p, u32 mode)
+{
+	struct airoha_pon_frontend *f = xpon_frontend_get(p);
+	enum airoha_pon_frontend_mode fm;
+	int ret;
+
+	if (!f || mode == AIROHA_PON_OFF || !xpon_mode_is_epon(mode))
+		return;
+	if (atomic_read(&p->tx_disable_state) != 0 ||
+	    atomic_read(&p->frontend_parked) != 0)
+		return;
+
+	if (f->ops->set_tx_enable)
+		f->ops->set_tx_enable(f, false);
+	msleep(200);
+
+	if (f->ops->reset) {
+		ret = xpon_frontend_mode(mode, &fm);
+		if (ret) {
+			atomic_set(&p->frontend_parked, 1);
+			return;
+		}
+		ret = f->ops->reset(f);
+		if (ret) {
+			dev_warn(p->dev,
+				 "EPON recovery frontend reset failed (%d); keeping TX parked\n",
+				 ret);
+			atomic_set(&p->frontend_parked, 1);
+			return;
+		}
+		if (f->ops->prepare) {
+			ret = f->ops->prepare(f, fm);
+			if (ret) {
+				dev_warn(p->dev,
+					 "EPON recovery frontend prepare(%u) failed (%d); keeping TX parked\n",
+					 mode, ret);
+				atomic_set(&p->frontend_parked, 1);
+				return;
+			}
+		}
+	}
+
+	/* Re-verify laser safety before re-enabling the burst gate. */
+	if (READ_ONCE(p->mode) != mode ||
+	    atomic_read(&p->tx_disable_state) != 0 ||
+	    atomic_read(&p->frontend_parked) != 0 ||
+	    !READ_ONCE(p->epon_admin_up))
+		return;
+
+	if (f->ops->set_tx_enable) {
+		ret = f->ops->set_tx_enable(f, true);
+		if (ret) {
+			dev_warn(p->dev,
+				 "EPON recovery frontend TX re-enable failed (%d)\n",
+				 ret);
+			return;
+		}
+	}
+	mutex_lock(&p->lock);
+	p->epon_fe_reset_count++;
+	mutex_unlock(&p->lock);
+}
+
+static void xpon_reopen_work(struct work_struct *work)
+{
+	struct airoha_xpon_dev *p = container_of(to_delayed_work(work),
+						 struct airoha_xpon_dev,
+						 reopen_work);
+	struct net_device *ndev;
+	u32 mode, strikes;
+	bool proceed;
+
+	/* Never hold p->lock across rtnl_lock()/dev_close()/dev_open()/msleep()
+	 * to avoid ABBA deadlock with threaded IRQ / synchronize_irq(). */
+	mutex_lock(&p->reopen_lock);
+
+	mutex_lock(&p->lock);
+	p->epon_reopen_armed = false;
+	proceed = xpon_epon_recovery_allowed_locked(p);
+	ndev = p->netdev;
+	mode = p->mode;
+	if (proceed) {
+		p->epon_reopen_strikes++;
+		p->epon_reopen_count++;
+		strikes = p->epon_reopen_strikes;
+	} else {
+		strikes = 0;
+	}
+	mutex_unlock(&p->lock);
+
+	if (!proceed || !ndev) {
+		mutex_unlock(&p->reopen_lock);
+		return;
+	}
+
+	dev_warn(p->dev,
+		 "EPON recovery reopen strike %u (mode=%u netdev=%s)\n",
+		 strikes, mode, ndev->name);
+
+	atomic_set(&p->reopen_holding, 1);
+
+	rtnl_lock();
+	if (ndev->flags & IFF_UP)
+		dev_close(ndev);
+	rtnl_unlock();
+
+	msleep(1000);
+
+	mutex_lock(&p->lock);
+	proceed = xpon_epon_recovery_allowed_locked(p) && p->mode == mode;
+	mutex_unlock(&p->lock);
+
+	if (!proceed) {
+		atomic_set(&p->reopen_holding, 0);
+		mutex_unlock(&p->reopen_lock);
+		return;
+	}
+
+	if (strikes >= 3U && (strikes % 3U) == 0U)
+		xpon_epon_cycle_frontend(p, mode);
+
+	mutex_lock(&p->lock);
+	proceed = xpon_epon_recovery_allowed_locked(p) && p->mode == mode;
+	mutex_unlock(&p->lock);
+
+	if (proceed) {
+		rtnl_lock();
+		dev_open(ndev, NULL);
+		rtnl_unlock();
+	}
+
+	atomic_set(&p->reopen_holding, 0);
+	mutex_unlock(&p->reopen_lock);
+}
+
+static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p)
+{
+	u32 active = 0, val;
+	int ch, ret;
+
+	ret = xpon_drain_begin_unlocked(p, &active);
+	if (ret && ret != -ETIMEDOUT) {
+		dev_warn(p->dev,
+			 "XG MBI soft-reset drain failed (%d); aborting\n", ret);
+		return ret;
+	}
+
+	/* Pulse XG MAC soft-reset (active-low) without touching SCU or PHY RX. */
+	xpon_irq_program(p, p->mode, false);
+	val = readl(p->xgpon + XPON_XG_SW_RST);
+	writel(val & ~XPON_XG_SW_RST_N, p->xgpon + XPON_XG_SW_RST);
+	wmb();
+	udelay(10);
+	writel(val | XPON_XG_SW_RST_N, p->xgpon + XPON_XG_SW_RST);
+	wmb();
+	udelay(10);
+
+	ret = xpon_gem_tbl_init_unlocked(p);
+	if (ret)
+		dev_warn(p->dev, "XG MBI soft-reset GEM init failed (%d)\n", ret);
+
+	xpon_program_sn_unlocked(p);
+	if (p->onu_id)
+		writel((p->onu_id & 0x03ffU) | XPON_XG_ONU_ID_VLD,
+		       p->xgpon + XPON_XG_ONU_ID);
+
+	for (ch = 0; ch < 32; ch++) {
+		u16 alloc, gem;
+
+		if (!(active & BIT(ch)))
+			continue;
+		gem = READ_ONCE(p->tconts[ch].gem_or_llid);
+		alloc = READ_ONCE(p->tconts[ch].alloc_id) ?: gem;
+		xpon_tcont_hw_write_unlocked(p, ch, alloc, gem, true);
+	}
+
+	xpon_irq_program(p, p->mode, true);
+	xpon_drain_finish_unlocked(p, active);
+	p->xg_mbi_resets++;
+	p->xg_mbi_last_reset = jiffies;
+	return 0;
+}
+
+static void xpon_xg_mbi_monitor_locked(struct airoha_xpon_dev *p)
+{
+	unsigned long now = jiffies;
+	u64 delta;
+
+	if (!READ_ONCE(xgpon_mbi_recovery) ||
+	    !xpon_mode_is_xg(p->mode) ||
+	    p->ploam_state != AIROHA_PLOAM_O5_OPERATION ||
+	    atomic_read(&p->tx_disable_state) != 0) {
+		p->xg_mbi_window_start = 0;
+		p->xg_mbi_window_base = p->xg_mbi_overruns;
+		return;
+	}
+
+	if (!p->xg_mbi_window_start) {
+		p->xg_mbi_window_start = now;
+		p->xg_mbi_window_base = p->xg_mbi_overruns;
+		return;
+	}
+
+	if (!time_after_eq(now, p->xg_mbi_window_start + XPON_XG_MBI_WINDOW_JIFFIES))
+		return;
+
+	delta = p->xg_mbi_overruns - p->xg_mbi_window_base;
+	p->xg_mbi_window_start = now;
+	p->xg_mbi_window_base = p->xg_mbi_overruns;
+
+	if (delta < XPON_XG_MBI_OVERRUN_THRESHOLD)
+		return;
+
+	if (p->xg_mbi_last_reset &&
+	    time_before(now, p->xg_mbi_last_reset + XPON_XG_MBI_COOLDOWN_JIFFIES))
+		return;
+
+	dev_warn(p->dev,
+		 "XG(S)-PON O5 RX MBI overrun storm (%llu over >=5s); executing bounded MAC epoch soft-reset\n",
+		 delta);
+	xpon_xg_mbi_soft_reset_unlocked(p);
+}
+
 static void xpon_recover_work(struct work_struct *work)
 {
 	struct airoha_xpon_dev *p = container_of(to_delayed_work(work),
@@ -1590,13 +1973,184 @@ static void xpon_recover_work(struct work_struct *work)
 			los = bt.rx_power_uw < 2U;
 		p->los_active = los;
 		xpon_update_leds_locked(p);
+
+		if (xpon_mode_is_epon(p->mode)) {
+			if (xpon_epon_recovery_allowed_locked(p)) {
+				if (!p->epon_stall_since)
+					p->epon_stall_since = jiffies;
+				if (!p->epon_reopen_armed) {
+					unsigned long delay =
+						(p->epon_reopen_strikes == 0) ?
+						XPON_EPON_REOPEN_STRIKE1_JIFFIES :
+						XPON_EPON_REOPEN_RETRY_JIFFIES;
+
+					p->epon_reopen_armed = true;
+					schedule_delayed_work(&p->reopen_work, delay);
+				}
+			} else {
+				p->epon_stall_since = 0;
+				if (p->line_state == 2)
+					p->epon_reopen_strikes = 0;
+				if (p->epon_reopen_armed) {
+					p->epon_reopen_armed = false;
+					cancel_delayed_work(&p->reopen_work);
+				}
+			}
+		} else {
+			p->epon_stall_since = 0;
+			p->epon_reopen_strikes = 0;
+			if (p->epon_reopen_armed) {
+				p->epon_reopen_armed = false;
+				cancel_delayed_work(&p->reopen_work);
+			}
+			xpon_xg_mbi_monitor_locked(p);
+		}
+
 		schedule_delayed_work(&p->recover_work, HZ);
 	} else {
 		p->los_active = false;
+		p->epon_stall_since = 0;
+		p->epon_reopen_strikes = 0;
+		if (p->epon_reopen_armed) {
+			p->epon_reopen_armed = false;
+			cancel_delayed_work(&p->reopen_work);
+		}
 		xpon_update_leds_locked(p);
 	}
 	mutex_unlock(&p->lock);
 }
+
+/* -------------------------------------------------------------------------
+ * Read-only sysfs recovery & state telemetry
+ * ------------------------------------------------------------------------- */
+static ssize_t ploam_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->ploam_state;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t epon_reopen_count_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->epon_reopen_count;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t epon_reopen_strikes_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->epon_reopen_strikes;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t epon_fe_reset_count_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->epon_fe_reset_count;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t xgpon_mbi_overruns_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u64 val;
+
+	mutex_lock(&p->lock);
+	val = p->xg_mbi_overruns;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%llu\n", val);
+}
+
+static ssize_t xgpon_mbi_resets_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->xg_mbi_resets;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t tx_timeouts_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&p->tx_timeouts));
+}
+
+static ssize_t recovery_status_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	ssize_t n;
+
+	mutex_lock(&p->lock);
+	n = sysfs_emit(buf,
+		       "mode=%u line_state=%u ploam_state=%u onu_id=%u tx_disable=%d parked=%d "
+		       "epon_recovery=%d epon_reopens=%u epon_strikes=%u epon_fe_resets=%u "
+		       "xg_mbi_recovery=%d xg_mbi_overruns=%llu xg_mbi_resets=%u tx_timeouts=%lld\n",
+		       p->mode, p->line_state, p->ploam_state, p->onu_id,
+		       atomic_read(&p->tx_disable_state),
+		       atomic_read(&p->frontend_parked),
+		       READ_ONCE(epon_recovery) ? 1 : 0,
+		       p->epon_reopen_count, p->epon_reopen_strikes,
+		       p->epon_fe_reset_count,
+		       READ_ONCE(xgpon_mbi_recovery) ? 1 : 0,
+		       p->xg_mbi_overruns, p->xg_mbi_resets,
+		       (long long)atomic64_read(&p->tx_timeouts));
+	mutex_unlock(&p->lock);
+	return n;
+}
+
+static DEVICE_ATTR_RO(ploam_state);
+static DEVICE_ATTR_RO(epon_reopen_count);
+static DEVICE_ATTR_RO(epon_reopen_strikes);
+static DEVICE_ATTR_RO(epon_fe_reset_count);
+static DEVICE_ATTR_RO(xgpon_mbi_overruns);
+static DEVICE_ATTR_RO(xgpon_mbi_resets);
+static DEVICE_ATTR_RO(tx_timeouts);
+static DEVICE_ATTR_RO(recovery_status);
+
+static struct attribute *xpon_recovery_attrs[] = {
+	&dev_attr_ploam_state.attr,
+	&dev_attr_epon_reopen_count.attr,
+	&dev_attr_epon_reopen_strikes.attr,
+	&dev_attr_epon_fe_reset_count.attr,
+	&dev_attr_xgpon_mbi_overruns.attr,
+	&dev_attr_xgpon_mbi_resets.attr,
+	&dev_attr_tx_timeouts.attr,
+	&dev_attr_recovery_status.attr,
+	NULL,
+};
+
+static const struct attribute_group xpon_recovery_group = {
+	.attrs = xpon_recovery_attrs,
+};
 
 static int xpon_probe(struct platform_device *pdev)
 {
@@ -1614,8 +2168,15 @@ static int xpon_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	p->dev = dev;
 	mutex_init(&p->lock);
+	mutex_init(&p->reopen_lock);
 	INIT_DELAYED_WORK(&p->recover_work, xpon_recover_work);
+	INIT_DELAYED_WORK(&p->reopen_work, xpon_reopen_work);
+	atomic_set(&p->reopen_holding, 0);
+	atomic_set(&p->tx_disable_state, 1); /* Laser-safe boot default */
+	atomic_set(&p->frontend_parked, 1);
+	atomic64_set(&p->tx_timeouts, 0);
 	p->mode = AIROHA_PON_OFF;
+	p->ploam_state = AIROHA_PLOAM_OFF;
 	p->omci_channel = 0xff;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -1709,6 +2270,10 @@ static int xpon_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, p);
+	ret = devm_device_add_group(dev, &xpon_recovery_group);
+	if (ret)
+		dev_warn(dev, "sysfs recovery group registration failed: %d\n",
+			 ret);
 
 	led_trigger_register_simple("pon0-online", &p->led_online);
 	led_trigger_register_simple("pon0-registration", &p->led_reg);
@@ -1735,6 +2300,7 @@ static void xpon_remove(struct platform_device *pdev)
 	int ch;
 
 	cancel_delayed_work_sync(&p->recover_work);
+	cancel_delayed_work_sync(&p->reopen_work);
 	led_trigger_unregister_simple(p->led_online);
 	led_trigger_unregister_simple(p->led_reg);
 	led_trigger_unregister_simple(p->led_los);

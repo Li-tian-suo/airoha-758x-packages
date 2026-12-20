@@ -26,6 +26,12 @@
 #include <linux/iopoll.h>
 #include <linux/dma-mapping.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+#include <linux/if_ether.h>
+#include <linux/if_vlan.h>
 #include <linux/workqueue.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
@@ -33,6 +39,7 @@
 #include <linux/atomic.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <net/net_namespace.h>
 
 #include "airoha_soc_map.h"
 #include "airoha_hw_extra.h"
@@ -58,10 +65,14 @@ struct airoha_ppe {
 	void __iomem *epon_mac;		/* 0x1fb66000 */
 
 	struct mutex lock;		/* table access + aging programming */
+	spinlock_t srcmac_lock;		/* source-MAC -> WAN policy table */
+	struct airoha_ppe_srcmac_rule srcmac_rules[AIROHA_PPE_MAX_SRCMAC_RULES];
+	struct proc_dir_entry *srcmac_proc;
 	struct delayed_work iq_work;
 	struct work_struct reset_work;
 	atomic_t reset_queued;
 
+	bool is_an7581;
 	bool ppe2_present;
 	bool cooperative;
 	u32 num_ppe;
@@ -235,11 +246,32 @@ static int ppe_entry_write_locked(struct airoha_ppe *np, u32 idx,
 /* ---------------------------------------------------------------------- */
 
 static void ppe_qdma_antistarvation(struct airoha_ppe *np, void __iomem *q,
-				    const char *name)
+				    const char *name, bool is_wan)
 {
+	static const struct {
+		u32 normal_reg;
+		u32 dei_reg;
+		u16 max;
+		u16 min;
+	} lan_thr[] = {
+		{ AIROHA_QDMA_TXQ_DYN_TOTALTHR, AIROHA_QDMA_TXQ_DEI_TOTALTHR,
+		  AIROHA_QDMA_LAN_TOTAL_MAX_THR, AIROHA_QDMA_LAN_TOTAL_MIN_THR },
+		{ AIROHA_QDMA_TXQ_DYN_CHNLTHR, AIROHA_QDMA_TXQ_DEI_CHNLTHR,
+		  AIROHA_QDMA_LAN_CHNL_MAX_THR, AIROHA_QDMA_LAN_CHNL_MIN_THR },
+		{ AIROHA_QDMA_TXQ_DYN_QUEUETHR, AIROHA_QDMA_TXQ_DEI_QUEUETHR,
+		  AIROHA_QDMA_QUEUE_MAX_THR, AIROHA_QDMA_QUEUE_MIN_THR },
+	}, wan_thr[] = {
+		{ AIROHA_QDMA_TXQ_DYN_TOTALTHR, AIROHA_QDMA_TXQ_DEI_TOTALTHR,
+		  AIROHA_QDMA_WAN_TOTAL_MAX_THR, AIROHA_QDMA_WAN_TOTAL_MIN_THR },
+		{ AIROHA_QDMA_TXQ_DYN_CHNLTHR, AIROHA_QDMA_TXQ_DEI_CHNLTHR,
+		  AIROHA_QDMA_WAN_CHNL_MAX_THR, AIROHA_QDMA_WAN_CHNL_MIN_THR },
+		{ AIROHA_QDMA_TXQ_DYN_QUEUETHR, AIROHA_QDMA_TXQ_DEI_QUEUETHR,
+		  AIROHA_QDMA_QUEUE_MAX_THR, AIROHA_QDMA_QUEUE_MIN_THR },
+	};
 	u32 lmgr = ioread32(q + AIROHA_QDMA_LMGR_INIT_CFG);
 	u32 pool = lmgr & PPE_QDMA_LMGR_NUM_MASK;
-	u32 val;
+	u32 val, cngst_mask, cngst_cfg;
+	unsigned int i;
 
 	dev_info(np->dev, "%s HWFWD pool=%u descriptors, lgr_cfg=%#x\n",
 		 name, pool, lmgr);
@@ -249,11 +281,10 @@ static void ppe_qdma_antistarvation(struct airoha_ppe *np, void __iomem *q,
 		  q + AIROHA_QDMA_HWFWD_LOW_THRH_REG);
 
 	/*
-	 * Do not arm AIROHA_QDMA_PSE_BUF_FLOW_CTRL / ESTIMATE_EN against an
-	 * unconfigured CFG1 (0x10d0 = 0x100080 at reset, 11-bit fields).
-	 * On live AN7581 silicon, enabling PSE buffer flow control with
-	 * default 0x100080 thresholds permanently stalls QDMA0 TX DMA once
-	 * buffer estimation crosses that low limit.
+	 * Do not arm legacy 0x1028 PSE_BUF_FLOW_CTRL / ESTIMATE_EN against the
+	 * 11-bit CFG1 (0x10d0 = 0x100080 at reset).  Instead, program the full
+	 * 16-bit dynamic TXQ congestion bounds (0x10a0..0x10dc) and LAN WRED
+	 * (0x1090/94, 0x0080/84), matching patches 982-01, 982-02, and 986-03.
 	 */
 	val = ioread32(q + AIROHA_QDMA_PSE_BUF_USAGE_CFG);
 	val &= ~(AIROHA_QDMA_PSE_BUF_FLOW_CTRL |
@@ -261,22 +292,105 @@ static void ppe_qdma_antistarvation(struct airoha_ppe *np, void __iomem *q,
 		 AIROHA_QDMA_PSE_BUF_FAST_EST);
 	iowrite32(val, q + AIROHA_QDMA_PSE_BUF_USAGE_CFG);
 
-	/*
-	 * The host QDMA driver owns the descriptor/buffer DMA backing and
-	 * the LMGR sizing.  The requested 16K pool can only be created by
-	 * that driver; re-running LMGR_START here would point the hardware
-	 * at memory it did not allocate.
-	 *
-	 * In addition, vendor qdma_reg_7583.h:1298-1300 defines the
-	 * per-channel and total PSE buffer thresholds as 11-bit fields
-	 * (mask 0x7FF), which cannot encode the spec values 0x1000 /
-	 * 0x2e00 / 0x3999.  The driver therefore leaves CFG1 untouched and
-	 * reports the conflict instead of silently truncating the values.
-	 */
-	if (pool < AIROHA_QDMA_HWFWD_DSCP_16K)
+	/* Never touch LMGR sizing or DMA pointers; only tune 16K SRAM pools. */
+	if (!(lmgr & AIROHA_QDMA_LMGR_RAM_MODE_SRAM) ||
+	    pool < AIROHA_QDMA_HWFWD_DSCP_16K) {
 		dev_warn(np->dev,
-			 "%s HWFWD pool is %u, host requested 16384; per-channel cap not programmed (ownership + 11-bit field width)\n",
-			 name, pool);
+			 "%s HWFWD pool is %u (sram=%u); skipping 16K SRAM congestion/WRED tuning\n",
+			 name, pool, !!(lmgr & AIROHA_QDMA_LMGR_RAM_MODE_SRAM));
+		return;
+	}
+
+	if (!is_wan) {
+		for (i = 0; i < ARRAY_SIZE(lan_thr); i++) {
+			iowrite32(AIROHA_QDMA_TXQ_CNGST_THR(lan_thr[i].max,
+							    lan_thr[i].min),
+				  q + lan_thr[i].normal_reg);
+			iowrite32(AIROHA_QDMA_TXQ_CNGST_THR(lan_thr[i].max >> 1,
+							    lan_thr[i].min >> 1),
+				  q + lan_thr[i].dei_reg);
+		}
+		/* Stage WRED bands & probabilities before enabling WRED_EN. */
+		iowrite32(AIROHA_QDMA_TXQ_WRED_CFG_DFLT,
+			  q + AIROHA_QDMA_TXQ_WRED_NORM_CFG);
+		iowrite32(AIROHA_QDMA_TXQ_WRED_CFG_DFLT,
+			  q + AIROHA_QDMA_TXQ_WRED_DEI_CFG);
+		iowrite32(AIROHA_QDMA_TXQ_WRED_PROB_DFLT,
+			  q + AIROHA_QDMA_TXQ_WRED_NORM_PROB);
+		iowrite32(AIROHA_QDMA_TXQ_WRED_PROB_DFLT,
+			  q + AIROHA_QDMA_TXQ_WRED_DEI_PROB);
+		cngst_mask = AIROHA_QDMA_TXQ_CNGST_DYN_EN |
+			     AIROHA_QDMA_TXQ_CNGST_WRED_EN |
+			     AIROHA_QDMA_TXQ_CNGST_CFG_TRIGGER |
+			     AIROHA_QDMA_TXQ_CNGST_PACKET_TRIGGER |
+			     AIROHA_QDMA_TXQ_CNGST_TIME_TRIGGER |
+			     AIROHA_QDMA_TXQ_CNGST_TICKSEL_MASK;
+		cngst_cfg = AIROHA_QDMA_TXQ_CNGST_DYN_EN |
+			    AIROHA_QDMA_TXQ_CNGST_WRED_EN |
+			    AIROHA_QDMA_TXQ_CNGST_CFG_TRIGGER |
+			    AIROHA_QDMA_TXQ_CNGST_PACKET_TRIGGER |
+			    AIROHA_QDMA_TXQ_CNGST_TIME_TRIGGER |
+			    AIROHA_QDMA_TXQ_CNGST_TICK_US;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(wan_thr); i++) {
+			iowrite32(AIROHA_QDMA_TXQ_CNGST_THR(wan_thr[i].max,
+							    wan_thr[i].min),
+				  q + wan_thr[i].normal_reg);
+			iowrite32(AIROHA_QDMA_TXQ_CNGST_THR(wan_thr[i].max >> 1,
+							    wan_thr[i].min >> 1),
+				  q + wan_thr[i].dei_reg);
+		}
+		cngst_mask = AIROHA_QDMA_TXQ_CNGST_DYN_EN |
+			     AIROHA_QDMA_TXQ_CNGST_CFG_TRIGGER |
+			     AIROHA_QDMA_TXQ_CNGST_PACKET_TRIGGER |
+			     AIROHA_QDMA_TXQ_CNGST_TIME_TRIGGER |
+			     AIROHA_QDMA_TXQ_CNGST_TICKSEL_MASK;
+		cngst_cfg = AIROHA_QDMA_TXQ_CNGST_DYN_EN |
+			    AIROHA_QDMA_TXQ_CNGST_CFG_TRIGGER |
+			    AIROHA_QDMA_TXQ_CNGST_PACKET_TRIGGER |
+			    AIROHA_QDMA_TXQ_CNGST_TIME_TRIGGER |
+			    AIROHA_QDMA_TXQ_CNGST_TICK_US;
+	}
+
+	val = ioread32(q + AIROHA_QDMA_TXQ_CNGST_CFG);
+	val = (val & ~cngst_mask) | cngst_cfg;
+	iowrite32(val, q + AIROHA_QDMA_TXQ_CNGST_CFG);
+}
+
+/*
+ * Symmetric PPE0/PPE1 egress MTU synchronization (patch 985/190 layout).
+ * WAN ports reserve +16 bytes of extra headroom for PPPoE + QinQ framing.
+ * In cooperative mode this performs a read/verify check only so the host
+ * airoha_eth driver keeps sole ownership of PPE MTU / UPDMEM registers.
+ */
+static void ppe_sync_mtu(struct airoha_ppe *np, u32 port_idx, u32 mtu,
+			 bool is_wan)
+{
+	u32 reg = AIROHA_PPE_MTU_REG(port_idx);
+	u32 shift = AIROHA_PPE_MTU_SHIFT(port_idx);
+	u32 mask = AIROHA_PPE_MTU_MASK << shift;
+	u32 target = mtu + VLAN_ETH_HLEN + 16U +
+		     (is_wan ? AIROHA_PPE_MTU_WAN_EXTRA_HDR : 0U);
+	u32 v0, v1;
+	unsigned int i;
+
+	if (target > AIROHA_PPE_MTU_MASK)
+		target = AIROHA_PPE_MTU_MASK;
+
+	if (np->cooperative) {
+		if (np->num_ppe > 1) {
+			v0 = (ppe_rr(np, 0, reg) >> shift) & AIROHA_PPE_MTU_MASK;
+			v1 = (ppe_rr(np, 1, reg) >> shift) & AIROHA_PPE_MTU_MASK;
+			if (v0 != v1)
+				dev_warn(np->dev,
+					 "PPE0/PPE1 MTU mismatch on fp%u: %u vs %u\n",
+					 port_idx, v0, v1);
+		}
+		return;
+	}
+
+	for (i = 0; i < np->num_ppe; i++)
+		ppe_rmw(np, i, reg, mask, target << shift);
 }
 
 static int ppe_hw_init(struct airoha_ppe *np)
@@ -285,7 +399,15 @@ static int ppe_hw_init(struct airoha_ppe *np)
 	u32 dram_enc = np->dram_entries ? __ffs((np->dram_entries >> 10) ?: 1) : 0;
 	struct airoha_foe_entry zero;
 	unsigned int i;
-	u32 idx;
+	u32 idx, fc_cfg;
+
+	/* Clear PSE_FC_CFG (0x0098) BIT(23) to unblock Port 7 / CDM4 / NPU pool. */
+	fc_cfg = ioread32(np->fe + AIROHA_FE_PSE_FC_CFG_REG);
+	if (fc_cfg & AIROHA_FE_PSE_FC_P7_POOL_DIS) {
+		iowrite32(fc_cfg & ~AIROHA_FE_PSE_FC_P7_POOL_DIS,
+			  np->fe + AIROHA_FE_PSE_FC_CFG_REG);
+		dev_info(np->dev, "Cleared PSE_FC_CFG BIT(23) for Port 7 shared pool\n");
+	}
 
 	memset(&zero, 0, sizeof(zero));
 	for (i = 0; i < np->num_ppe; i++) {
@@ -356,6 +478,9 @@ static int ppe_hw_init(struct airoha_ppe *np)
 
 		ppe_rmw(np, i, AIROHA_PPE_GLO_CFG, PPE_GLO_EN, PPE_GLO_EN);
 	}
+	/* Mirror default 1500B MTU across all PPEs (WAN gets +16B PPPoE/QinQ). */
+	ppe_sync_mtu(np, AIROHA_FP_GDMA1, 1500U, false);
+	ppe_sync_mtu(np, AIROHA_FP_GDMA2, 1500U, true);
 	return 0;
 }
 
@@ -392,6 +517,8 @@ int airoha_ppe_flow_commit(const struct airoha_ppe_flow *f)
 	case AIROHA_PPE_EGRESS_LAN:
 		iblk2.fpidx = AIROHA_FP_GDMA1;
 		iblk2.fqos = f->enable_ds_hqos ? 1 : 0;
+		/* AN7581 LAN egress MUST NEVER set iblk2.fast (patch 986-01). */
+		iblk2.fast = 0;
 		iblk2.nbq = f->arbiter_slot;
 		qmap.channel = f->dsa_port;
 		hw_etype = BIT(f->dsa_port);
@@ -448,7 +575,8 @@ int airoha_ppe_flow_commit(const struct airoha_ppe_flow *f)
 	e.bfib1.vlan_layer = f->vlan_count;
 	e.bfib1.vpm = f->vpm_mode;
 	e.bfib1.psn = f->has_pppoe ? 1 : 0;
-	e.bfib1.ttl = (f->pkt_type == AIROHA_PKT_L2_BRIDGE) ? 0 : 1;
+	/* Bridged L2 or bridged IP 5-tuple flows must never decrement TTL. */
+	e.bfib1.ttl = (f->pkt_type == AIROHA_PKT_L2_BRIDGE || f->is_bridge) ? 0 : 1;
 	e.bfib1.ka = 1;
 
 	switch (f->pkt_type) {
@@ -496,8 +624,8 @@ int airoha_ppe_flow_commit(const struct airoha_ppe_flow *f)
 		e.ipv6_5t.vlan1 = f->egress_vid1;
 		e.ipv6_5t.etype = hw_etype;
 		e.ipv6_5t.vlan2 = f->egress_vid2;
-		e.ipv6_5t.pppoe_id = f->pppoe_sid;
-		e.ipv6_5t.smac_idx_word = f->smac_idx_word;
+		e.ipv6_5t.pppoe_id = f->has_pppoe ? f->pppoe_sid : 0;
+		e.ipv6_5t.smac_idx_word = f->smac_idx_word & 0x001fU;
 		ppe_copy_out_mac(e.ipv6_5t.dmac_hi, e.ipv6_5t.dmac_lo,
 				 f->out_dmac);
 		break;
@@ -506,6 +634,24 @@ int airoha_ppe_flow_commit(const struct airoha_ppe_flow *f)
 	}
 
 	mutex_lock(&np->lock);
+	/*
+	 * Protect existing IPv6 PPPoE session/SMAC metadata from being
+	 * clobbered when a partial update omits has_pppoe/pppoe_sid/smac_idx.
+	 */
+	if (f->pkt_type == AIROHA_PKT_IPV6_5T_ROUTE && !f->has_pppoe &&
+	    !f->pppoe_sid && !np->cooperative) {
+		struct airoha_foe_entry prev;
+
+		if (!ppe_entry_read_locked(np, f->foe_idx, &prev) &&
+		    prev.bfib1.state != AIROHA_FOE_INVALID &&
+		    prev.bfib1.pkt_type == AIROHA_PKT_IPV6_5T_ROUTE &&
+		    prev.bfib1.psn) {
+			e.bfib1.psn = 1;
+			e.ipv6_5t.pppoe_id = prev.ipv6_5t.pppoe_id;
+			if (!f->smac_idx_word)
+				e.ipv6_5t.smac_idx_word = prev.ipv6_5t.smac_idx_word;
+		}
+	}
 	ts = ioread32(np->fe + PPE_FE_FOE_TS_REG) & 0x7fff;
 	e.bfib1.time_stamp = ts;
 	ret = ppe_entry_write_locked(np, f->foe_idx, &e);
@@ -648,6 +794,188 @@ int airoha_ppe_overview_get(struct airoha_ppe_overview *out)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(airoha_ppe_overview_get);
+
+/* ---------------------------------------------------------------------- */
+/* Source-MAC -> WAN policy binding table (/proc/net/airoha_ppe_srcmac)   */
+/* ---------------------------------------------------------------------- */
+
+int airoha_ppe_srcmac_set(const u8 *mac, const char *wan_ifname)
+{
+	struct airoha_ppe *np = READ_ONCE(g_ppe);
+	unsigned int i, free_idx = AIROHA_PPE_MAX_SRCMAC_RULES;
+	unsigned long flags;
+	size_t wlen;
+
+	if (!np)
+		return -ENODEV;
+	if (!mac || !wan_ifname)
+		return -EINVAL;
+	wlen = strnlen(wan_ifname, AIROHA_PPE_SRCMAC_WAN_LEN);
+	if (!wlen || wlen >= AIROHA_PPE_SRCMAC_WAN_LEN)
+		return -EINVAL;
+
+	spin_lock_irqsave(&np->srcmac_lock, flags);
+	for (i = 0; i < AIROHA_PPE_MAX_SRCMAC_RULES; i++) {
+		if (np->srcmac_rules[i].used &&
+		    ether_addr_equal(np->srcmac_rules[i].mac, mac)) {
+			strscpy(np->srcmac_rules[i].wan, wan_ifname,
+				sizeof(np->srcmac_rules[i].wan));
+			spin_unlock_irqrestore(&np->srcmac_lock, flags);
+			return 0;
+		}
+		if (!np->srcmac_rules[i].used &&
+		    free_idx == AIROHA_PPE_MAX_SRCMAC_RULES)
+			free_idx = i;
+	}
+	if (free_idx == AIROHA_PPE_MAX_SRCMAC_RULES) {
+		spin_unlock_irqrestore(&np->srcmac_lock, flags);
+		return -ENOSPC;
+	}
+	np->srcmac_rules[free_idx].used = true;
+	memcpy(np->srcmac_rules[free_idx].mac, mac, ETH_ALEN);
+	strscpy(np->srcmac_rules[free_idx].wan, wan_ifname,
+		sizeof(np->srcmac_rules[free_idx].wan));
+	spin_unlock_irqrestore(&np->srcmac_lock, flags);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(airoha_ppe_srcmac_set);
+
+int airoha_ppe_srcmac_del(const u8 *mac)
+{
+	struct airoha_ppe *np = READ_ONCE(g_ppe);
+	unsigned int i;
+	unsigned long flags;
+	bool found = false;
+
+	if (!np)
+		return -ENODEV;
+	if (!mac)
+		return -EINVAL;
+
+	spin_lock_irqsave(&np->srcmac_lock, flags);
+	for (i = 0; i < AIROHA_PPE_MAX_SRCMAC_RULES; i++) {
+		if (np->srcmac_rules[i].used &&
+		    ether_addr_equal(np->srcmac_rules[i].mac, mac)) {
+			memset(&np->srcmac_rules[i], 0,
+			       sizeof(np->srcmac_rules[i]));
+			found = true;
+		}
+	}
+	spin_unlock_irqrestore(&np->srcmac_lock, flags);
+	return found ? 0 : -ENOENT;
+}
+EXPORT_SYMBOL_GPL(airoha_ppe_srcmac_del);
+
+int airoha_ppe_srcmac_lookup(const u8 *mac, char *wan_out, size_t out_len)
+{
+	struct airoha_ppe *np = READ_ONCE(g_ppe);
+	unsigned int i;
+	unsigned long flags;
+
+	if (!np)
+		return -ENODEV;
+	if (!mac || !wan_out || !out_len)
+		return -EINVAL;
+
+	spin_lock_irqsave(&np->srcmac_lock, flags);
+	for (i = 0; i < AIROHA_PPE_MAX_SRCMAC_RULES; i++) {
+		if (np->srcmac_rules[i].used &&
+		    ether_addr_equal(np->srcmac_rules[i].mac, mac)) {
+			strscpy(wan_out, np->srcmac_rules[i].wan, out_len);
+			spin_unlock_irqrestore(&np->srcmac_lock, flags);
+			return 0;
+		}
+	}
+	spin_unlock_irqrestore(&np->srcmac_lock, flags);
+	return -ENOENT;
+}
+EXPORT_SYMBOL_GPL(airoha_ppe_srcmac_lookup);
+
+static int ppe_srcmac_parse_addr(const char *s, u8 mac[ETH_ALEN])
+{
+	unsigned int b[ETH_ALEN];
+	int i;
+
+	if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x",
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != ETH_ALEN)
+		return -EINVAL;
+	for (i = 0; i < ETH_ALEN; i++) {
+		if (b[i] > 0xffU)
+			return -EINVAL;
+		mac[i] = (u8)b[i];
+	}
+	return 0;
+}
+
+static int ppe_srcmac_proc_show(struct seq_file *m, void *v)
+{
+	struct airoha_ppe *np = READ_ONCE(g_ppe);
+	unsigned int i;
+	unsigned long flags;
+
+	if (!np)
+		return 0;
+	spin_lock_irqsave(&np->srcmac_lock, flags);
+	for (i = 0; i < AIROHA_PPE_MAX_SRCMAC_RULES; i++) {
+		if (!np->srcmac_rules[i].used)
+			continue;
+		seq_printf(m, "mac=%pM wan=%s\n",
+			   np->srcmac_rules[i].mac, np->srcmac_rules[i].wan);
+	}
+	spin_unlock_irqrestore(&np->srcmac_lock, flags);
+	return 0;
+}
+
+static ssize_t ppe_srcmac_proc_write(struct file *file, const char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct airoha_ppe *np = READ_ONCE(g_ppe);
+	char line[64], mac_str[20], wan_str[AIROHA_PPE_SRCMAC_WAN_LEN];
+	u8 mac[ETH_ALEN];
+	unsigned long flags;
+	int ret;
+
+	if (!np)
+		return -ENODEV;
+	if (!count || count >= sizeof(line))
+		return -EINVAL;
+	if (copy_from_user(line, ubuf, count))
+		return -EFAULT;
+	line[count] = '\0';
+
+	if (!strncmp(line, "clear", 5)) {
+		spin_lock_irqsave(&np->srcmac_lock, flags);
+		memset(np->srcmac_rules, 0, sizeof(np->srcmac_rules));
+		spin_unlock_irqrestore(&np->srcmac_lock, flags);
+		return count;
+	}
+	if (sscanf(line, "add %19s %15s", mac_str, wan_str) == 2) {
+		if (ppe_srcmac_parse_addr(mac_str, mac))
+			return -EINVAL;
+		ret = airoha_ppe_srcmac_set(mac, wan_str);
+		return ret ? ret : (ssize_t)count;
+	}
+	if (sscanf(line, "del %19s", mac_str) == 1) {
+		if (ppe_srcmac_parse_addr(mac_str, mac))
+			return -EINVAL;
+		ret = airoha_ppe_srcmac_del(mac);
+		return ret ? ret : (ssize_t)count;
+	}
+	return -EINVAL;
+}
+
+static int ppe_srcmac_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ppe_srcmac_proc_show, NULL);
+}
+
+static const struct proc_ops ppe_srcmac_proc_ops = {
+	.proc_open = ppe_srcmac_proc_open,
+	.proc_read = seq_read,
+	.proc_write = ppe_srcmac_proc_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
 
 /* ---------------------------------------------------------------------- */
 /* Port2 IQ / GDMA2 deadlock detector and cooperative soft reset          */
@@ -877,8 +1205,9 @@ static int ppe_probe(struct platform_device *pdev)
 	np->dev = &pdev->dev;
 	np->unbind_age_sec = 3;
 
-	np->ppe2_present = of_device_is_compatible(of, "airoha,en7581-ppe") ||
-			   of_device_is_compatible(of, "airoha,an7581-ppe");
+	np->is_an7581 = of_device_is_compatible(of, "airoha,en7581-ppe") ||
+			of_device_is_compatible(of, "airoha,an7581-ppe");
+	np->ppe2_present = np->is_an7581;
 	np->num_ppe = np->ppe2_present ? 2 : 1;
 	np->sram_per_ppe = AIROHA_PPE_SRAM_ENTRIES_8K;
 	np->sram_total = np->sram_per_ppe * np->num_ppe;
@@ -887,6 +1216,7 @@ static int ppe_probe(struct platform_device *pdev)
 				  AIROHA_PPE_TOTAL_ENTRIES_MAX);
 
 	mutex_init(&np->lock);
+	spin_lock_init(&np->srcmac_lock);
 	INIT_DELAYED_WORK(&np->iq_work, ppe_iq_work);
 	INIT_WORK(&np->reset_work, ppe_reset_work);
 	atomic_set(&np->reset_queued, 0);
@@ -931,11 +1261,17 @@ static int ppe_probe(struct platform_device *pdev)
 			goto err_free;
 	}
 
-	ppe_qdma_antistarvation(np, np->qdma0, "QDMA0");
-	ppe_qdma_antistarvation(np, np->qdma1, "QDMA1");
+	ppe_qdma_antistarvation(np, np->qdma0, "QDMA0", false);
+	ppe_qdma_antistarvation(np, np->qdma1, "QDMA1", true);
+	if (np->cooperative) {
+		ppe_sync_mtu(np, AIROHA_FP_GDMA1, 1500U, false);
+		ppe_sync_mtu(np, AIROHA_FP_GDMA2, 1500U, true);
+	}
 
 	WRITE_ONCE(g_ppe, np);
 	platform_set_drvdata(pdev, np);
+	np->srcmac_proc = proc_create("airoha_ppe_srcmac", 0644,
+				      init_net.proc_net, &ppe_srcmac_proc_ops);
 	schedule_delayed_work(&np->iq_work, HZ);
 	dev_info(np->dev,
 		 "PPE%u %s mode: %u SRAM (%u/PPE) + %u DRAM, %u usable entries, unbind age %us\n",
@@ -957,6 +1293,8 @@ static void ppe_remove(struct platform_device *pdev)
 
 	if (!np)
 		return;
+	if (np->srcmac_proc)
+		proc_remove(np->srcmac_proc);
 	WRITE_ONCE(g_ppe, NULL);
 	cancel_delayed_work_sync(&np->iq_work);
 	cancel_work_sync(&np->reset_work);

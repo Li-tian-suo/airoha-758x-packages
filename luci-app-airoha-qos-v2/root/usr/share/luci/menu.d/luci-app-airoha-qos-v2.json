@@ -1,0 +1,15 @@
+{
+	"admin/network/airoha-qos-v2": {
+		"title": "Airoha QoS v2",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "airoha-qos-v2/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-qos-v2"
+			]
+		}
+	}
+}

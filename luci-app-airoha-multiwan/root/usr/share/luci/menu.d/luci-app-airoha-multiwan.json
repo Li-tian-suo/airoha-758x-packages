@@ -1,0 +1,15 @@
+{
+	"admin/network/airoha-multiwan": {
+		"title": "Airoha Multi-WAN",
+		"order": 63,
+		"action": {
+			"type": "view",
+			"path": "airoha-multiwan/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-multiwan"
+			]
+		}
+	}
+}

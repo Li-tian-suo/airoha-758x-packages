@@ -6,7 +6,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	local enabled netdev mode oui loid password sn regid vendor poll oam report
+	local enabled netdev mode oui loid_pad equipment_id loid password sn regid vendor poll oam report
 	local xpon_mode auth_file="/var/run/airoha-oamd.auth"
 
 	config_load airoha-xpon
@@ -22,7 +22,10 @@ start_service() {
 		*) return 0 ;;
 		esac
 	fi
-	config_get oui main ctc_oui "111111"
+	config_get oui main ctc_oui ""
+	[ -n "$oui" ] || config_get oui main oui "111111"
+	config_get loid_pad main loid_pad "right"
+	config_get equipment_id main equipment_id ""
 	config_get loid main loid ""
 	config_get password main password ""
 	config_get sn main serial ""
@@ -47,6 +50,8 @@ start_service() {
 	[ -n "$netdev" ] && procd_append_param command --netdev "$netdev"
 	[ -n "$mode" ] && procd_append_param command --mode "$mode"
 	[ -n "$oui" ] && procd_append_param command --ctc-oui "$oui"
+	[ -n "$loid_pad" ] && procd_append_param command --loid-pad "$loid_pad"
+	[ -n "$equipment_id" ] && procd_append_param command --equipment-id "$equipment_id"
 	[ -f "$auth_file" ] && procd_append_param command --auth-file "$auth_file"
 	[ -n "$sn" ] && procd_append_param command --sn "$sn"
 	[ -n "$regid" ] && procd_append_param command --reg-id "$regid"

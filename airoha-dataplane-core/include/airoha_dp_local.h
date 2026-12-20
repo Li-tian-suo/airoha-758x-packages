@@ -41,6 +41,7 @@ struct airoha_ppe_flow {
 	u8 qos_queue;			/* QDMA egress queue 0..7 */
 	u8 shaper_id;			/* qmap.ts_id */
 	u8 egress_dscp;
+	bool is_bridge;			/* bridged IP 5T flow: must keep bfib1.ttl = 0 */
 	bool preserve_pbit;
 	bool enable_ds_hqos;
 	u16 accounting_group;
@@ -94,6 +95,19 @@ struct airoha_ppe_flow {
 /* Export by kmod-airoha-ppe-ext. */
 int airoha_ppe_flow_commit(const struct airoha_ppe_flow *flow);
 int airoha_ppe_flow_remove(u32 foe_idx);
+
+#define AIROHA_PPE_MAX_SRCMAC_RULES	32U
+#define AIROHA_PPE_SRCMAC_WAN_LEN	16U
+
+struct airoha_ppe_srcmac_rule {
+	bool used;
+	u8 mac[6];
+	char wan[AIROHA_PPE_SRCMAC_WAN_LEN];
+};
+
+int airoha_ppe_srcmac_set(const u8 *mac, const char *wan_ifname);
+int airoha_ppe_srcmac_del(const u8 *mac);
+int airoha_ppe_srcmac_lookup(const u8 *mac, char *wan_out, size_t out_len);
 
 /* Export by kmod-airoha-ifc-qos. */
 int airoha_ifc_set_omci_gem(u16 gem);

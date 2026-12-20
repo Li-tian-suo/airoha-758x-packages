@@ -1,0 +1,22 @@
+{
+	"luci-app-airoha-fttr": {
+		"description": "Grant access to the Airoha FTTR cockpit",
+		"read": {
+			"ubus": {
+				"luci.airoha-fttr": [
+					"overview"
+				]
+			},
+			"uci": [
+				"airoha_fttr"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-fttr": [
+					"redetect"
+				]
+			}
+		}
+	}
+}

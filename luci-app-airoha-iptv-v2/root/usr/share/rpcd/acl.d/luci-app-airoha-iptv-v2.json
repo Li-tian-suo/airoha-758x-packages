@@ -1,0 +1,29 @@
+{
+	"luci-app-airoha-iptv-v2": {
+		"description": "Grant access to the Airoha IPTV v2 cockpit",
+		"read": {
+			"ubus": {
+				"luci.airoha-iptv-v2": [
+					"overview"
+				]
+			},
+			"uci": [
+				"network",
+				"airoha_iptv_v2"
+			]
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-iptv-v2": [
+					"setIgmpSnooping",
+					"setRole",
+					"setMsdConfig"
+				]
+			},
+			"uci": [
+				"network",
+				"airoha_iptv_v2"
+			]
+		}
+	}
+}

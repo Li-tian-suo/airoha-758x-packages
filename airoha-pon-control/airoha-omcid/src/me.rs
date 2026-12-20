@@ -17,6 +17,7 @@ pub const CLASS_SOFTWARE_IMAGE: u16 = 7;
 pub const CLASS_PPTP_ETHERNET_UNI: u16 = 11;
 pub const CLASS_MAC_BRIDGE_SVC: u16 = 45;
 pub const CLASS_MAC_BRIDGE_PORT_CFG: u16 = 47;
+pub const CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN: u16 = 52;
 pub const CLASS_VLAN_TAGGING_FILTER: u16 = 84;
 pub const CLASS_DOT1P_MAPPER: u16 = 130;
 pub const CLASS_ONU_REMOTE_DEBUG: u16 = 134;
@@ -27,9 +28,26 @@ pub const CLASS_T_CONT: u16 = 262;
 pub const CLASS_ANI_G: u16 = 263;
 pub const CLASS_GEM_IW_TP: u16 = 266;
 pub const CLASS_GEM_PORT_NETWORK_CTP: u16 = 268;
+pub const CLASS_GAL_ETHERNET_PROFILE: u16 = 272;
 pub const CLASS_PRIORITY_QUEUE: u16 = 277;
 pub const CLASS_MULTICAST_GEM_IW: u16 = 281;
+pub const CLASS_MULTICAST_OPS_PROFILE: u16 = 309;
+pub const CLASS_MULTICAST_SUBSCRIBER_CFG: u16 = 310;
+pub const CLASS_MULTICAST_SUBSCRIBER_MON: u16 = 311;
 pub const CLASS_VEIP: u16 = 329;
+pub const CLASS_ENHANCED_SECURITY_CTRL: u16 = 332;
+pub const CLASS_ONU_DYNAMIC_POWER_MGMT: u16 = 334;
+
+/* Carrier / vendor-extended ME class identifiers (Huawei / China Unicom / CTC). */
+pub const CLASS_VENDOR_CUC_EXT_351: u16 = 351;
+pub const CLASS_VENDOR_HW_65330: u16 = 65330;
+pub const CLASS_VENDOR_HW_65346: u16 = 65346;
+pub const CLASS_VENDOR_HW_FFB1: u16 = 0xffb1; // 65457
+pub const CLASS_VENDOR_HW_FFF9: u16 = 0xfff9; // 65529
+
+pub fn is_vendor_extended_class(class_id: u16) -> bool {
+    (350..=499).contains(&class_id) || class_id >= 65280
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Creator {
@@ -394,6 +412,94 @@ static GEM_IW_TP_ATTRS: &[AttrSpec] = &[
     attr(8, "GAL loopback configuration", 1, true, false, false, true),
 ];
 
+// MAC bridge port filter pre-assign table, class 52 (G.988 clause 9.3.6).
+static MAC_BRIDGE_PORT_FILTER_PREASSIGN_ATTRS: &[AttrSpec] = &[
+    attr(1, "IPv4 multicast filtering", 1, true, false, false, true),
+    attr(2, "IPv6 multicast filtering", 1, true, false, false, true),
+    attr(3, "IPv4 broadcast filtering", 1, true, false, false, true),
+    attr(4, "RARP filtering", 1, true, false, false, true),
+    attr(5, "IPX filtering", 1, true, false, false, true),
+    attr(6, "NetBEUI filtering", 1, true, false, false, true),
+    attr(7, "AppleTalk filtering", 1, true, false, false, true),
+    attr(8, "Bridge management information filtering", 1, true, false, false, true),
+    attr(9, "ARP filtering", 1, true, false, false, true),
+    attr(10, "PPPoE broadcast filtering", 1, true, false, false, true),
+];
+
+// GAL Ethernet profile, class 272 (G.988 clause 9.2.7).
+static GAL_ETHERNET_PROFILE_ATTRS: &[AttrSpec] = &[
+    attr(1, "Maximum GEM payload size", 2, true, true, false, true),
+];
+
+// Multicast operations profile, class 309 (G.988 clause 9.3.27).
+static MULTICAST_OPS_PROFILE_ATTRS: &[AttrSpec] = &[
+    attr(1, "IGMP version", 1, true, true, false, true),
+    attr(2, "IGMP function", 1, true, true, false, true),
+    attr(3, "Immediate leave", 1, true, true, false, true),
+    attr(4, "Upstream IGMP TCI", 2, true, true, false, true),
+    attr(5, "Upstream IGMP tag control", 1, true, true, false, true),
+    attr(6, "Upstream IGMP rate", 4, true, true, false, true),
+    attr(7, "Dynamic access control list table", 0, true, false, true, false),
+    attr(8, "Static access control list table", 0, true, false, true, false),
+    attr(9, "Lost groups list table", 0, false, false, true, false),
+    attr(10, "Robustness", 1, true, true, false, true),
+    attr(11, "Querier IP address", 4, true, true, false, true),
+    attr(12, "Query interval", 4, true, true, false, true),
+    attr(13, "Query max response time", 4, true, true, false, true),
+    attr(14, "Last member query interval", 4, true, false, false, true),
+    attr(15, "Unauthorized join request behaviour", 1, true, false, false, true),
+    attr(16, "Downstream IGMP and multicast TCI", 3, true, false, false, true),
+];
+
+// Multicast subscriber config info, class 310 (G.988 clause 9.3.28).
+static MULTICAST_SUBSCRIBER_CFG_ATTRS: &[AttrSpec] = &[
+    attr(1, "ME type", 1, true, true, false, true),
+    attr(2, "Multicast operations profile pointer", 2, true, true, false, true),
+    attr(3, "Max simultaneous groups", 2, true, true, false, true),
+    attr(4, "Max multicast bandwidth", 4, true, true, false, true),
+    attr(5, "Bandwidth enforcement", 1, true, true, false, true),
+    attr(6, "Multicast service package table", 0, true, false, true, false),
+    attr(7, "Allowed preview groups table", 0, true, false, true, false),
+];
+
+// Multicast subscriber monitor, class 311 (G.988 clause 9.3.29).
+static MULTICAST_SUBSCRIBER_MON_ATTRS: &[AttrSpec] = &[
+    attr(1, "ME type", 1, true, true, false, true),
+    attr(2, "Current multicast bandwidth", 4, false, false, false, true),
+    attr(3, "Join messages counter", 4, false, false, false, true),
+    attr(4, "Bandwidth exceeded counter", 4, false, false, false, true),
+    attr(5, "Active group list table", 0, false, false, true, false),
+];
+
+// Enhanced security control, class 332 (G.988 clause 9.13.11).
+static ENHANCED_SECURITY_CTRL_ATTRS: &[AttrSpec] = &[
+    attr(1, "OLT crypto capabilities", 16, true, false, false, true),
+    attr(2, "OLT random challenge table", 0, true, false, true, false),
+    attr(3, "OLT challenge status", 1, true, false, false, true),
+    attr(4, "ONU selected crypto capabilities", 1, false, false, false, true),
+    attr(5, "ONU random challenge table", 0, false, false, true, false),
+    attr(6, "ONU authentication result table", 0, false, false, true, false),
+    attr(7, "OLT authentication result table", 0, true, false, true, false),
+    attr(8, "OLT result status", 1, true, false, false, true),
+    attr(9, "ONU authentication status", 1, false, false, false, true),
+    attr(10, "Master session key name", 16, false, false, false, true),
+    attr(11, "Broadcast key table", 0, true, false, true, false),
+    attr(12, "Effective key length", 2, false, false, false, true),
+];
+
+// ONU dynamic power management control, class 334 (G.988 clause 9.1.14).
+static ONU_DYNAMIC_POWER_MGMT_ATTRS: &[AttrSpec] = &[
+    attr(1, "Power reduction management capability", 1, false, false, false, true),
+    attr(2, "Power reduction management mode", 1, true, false, false, true),
+    attr(3, "Itransinit", 2, false, false, false, true),
+    attr(4, "Itxinit", 2, false, false, false, true),
+    attr(5, "Maximum sleep interval", 4, true, false, false, true),
+    attr(6, "Maximum receiver-off interval", 4, true, false, false, true),
+    attr(7, "Minimum aware interval", 4, true, false, false, true),
+    attr(8, "Minimum active held interval", 4, true, false, false, true),
+    attr(9, "Maximum sleep interval extension", 8, true, false, false, true),
+];
+
 static ONU_DATA_SPEC: MeSpec = MeSpec {
     class_id: CLASS_ONU_DATA,
     name: "ONU data",
@@ -457,6 +563,55 @@ static GEM_IW_TP_SPEC: MeSpec = MeSpec {
     creator: Creator::Olt,
     attrs: GEM_IW_TP_ATTRS,
 };
+static MAC_BRIDGE_PORT_FILTER_PREASSIGN_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN,
+    name: "MAC bridge port filter pre-assign table",
+    mask: 0xffc0,
+    creator: Creator::Olt,
+    attrs: MAC_BRIDGE_PORT_FILTER_PREASSIGN_ATTRS,
+};
+static GAL_ETHERNET_PROFILE_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_GAL_ETHERNET_PROFILE,
+    name: "GAL Ethernet profile",
+    mask: 0x8000,
+    creator: Creator::Olt,
+    attrs: GAL_ETHERNET_PROFILE_ATTRS,
+};
+static MULTICAST_OPS_PROFILE_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MULTICAST_OPS_PROFILE,
+    name: "Multicast operations profile",
+    mask: 0xffff,
+    creator: Creator::Olt,
+    attrs: MULTICAST_OPS_PROFILE_ATTRS,
+};
+static MULTICAST_SUBSCRIBER_CFG_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MULTICAST_SUBSCRIBER_CFG,
+    name: "Multicast subscriber config info",
+    mask: 0xfe00,
+    creator: Creator::Olt,
+    attrs: MULTICAST_SUBSCRIBER_CFG_ATTRS,
+};
+static MULTICAST_SUBSCRIBER_MON_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_MULTICAST_SUBSCRIBER_MON,
+    name: "Multicast subscriber monitor",
+    mask: 0xf800,
+    creator: Creator::Olt,
+    attrs: MULTICAST_SUBSCRIBER_MON_ATTRS,
+};
+static ENHANCED_SECURITY_CTRL_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ENHANCED_SECURITY_CTRL,
+    name: "Enhanced security control",
+    mask: 0xfff0,
+    creator: Creator::Onu,
+    attrs: ENHANCED_SECURITY_CTRL_ATTRS,
+};
+static ONU_DYNAMIC_POWER_MGMT_SPEC: MeSpec = MeSpec {
+    class_id: CLASS_ONU_DYNAMIC_POWER_MGMT,
+    name: "ONU dynamic power management control",
+    mask: 0xff80,
+    creator: Creator::Onu,
+    attrs: ONU_DYNAMIC_POWER_MGMT_ATTRS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeKind {
@@ -465,6 +620,7 @@ pub enum MeKind {
     SoftwareImage,
     MacBridgeSvc,
     MacBridgePortCfg,
+    MacBridgePortFilterPreassign,
     VlanTaggingFilter,
     Dot1pMapper,
     OnuRemoteDebug,
@@ -474,10 +630,16 @@ pub enum MeKind {
     TCont,
     GemIwTp,
     GemPortNetworkCtp,
+    GalEthernetProfile,
     PriorityQueue,
     MulticastGemIw,
+    MulticastOpsProfile,
+    MulticastSubscriberCfg,
+    MulticastSubscriberMon,
     PptpEthernetUni,
     Veip,
+    EnhancedSecurityCtrl,
+    OnuDynamicPowerMgmt,
     ExtendedVlan,
 }
 
@@ -497,6 +659,7 @@ impl MeKind {
             Self::SoftwareImage => &SOFTWARE_IMAGE_SPEC,
             Self::MacBridgeSvc => &MAC_BRIDGE_SVC_SPEC,
             Self::MacBridgePortCfg => &MAC_BRIDGE_PORT_CFG_SPEC,
+            Self::MacBridgePortFilterPreassign => &MAC_BRIDGE_PORT_FILTER_PREASSIGN_SPEC,
             Self::VlanTaggingFilter => &VLAN_TAGGING_FILTER_SPEC,
             Self::Dot1pMapper => &DOT1P_MAPPER_SPEC,
             Self::OnuRemoteDebug => &ONU_REMOTE_DEBUG_SPEC,
@@ -506,10 +669,16 @@ impl MeKind {
             Self::TCont => &T_CONT_SPEC,
             Self::GemIwTp => &GEM_IW_TP_SPEC,
             Self::GemPortNetworkCtp => &GEM_PORT_CTP_SPEC,
+            Self::GalEthernetProfile => &GAL_ETHERNET_PROFILE_SPEC,
             Self::PriorityQueue => &PRIORITY_QUEUE_SPEC,
             Self::MulticastGemIw => &MULTICAST_GEM_SPEC,
+            Self::MulticastOpsProfile => &MULTICAST_OPS_PROFILE_SPEC,
+            Self::MulticastSubscriberCfg => &MULTICAST_SUBSCRIBER_CFG_SPEC,
+            Self::MulticastSubscriberMon => &MULTICAST_SUBSCRIBER_MON_SPEC,
             Self::PptpEthernetUni => &PPTP_ETH_UNI_SPEC,
             Self::Veip => &VEIP_SPEC,
+            Self::EnhancedSecurityCtrl => &ENHANCED_SECURITY_CTRL_SPEC,
+            Self::OnuDynamicPowerMgmt => &ONU_DYNAMIC_POWER_MGMT_SPEC,
             Self::ExtendedVlan => &EXTENDED_VLAN_SPEC,
         }
     }
@@ -522,18 +691,25 @@ pub const ALL_ME_KINDS: &[MeKind] = &[
     MeKind::OnuG,
     MeKind::Onu2G,
     MeKind::AniG,
+    MeKind::EnhancedSecurityCtrl,
+    MeKind::OnuDynamicPowerMgmt,
     MeKind::OnuRemoteDebug,
     MeKind::Veip,
     MeKind::PptpEthernetUni,
     MeKind::TCont,
     MeKind::GemPortNetworkCtp,
     MeKind::GemIwTp,
+    MeKind::GalEthernetProfile,
     MeKind::MacBridgeSvc,
     MeKind::MacBridgePortCfg,
+    MeKind::MacBridgePortFilterPreassign,
     MeKind::VlanTaggingFilter,
     MeKind::Dot1pMapper,
     MeKind::PriorityQueue,
     MeKind::MulticastGemIw,
+    MeKind::MulticastOpsProfile,
+    MeKind::MulticastSubscriberCfg,
+    MeKind::MulticastSubscriberMon,
     MeKind::ExtendedVlan,
 ];
 
@@ -544,6 +720,7 @@ pub fn kind_for_class(class_id: u16) -> Option<MeKind> {
         CLASS_SOFTWARE_IMAGE => Some(MeKind::SoftwareImage),
         CLASS_MAC_BRIDGE_SVC => Some(MeKind::MacBridgeSvc),
         CLASS_MAC_BRIDGE_PORT_CFG => Some(MeKind::MacBridgePortCfg),
+        CLASS_MAC_BRIDGE_PORT_FILTER_PREASSIGN => Some(MeKind::MacBridgePortFilterPreassign),
         CLASS_VLAN_TAGGING_FILTER => Some(MeKind::VlanTaggingFilter),
         CLASS_DOT1P_MAPPER => Some(MeKind::Dot1pMapper),
         CLASS_ONU_REMOTE_DEBUG => Some(MeKind::OnuRemoteDebug),
@@ -553,10 +730,16 @@ pub fn kind_for_class(class_id: u16) -> Option<MeKind> {
         CLASS_T_CONT => Some(MeKind::TCont),
         CLASS_GEM_IW_TP => Some(MeKind::GemIwTp),
         CLASS_GEM_PORT_NETWORK_CTP => Some(MeKind::GemPortNetworkCtp),
+        CLASS_GAL_ETHERNET_PROFILE => Some(MeKind::GalEthernetProfile),
         CLASS_PRIORITY_QUEUE => Some(MeKind::PriorityQueue),
         CLASS_MULTICAST_GEM_IW => Some(MeKind::MulticastGemIw),
+        CLASS_MULTICAST_OPS_PROFILE => Some(MeKind::MulticastOpsProfile),
+        CLASS_MULTICAST_SUBSCRIBER_CFG => Some(MeKind::MulticastSubscriberCfg),
+        CLASS_MULTICAST_SUBSCRIBER_MON => Some(MeKind::MulticastSubscriberMon),
         CLASS_PPTP_ETHERNET_UNI => Some(MeKind::PptpEthernetUni),
         CLASS_VEIP => Some(MeKind::Veip),
+        CLASS_ENHANCED_SECURITY_CTRL => Some(MeKind::EnhancedSecurityCtrl),
+        CLASS_ONU_DYNAMIC_POWER_MGMT => Some(MeKind::OnuDynamicPowerMgmt),
         CLASS_EXTENDED_VLAN => Some(MeKind::ExtendedVlan),
         _ => None,
     }
@@ -648,6 +831,17 @@ fn variable_unit(class_id: u16, attr_index: u8) -> usize {
         (CLASS_EXTENDED_VLAN, 10) => 28,
         (CLASS_MULTICAST_GEM_IW, 9) => 12,
         (CLASS_MULTICAST_GEM_IW, 10) => 24,
+        (CLASS_MULTICAST_OPS_PROFILE, 7) => 24,
+        (CLASS_MULTICAST_OPS_PROFILE, 8) => 24,
+        (CLASS_MULTICAST_OPS_PROFILE, 9) => 10,
+        (CLASS_MULTICAST_SUBSCRIBER_CFG, 6) => 20,
+        (CLASS_MULTICAST_SUBSCRIBER_CFG, 7) => 22,
+        (CLASS_MULTICAST_SUBSCRIBER_MON, 5) => 24,
+        (CLASS_ENHANCED_SECURITY_CTRL, 2) => 17,
+        (CLASS_ENHANCED_SECURITY_CTRL, 5) => 16,
+        (CLASS_ENHANCED_SECURITY_CTRL, 6) => 16,
+        (CLASS_ENHANCED_SECURITY_CTRL, 7) => 17,
+        (CLASS_ENHANCED_SECURITY_CTRL, 11) => 18,
         _ => 1,
     }
 }

@@ -1,0 +1,15 @@
+{
+	"admin/network/airoha-pon": {
+		"title": "Airoha PON",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "airoha-pon/overview"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-pon"
+			]
+		}
+	}
+}

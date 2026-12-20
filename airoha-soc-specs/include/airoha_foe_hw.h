@@ -34,6 +34,12 @@
 #define AIROHA_PPE_L2B_CFG              0x288U
 #define AIROHA_PPE_L2B_ETYPE_EN         0x28cU
 #define AIROHA_PPE_MTU_DROP             0x300U
+/* Packed 14-bit egress MTU table: two ports per 32-bit word starting at 0x304. */
+#define AIROHA_PPE_MTU_BASE             0x304U
+#define AIROHA_PPE_MTU_REG(idx)         (AIROHA_PPE_MTU_BASE + (((uint32_t)(idx) / 2U) << 2))
+#define AIROHA_PPE_MTU_SHIFT(idx)       (((uint32_t)(idx) & 1U) << 4)
+#define AIROHA_PPE_MTU_MASK             0x3FFFU
+#define AIROHA_PPE_MTU_WAN_EXTRA_HDR    16U
 #define AIROHA_PPE_VLAN_TPID            0x318U
 /*
  * AN758x uses 0x31c/0x320 as the SRAM indirect access window
@@ -130,6 +136,12 @@ struct airoha_foe_bfib1 {
     uint32_t udp        : 1;
     uint32_t sta        : 1;
 };
+
+/*
+ * AN7581 silicon quirk (patch 986-01): LAN egress (GDMA1) MUST NEVER set
+ * iblk2.fast (BIT(10)); doing so causes burst stalls and TCP freezes.
+ */
+#define AIROHA_FOE_IB2_FAST_PATH        (1U << 10)
 
 struct airoha_foe_iblk2 {
     uint32_t nbq     : 5;
