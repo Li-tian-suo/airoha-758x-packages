@@ -2,8 +2,9 @@
 /*
  * Airoha IFC / FE-VIP QoS and control-plane cage driver.
  *
- * Owns IFC TCAM slots 0..7 plus FE_VIP slots 0..7 (non-removable
- * control-plane cage) and exposes TCAM slots 8..63, 16 UDF extractors,
+ * Owns IFC TCAM slots 0..7 plus FE_VIP slots 22..29 (non-removable
+ * control-plane cage, leaving airoha_eth FE_VIP slots 3..12 and 19..21
+ * untouched) and exposes TCAM slots 8..63, 16 UDF extractors,
  * 64 hardware counters, first-packet DPI marking and QDMA WRR weights
  * through Generic Netlink family "airoha_qos".
  *
@@ -37,7 +38,8 @@
 #include "airoha_ifc_tcam_hw.h"
 
 #define IFC_VIP_SLOTS		AIROHA_NL_IFC_VIP_SLOTS		/* 0..7 */
-#define IFC_FE_VIP_SLOTS	10U				/* 0..9 */
+#define IFC_FE_VIP_BASE		22U				/* 22..29, clear of airoha_eth */
+#define IFC_FE_VIP_SLOTS	8U				/* 22..29 */
 #define IFC_FIRST_USER_SLOT	AIROHA_NL_IFC_FIRST_USER_SLOT	/* 8 */
 #define IFC_SLOTS		AIROHA_NL_IFC_SLOTS		/* 64 */
 #define IFC_VIP_RING		15U
@@ -272,31 +274,36 @@ static void ifc_program_vip_table(struct airoha_ifc *ifc)
 {
 	unsigned int base = IFC_VIP_EN_CPU | IFC_VIP_EN_ENABLE;
 
-	/* slot 0: ARP */
-	ifc_vip_set(ifc, 0, 0x0806, base | (IFC_VIP_TYPE_ETHERTYPE << 1));
-	/* slot 1: PPPoE discovery */
-	ifc_vip_set(ifc, 1, 0x8863, base | (IFC_VIP_TYPE_ETHERTYPE << 1));
-	/* slot 2: PPP LCP */
-	ifc_vip_set(ifc, 2, 0xc021, base | (IFC_VIP_TYPE_PPP_PROTO << 1));
-	/* slot 3: PPP CHAP */
-	ifc_vip_set(ifc, 3, 0xc223, base | (IFC_VIP_TYPE_PPP_PROTO << 1));
-	/* slot 4: ICMPv4 */
-	ifc_vip_set(ifc, 4, 0x01, base | (IFC_VIP_TYPE_IP_PROTO << 1));
-	/* slot 5: ICMPv6 */
-	ifc_vip_set(ifc, 5, 0x3a, base | (IFC_VIP_TYPE_IP_PROTO << 1));
-	/* slot 6: DHCPv4 client source port 68 (vendor PATN layout:
+	/*
+	 * Use FE_VIP slots 22..29 so airoha_eth's pre-programmed slots
+	 * (3..4, 6..12, 19..21 including PPP_LCP, PPP_IPCP, BOOTP 67/68)
+	 * are never overwritten.  Do not trap generic ICMPv4/ICMPv6 here.
+	 */
+	/* slot 22: ARP */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 0, 0x0806,
+		    base | (IFC_VIP_TYPE_ETHERTYPE << 1));
+	/* slot 23: PPPoE discovery */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 1, 0x8863,
+		    base | (IFC_VIP_TYPE_ETHERTYPE << 1));
+	/* slot 24: PPP LCP */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 2, 0xc021,
+		    base | (IFC_VIP_TYPE_PPP_PROTO << 1));
+	/* slot 25: PPP CHAP */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 3, 0xc223,
+		    base | (IFC_VIP_TYPE_PPP_PROTO << 1));
+	/* slot 26: DHCPv4 client source port 68 (vendor PATN layout:
 	 * destination port in [31:16], source port in [15:0]).
 	 */
-	ifc_vip_set(ifc, 6, 68, base | IFC_VIP_EN_SPEN |
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 4, 68, base | IFC_VIP_EN_SPEN |
 		    (IFC_VIP_TYPE_L4_PORT << 1));
-	/* slot 7: DHCPv6 client source port 546 */
-	ifc_vip_set(ifc, 7, 546, base | IFC_VIP_EN_SPEN |
+	/* slot 27: DHCPv6 client source port 546 */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 5, 546, base | IFC_VIP_EN_SPEN |
 		    (IFC_VIP_TYPE_L4_PORT << 1));
-	/* slot 8: DHCPv4 server->client destination port 68 */
-	ifc_vip_set(ifc, 8, 68U << 16, base | IFC_VIP_EN_DPEN |
+	/* slot 28: DHCPv4 server->client destination port 68 */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 6, 68U << 16, base | IFC_VIP_EN_DPEN |
 		    (IFC_VIP_TYPE_L4_PORT << 1));
-	/* slot 9: DHCPv6 server->client destination port 546 */
-	ifc_vip_set(ifc, 9, 546U << 16, base | IFC_VIP_EN_DPEN |
+	/* slot 29: DHCPv6 server->client destination port 546 */
+	ifc_vip_set(ifc, IFC_FE_VIP_BASE + 7, 546U << 16, base | IFC_VIP_EN_DPEN |
 		    (IFC_VIP_TYPE_L4_PORT << 1));
 }
 
@@ -322,14 +329,14 @@ static void ifc_rule_build_type1(u32 r[AIROHA_IFC_RULE_WORDS], u32 word0,
 /*
  * Program the non-removable control-plane cage.  Slot budget:
  *   0 OMCI GEM port             5 ARP
- *   1 MPCP 0x8808               6 ICMPv6 (next header 58, covers ND/RA)
+ *   1 MPCP 0x8808               6 (reserved; no generic ICMPv6 redirect)
  *   2 OAM 0x8809                7 DHCPv4 UDP 68 -> 67
  *   3 PPPoE discovery 0x8863
- *   4 PPPoE session 0x8864 (is_PPPoE; LCP/CHAP/PAP all caught)
+ *   4 IGMP (IPv4 proto 2)
  *
- * DHCPv6 is caught by VIP slot 7 and DHCPv4 additionally by VIP slot 6.
- * The server->client direction and ICMPv6 type sub-filtering need more
- * than the 8-entry cage and are reported as unresolved in v1.
+ * DHCPv4/DHCPv6 are additionally covered by FE_VIP slots 26..29.
+ * Generic ICMPv4/ICMPv6 are intentionally excluded so ICMP floods cannot
+ * exhaust the 128-descriptor VIP ring 15.
  */
 static int ifc_program_vip_rules(struct airoha_ifc *ifc)
 {
@@ -377,7 +384,7 @@ static int ifc_program_vip_rules(struct airoha_ifc *ifc)
 	if (ret)
 		return ret;
 
-	/* 4: IGMP (IPv4 protocol 2; PPP LCP/CHAP already trapped by FE_VIP 2/3) */
+	/* 4: IGMP (IPv4 protocol 2; PPP LCP/CHAP trapped by FE_VIP 24/25) */
 	ifc_rule_build_type1(rule, IFC_R0_IPV4_VLD,
 			     2U | IFC_T1_W1_L4_PROTO_VLD, 0, 0);
 	ifc_vip_build_action(act, 4, ring);
@@ -392,13 +399,7 @@ static int ifc_program_vip_rules(struct airoha_ifc *ifc)
 	if (ret)
 		return ret;
 
-	/* 6: ICMPv6 (IPv6 next header 58) */
-	ifc_rule_build_type1(rule, IFC_R0_IPV6_VLD, 0, 0,
-			     58U << IFC_T1_W7_NEXT_HEADER_SHIFT);
-	ifc_vip_build_action(act, 6, ring);
-	ret = ifc_rule_write(ifc, 6, rule, act);
-	if (ret)
-		return ret;
+	/* 6: left cleared — do not divert generic ICMPv6 floods to ring 15 */
 
 	/* 7: DHCPv4 UDP sport 68 dport 67 */
 	ifc_rule_build_type1(rule, IFC_R0_IPV4_VLD,
@@ -1600,7 +1601,9 @@ static int ifc_probe(struct platform_device *pdev)
 				      init_net.proc_net, &qos_hosts_ops);
 	if (!ifc->proc_hosts)
 		dev_warn(ifc->dev, "failed to create /proc/net/airoha_qos_hosts\n");
-	dev_info(ifc->dev, "IFC VIP cage installed (8 VIP TCAM slots + 10 FE_VIP slots, ring 15 nodrop)\n");
+	dev_info(ifc->dev, "IFC VIP cage installed (8 VIP TCAM slots + %u FE_VIP slots %u..%u, ring 15 nodrop)\n",
+		 IFC_FE_VIP_SLOTS, IFC_FE_VIP_BASE,
+		 IFC_FE_VIP_BASE + IFC_FE_VIP_SLOTS - 1);
 	return 0;
 }
 
@@ -1622,7 +1625,7 @@ static void ifc_remove(struct platform_device *pdev)
 	genl_unregister_family(&airoha_qos_genl_family);
 	WRITE_ONCE(g_ifc, NULL);
 	mutex_lock(&ifc->lock);
-	for (slot = 0; slot < IFC_FE_VIP_SLOTS; slot++)
+	for (slot = IFC_FE_VIP_BASE; slot < IFC_FE_VIP_BASE + IFC_FE_VIP_SLOTS; slot++)
 		iowrite32(0, ifc->fe + AIROHA_FE_VIP_EN_REG(slot));
 	for (slot = 0; slot < IFC_VIP_SLOTS; slot++)
 		ifc_rule_clear(ifc, slot);

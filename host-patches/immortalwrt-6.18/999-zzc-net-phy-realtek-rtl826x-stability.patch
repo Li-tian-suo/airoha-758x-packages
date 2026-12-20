@@ -1,0 +1,590 @@
+From: Airoha Open SoC Team <dev@airoha-open-soc.local>
+Subject: [PATCH] net: phy: realtek: harden RTL826x SerDes locking, reset, and init
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Serialize RTL826x indirect SerDes window (MMD30 0x141/0x142/0x143) accesses
+with a dedicated per-PHY mutex (sds_lock), safely scoped via
+rtl826x_get_sds_lock() so non-rtl826x PHY private data is never dereferenced.
+
+Harden rtl826x_sds_reset_work() to track active state, check MDIO read/write
+errors with bounded exponential backoff, hold sds_lock across reset assert,
+pulse delay, and release, force-retry release up to 5 times, and back off
+indefinite link-down reset retries to 5 s. Cancel pending recovery work
+before config_init() and during real suspend().
+
+Fix rtl826x_config_inband() to preserve unrelated MDIO_CTRL1 bits and poll
+MDIO_CTRL1_RESET to self-clear. Harden rtl826x_config_init() soft-reset
+deassert polling for 0xffff reads and readback confirmation, and clear
+RTL8221B_PHYCR1_PHYAD_0_EN on non-SFP PHYs. Split SerDes vs patch wait
+timeouts (100 ms / 2 s), log firmware load and defer status, clear
+100baseT-Half, and advertise TP port support.
+---
+--- a/drivers/net/phy/realtek/realtek.h
++++ b/drivers/net/phy/realtek/realtek.h
+@@ -3,7 +3,9 @@
+ #ifndef REALTEK_H
+ #define REALTEK_H
+ 
++#include <linux/mutex.h>
+ #include <linux/phy.h>
++#include <linux/workqueue.h>
+ 
+ #include "phy_patch.h"
+ #include "phy_patch_rtl826x.h"
+@@ -12,12 +14,16 @@
+ 	struct rtlgen_phy_patch_db *patch;
+ 	bool enable_pma_low_power:1;
+ 	struct phy_device *phydev;
++	struct mutex sds_lock; /* serializes indirect SerDes 0x141/0x142/0x143 accesses */
+ 	struct delayed_work sds_work;
+ 	bool sds_work_disabled;
++	bool sds_work_active;
+ 	bool sds_warned;
+ 	unsigned int sds_retries;
++	u8 sds_backoff;
+ };
+ 
++struct mutex *rtl826x_get_sds_lock(struct phy_device *phydev);
+ int rtl822x_hwmon_init(struct phy_device *phydev);
+ 
+ #endif /* REALTEK_H */
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.h
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.h
+@@ -5,6 +5,10 @@
+ 
+ #include <linux/phy.h>
+ 
++int rtl826x_phy_patch_sds_get_locked(struct phy_device *phydev, u32 sds_page,
++				     u32 sds_reg);
++int rtl826x_phy_patch_sds_set_locked(struct phy_device *phydev, u32 sds_page,
++				     u32 sds_reg, u32 data);
+ int rtl826x_phy_patch_sds_get(struct phy_device *phydev, u32 sds_page, u32 sds_reg);
+ int rtl826x_phy_patch_sds_set(struct phy_device *phydev, u32 sds_page, u32 sds_reg,
+ 			      u32 data);
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.c
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.c
+@@ -12,6 +12,7 @@
+ #include <linux/ktime.h>
+ #include <linux/mdio.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/overflow.h>
+ #include <linux/phy.h>
+ #include <linux/slab.h>
+@@ -22,7 +23,8 @@
+ #include "phy_patch.h"
+ #include "realtek.h"
+ 
+-#define PHY_PATCH_WAIT_TIMEOUT	 10000000
++#define PHY_PATCH_WAIT_TIMEOUT		2000000
++#define PHY_PATCH_SDS_WAIT_TIMEOUT	100000
+ 
+ static u16 rtl826x_mmd_convert(u16 page, u16 addr)
+ {
+@@ -36,7 +38,7 @@
+ }
+ 
+ static int rtl826x_phy_patch_wait(struct phy_device *phydev, u32 mmd_addr, u32 mmd_reg,
+-				  u16 data, u16 mask, bool wait_equal)
++				  u16 data, u16 mask, bool wait_equal, s64 timeout_us)
+ {
+ 	s64 us_diff = 0;
+ 	ktime_t start;
+@@ -53,45 +55,51 @@
+ 
+ 		equal = (ret & mask) == data;
+ 		if (equal == wait_equal)
+-			break;
++			return 0;
+ 
+ 		msleep(1);
+ 
+ 		now = ktime_get();
+ 		us_diff = ktime_to_us(ktime_sub(now, start));
+-	} while (us_diff < PHY_PATCH_WAIT_TIMEOUT);
++	} while (us_diff < timeout_us);
+ 
+-	if (us_diff >= PHY_PATCH_WAIT_TIMEOUT) {
+-		phydev_err(phydev, "826xb patch wait[%u,0x%X,0x%X,0x%X]:0x%X\n",
+-			   mmd_addr, mmd_reg, mask, data, ret);
+-		return -ETIME;
+-	}
+-
+-	return 0;
++	phydev_err(phydev, "826xb patch wait[%u,0x%X,0x%X,0x%X]:0x%X (timeout %lld us)\n",
++		   mmd_addr, mmd_reg, mask, data, ret, timeout_us);
++	return -ETIME;
+ }
+ 
+-int rtl826x_phy_patch_sds_get(struct phy_device *phydev, u32 sds_page, u32 sds_reg)
++int rtl826x_phy_patch_sds_get_locked(struct phy_device *phydev, u32 sds_page,
++				     u32 sds_reg)
+ {
+ 	u32 sds_addr = 0x8000 + (sds_reg << 6) + sds_page;
++	struct mutex *lock = rtl826x_get_sds_lock(phydev);
+ 	int ret;
+ 
++	if (lock)
++		lockdep_assert_held(lock);
++
+ 	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x143, sds_addr);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	ret = rtl826x_phy_patch_wait(phydev, MDIO_MMD_VEND1, 0x143, 0, BIT(15), true);
++	ret = rtl826x_phy_patch_wait(phydev, MDIO_MMD_VEND1, 0x143, 0, BIT(15), true,
++				     PHY_PATCH_SDS_WAIT_TIMEOUT);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	return phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x142);
+ }
+ 
+-int rtl826x_phy_patch_sds_set(struct phy_device *phydev, u32 sds_page, u32 sds_reg,
+-			      u32 data)
++int rtl826x_phy_patch_sds_set_locked(struct phy_device *phydev, u32 sds_page,
++				     u32 sds_reg, u32 data)
+ {
+ 	u32 sds_addr = 0x8800 + (sds_reg << 6) + sds_page;
++	struct mutex *lock = rtl826x_get_sds_lock(phydev);
+ 	int ret;
+ 
++	if (lock)
++		lockdep_assert_held(lock);
++
+ 	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x141, data);
+ 	if (ret < 0)
+ 		return ret;
+@@ -100,21 +108,62 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	return rtl826x_phy_patch_wait(phydev, MDIO_MMD_VEND1, 0x143, 0, BIT(15), true);
++	return rtl826x_phy_patch_wait(phydev, MDIO_MMD_VEND1, 0x143, 0, BIT(15), true,
++				      PHY_PATCH_SDS_WAIT_TIMEOUT);
++}
++
++int rtl826x_phy_patch_sds_get(struct phy_device *phydev, u32 sds_page, u32 sds_reg)
++{
++	struct mutex *lock = rtl826x_get_sds_lock(phydev);
++	int ret;
++
++	if (lock)
++		mutex_lock(lock);
++	ret = rtl826x_phy_patch_sds_get_locked(phydev, sds_page, sds_reg);
++	if (lock)
++		mutex_unlock(lock);
++
++	return ret;
++}
++
++int rtl826x_phy_patch_sds_set(struct phy_device *phydev, u32 sds_page, u32 sds_reg,
++			      u32 data)
++{
++	struct mutex *lock = rtl826x_get_sds_lock(phydev);
++	int ret;
++
++	if (lock)
++		mutex_lock(lock);
++	ret = rtl826x_phy_patch_sds_set_locked(phydev, sds_page, sds_reg, data);
++	if (lock)
++		mutex_unlock(lock);
++
++	return ret;
+ }
+ 
+ static int rtl826x_phy_patch_sds_modify(struct phy_device *phydev, u32 sds_page, u32 sds_reg,
+ 					u32 mask, u32 data)
+ {
++	struct mutex *lock = rtl826x_get_sds_lock(phydev);
+ 	int ret = 0;
+ 
++	if (lock)
++		mutex_lock(lock);
++
+ 	if (mask != GENMASK(15, 0)) {
+-		ret = rtl826x_phy_patch_sds_get(phydev, sds_page, sds_reg);
++		ret = rtl826x_phy_patch_sds_get_locked(phydev, sds_page, sds_reg);
+ 		if (ret < 0)
+-			return ret;
++			goto out;
+ 	}
+ 
+-	return rtl826x_phy_patch_sds_set(phydev, sds_page, sds_reg, (ret & ~mask) | data);
++	ret = rtl826x_phy_patch_sds_set_locked(phydev, sds_page, sds_reg,
++					       (ret & ~mask) | data);
++
++out:
++	if (lock)
++		mutex_unlock(lock);
++
++	return ret;
+ }
+ 
+ static int rtl826x_phy_patch_op(struct phy_device *phydev, const struct rtlgen_hwpatch *patch)
+@@ -154,7 +203,8 @@
+ 		wait_equal = patch->patch_op == RTK_PATCH_OP_PHY_WAIT;
+ 		reg = rtl826x_mmd_convert(pagemmd, addr);
+ 		ret = rtl826x_phy_patch_wait(phydev, MDIO_MMD_VEND2, reg,
+-					     data << patch->lsb, mask, wait_equal);
++					     data << patch->lsb, mask, wait_equal,
++					     PHY_PATCH_WAIT_TIMEOUT);
+ 		if (ret < 0)
+ 			return ret;
+ 		break;
+@@ -236,12 +286,13 @@
+ 	ret = request_firmware_direct(&fw, fw_name, dev);
+ 	if (ret) {
+ 		if (ret == -ENOENT) {
+-			phydev_dbg(phydev, "Failed to request %s: defer probing\n", fw_name);
++			dev_warn_once(&phydev->mdio.dev,
++				      "Firmware %s not yet available: defer probing\n",
++				      fw_name);
+ 			return -EPROBE_DEFER;
+-		} else {
+-			phydev_err(phydev, "Failed to request %s: %d\n", fw_name, ret);
+-			return ret;
+ 		}
++		phydev_err(phydev, "Failed to request %s: %d\n", fw_name, ret);
++		return ret;
+ 	}
+ 
+ 	if (!fw->size || fw->size % sizeof(*patches) != 0) {
+@@ -266,6 +317,7 @@
+ 	memcpy(patch_db->conf, patches, flex_array_size(patch_db, conf, count));
+ 
+ 	priv->patch = patch_db;
++	phydev_info(phydev, "Loaded firmware %s (%zu records)\n", fw_name, count);
+ 
+ out:
+ 	release_firmware(fw);
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -329,6 +329,7 @@
+ 
+ #define RTL826X_SDS_POLL_MS			100
+ #define RTL826X_SDS_MAX_RESETS			20
++#define RTL826X_SDS_RELEASE_RETRIES		5
+ 
+ #define RTL826X_VEND1_PKG_MODEL			0x103
+ #define   RTL826X_VEND1_PKG_MODEL_8251		0x8251
+@@ -3294,6 +3295,50 @@
+ 		return rtl8264b_phy_patch_db_init(phydev);
+ }
+ 
++static int rtl826x_probe(struct phy_device *phydev);
++
++struct mutex *rtl826x_get_sds_lock(struct phy_device *phydev)
++{
++	struct rtl826x_priv *priv;
++
++	if (!phydev || !phydev->drv || phydev->drv->probe != rtl826x_probe)
++		return NULL;
++
++	priv = phydev->priv;
++	if (!priv)
++		return NULL;
++
++	return &priv->sds_lock;
++}
++
++static const unsigned int rtl826x_sds_err_backoff_ms[] = {
++	100, 250, 500, 1000, 5000,
++};
++
++static unsigned long rtl826x_sds_err_delay(struct rtl826x_priv *priv)
++{
++	u8 idx = priv->sds_backoff;
++
++	if (idx >= ARRAY_SIZE(rtl826x_sds_err_backoff_ms))
++		idx = ARRAY_SIZE(rtl826x_sds_err_backoff_ms) - 1;
++	else if (priv->sds_backoff < ARRAY_SIZE(rtl826x_sds_err_backoff_ms) - 1)
++		priv->sds_backoff++;
++
++	return msecs_to_jiffies(rtl826x_sds_err_backoff_ms[idx]);
++}
++
++static unsigned long rtl826x_sds_reset_delay(unsigned int retries)
++{
++	if (retries <= 5)
++		return msecs_to_jiffies(RTL826X_SDS_POLL_MS);
++	if (retries == 6)
++		return msecs_to_jiffies(500);
++	if (retries == 7)
++		return msecs_to_jiffies(1000);
++
++	return msecs_to_jiffies(5000);
++}
++
+ /* The USXGMII block does not always settle by itself once the media side
+  * link has been established. Where it does not, the link is dropped again
+  * shortly afterwards while autonegotiation keeps completing normally, so
+@@ -3305,43 +3350,97 @@
+ 	struct rtl826x_priv *priv = container_of(to_delayed_work(work),
+ 						 struct rtl826x_priv, sds_work);
+ 	struct phy_device *phydev = priv->phydev;
++	unsigned long delay;
++	unsigned int i;
+ 	int val;
++	int ret;
+ 
+-	val = rtl826x_phy_patch_sds_get(phydev, RTL826X_SDS_PAGE_LINK,
+-					RTL826X_SDS_REG_LINK);
+-	if (val < 0)
++	mutex_lock(&priv->sds_lock);
++
++	if (!READ_ONCE(priv->sds_work_active) ||
++	    READ_ONCE(phydev->state) != PHY_RUNNING) {
++		mutex_unlock(&priv->sds_lock);
+ 		return;
++	}
++
++	val = rtl826x_phy_patch_sds_get_locked(phydev, RTL826X_SDS_PAGE_LINK,
++					       RTL826X_SDS_REG_LINK);
++	if (val < 0) {
++		delay = rtl826x_sds_err_delay(priv);
++		dev_warn_ratelimited(&phydev->mdio.dev,
++				     "USXGMII SerDes status read failed (%d), retrying\n",
++				     val);
++		mutex_unlock(&priv->sds_lock);
++		if (READ_ONCE(priv->sds_work_active) &&
++		    READ_ONCE(phydev->state) == PHY_RUNNING)
++			schedule_delayed_work(&priv->sds_work, delay);
++		return;
++	}
+ 
+ 	if (val & RTL826X_SDS_LINK_UP) {
+ 		priv->sds_retries = 0;
++		priv->sds_backoff = 0;
+ 		priv->sds_warned = false;
++		mutex_unlock(&priv->sds_lock);
+ 		return;
+ 	}
+ 
+-	if (priv->sds_retries >= RTL826X_SDS_MAX_RESETS) {
+-		if (!priv->sds_warned) {
+-			phydev_warn(phydev,
+-				    "SerDes link did not come up; retrying\n");
+-			priv->sds_warned = true;
+-		}
+-		priv->sds_retries = 0;
+-		schedule_delayed_work(&priv->sds_work,
+-				      msecs_to_jiffies(RTL826X_SDS_POLL_MS * 10));
++	/* Keep sds_lock held across assert + delay + release so nothing can
++	 * interleave indirect SerDes accesses (0x141/0x142/0x143).
++	 */
++	ret = rtl826x_phy_patch_sds_set_locked(phydev, RTL826X_SDS_PAGE_RESET,
++					       RTL826X_SDS_REG_RESET,
++					       RTL826X_SDS_RESET_ASSERT);
++	if (ret < 0) {
++		delay = rtl826x_sds_err_delay(priv);
++		dev_warn_ratelimited(&phydev->mdio.dev,
++				     "USXGMII SerDes reset assert failed (%d), retrying\n",
++				     ret);
++		mutex_unlock(&priv->sds_lock);
++		if (READ_ONCE(priv->sds_work_active) &&
++		    READ_ONCE(phydev->state) == PHY_RUNNING)
++			schedule_delayed_work(&priv->sds_work, delay);
+ 		return;
+ 	}
+ 
+-	priv->sds_retries++;
+-	rtl826x_phy_patch_sds_set(phydev, RTL826X_SDS_PAGE_RESET,
+-				  RTL826X_SDS_REG_RESET, RTL826X_SDS_RESET_ASSERT);
++	if (priv->sds_retries < RTL826X_SDS_MAX_RESETS)
++		priv->sds_retries++;
++
+ 	/* Give the SerDes block a real reset pulse instead of two back-to-back
+ 	 * indirect writes; a too-short pulse can leave the block wedged.
+ 	 */
+ 	usleep_range(1000, 2000);
+-	rtl826x_phy_patch_sds_set(phydev, RTL826X_SDS_PAGE_RESET,
+-				  RTL826X_SDS_REG_RESET, RTL826X_SDS_RESET_RELEASE);
+ 
+-	schedule_delayed_work(&priv->sds_work,
+-			      msecs_to_jiffies(RTL826X_SDS_POLL_MS));
++	ret = rtl826x_phy_patch_sds_set_locked(phydev, RTL826X_SDS_PAGE_RESET,
++					       RTL826X_SDS_REG_RESET,
++					       RTL826X_SDS_RESET_RELEASE);
++	for (i = 0; ret < 0 && i < RTL826X_SDS_RELEASE_RETRIES; i++) {
++		usleep_range(500, 1000);
++		ret = rtl826x_phy_patch_sds_set_locked(phydev,
++						       RTL826X_SDS_PAGE_RESET,
++						       RTL826X_SDS_REG_RESET,
++						       RTL826X_SDS_RESET_RELEASE);
++	}
++	if (ret < 0) {
++		delay = rtl826x_sds_err_delay(priv);
++		phydev_err(phydev,
++			   "USXGMII SerDes reset release failed after %u retries (%d)\n",
++			   RTL826X_SDS_RELEASE_RETRIES, ret);
++	} else {
++		priv->sds_backoff = 0;
++		if (priv->sds_retries >= 8 && !priv->sds_warned) {
++			phydev_warn(phydev,
++				    "SerDes link did not come up; retrying\n");
++			priv->sds_warned = true;
++		}
++		delay = rtl826x_sds_reset_delay(priv->sds_retries);
++	}
++
++	mutex_unlock(&priv->sds_lock);
++
++	if (READ_ONCE(priv->sds_work_active) &&
++	    READ_ONCE(phydev->state) == PHY_RUNNING)
++		schedule_delayed_work(&priv->sds_work, delay);
+ }
+ 
+ static void rtl826x_link_change_notify(struct phy_device *phydev)
+@@ -3349,6 +3448,7 @@
+ 	struct rtl826x_priv *priv = phydev->priv;
+ 
+ 	if (phydev->state != PHY_RUNNING) {
++		WRITE_ONCE(priv->sds_work_active, false);
+ 		if (!priv->sds_work_disabled) {
+ 			disable_delayed_work(&priv->sds_work);
+ 			priv->sds_work_disabled = true;
+@@ -3356,12 +3456,14 @@
+ 		return;
+ 	}
+ 
++	WRITE_ONCE(priv->sds_work_active, true);
+ 	if (priv->sds_work_disabled) {
+ 		enable_delayed_work(&priv->sds_work);
+ 		priv->sds_work_disabled = false;
+ 	}
+ 
+ 	priv->sds_retries = 0;
++	priv->sds_backoff = 0;
+ 	priv->sds_warned = false;
+ 	mod_delayed_work(system_wq, &priv->sds_work,
+ 			 msecs_to_jiffies(RTL826X_SDS_POLL_MS));
+@@ -3371,6 +3473,7 @@
+ {
+ 	struct rtl826x_priv *priv = data;
+ 
++	WRITE_ONCE(priv->sds_work_active, false);
+ 	cancel_delayed_work_sync(&priv->sds_work);
+ }
+ 
+@@ -3384,6 +3487,10 @@
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
++	ret = devm_mutex_init(dev, &priv->sds_lock);
++	if (ret)
++		return ret;
++
+ 	priv->enable_pma_low_power = device_property_read_bool(dev, "realtek,enable-pma-low-power");
+ 	priv->phydev = phydev;
+ 	phydev->priv = priv;
+@@ -3447,10 +3554,18 @@
+ 
+ static int rtl826x_config_init(struct phy_device *phydev)
+ {
++	struct rtl826x_priv *priv = phydev->priv;
+ 	const unsigned int max_dereset_tries = 5;
+ 	unsigned int tries = 0;
++	int val;
+ 	int ret;
+ 
++	/* Stop SerDes recovery work before resetting or patching the PHY so
++	 * indirect accesses (0x141/0x142/0x143) cannot race initialization.
++	 */
++	WRITE_ONCE(priv->sds_work_active, false);
++	cancel_delayed_work_sync(&priv->sds_work);
++
+ 	/* Suppress PHY interrupt output before the hardware reset below.
+ 	 * The RTL8261N asserts its interrupt pin during power-on reset, which
+ 	 * races with phylib registering phy_interrupt. If the IRQ fires first
+@@ -3473,7 +3588,19 @@
+ 	do {
+ 		msleep(30);
+ 		tries++;
++		val = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x145);
++		if (val < 0 || val == 0xffff) {
++			ret = (val < 0) ? val : -EIO;
++			continue;
++		}
+ 		ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND1, 0x145, BIT(0));
++		if (ret < 0)
++			continue;
++		val = phy_read_mmd(phydev, MDIO_MMD_VEND1, 0x145);
++		if (val < 0 || val == 0xffff || (val & BIT(0)))
++			ret = (val < 0) ? val : -EIO;
++		else
++			ret = 0;
+ 	} while (ret < 0 && tries <= max_dereset_tries);
+ 
+ 	if (ret < 0) {
+@@ -3483,6 +3610,17 @@
+ 
+ 	msleep(150);
+ 
++	/* Disable MDIO broadcast address 0 on non-SFP PHYs so address-0
++	 * transactions cannot interfere with this device.
++	 */
++	if (!phydev->is_on_sfp_module) {
++		ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2,
++					 RTL8221B_PHYCR1,
++					 RTL8221B_PHYCR1_PHYAD_0_EN);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	ret = rtlgen_phy_patch(phydev);
+ 	if (ret) {
+ 		phydev_err(phydev, "patch failed!! %d\n", ret);
+@@ -3504,14 +3642,24 @@
+ static int rtl826x_config_inband(struct phy_device *phydev,
+ 				  unsigned int modes)
+ {
++	int val;
++	int ret;
++
+ 	if (modes != LINK_INBAND_ENABLE)
+ 		return -EOPNOTSUPP;
+ 
+ 	/* The RTL8261 host PCS latches USXGMII in-band mode when a 10G PCS
+ 	 * reset follows the MAC-side AN setup.
+ 	 */
+-	return phy_write_mmd(phydev, MDIO_MMD_PCS, MDIO_CTRL1,
++	ret = phy_modify_mmd(phydev, MDIO_MMD_PCS, MDIO_CTRL1,
++			     MDIO_CTRL1_RESET | MDIO_CTRL1_SPEEDSEL,
+ 			     MDIO_CTRL1_RESET | MDIO_CTRL1_SPEED10G);
++	if (ret < 0)
++		return ret;
++
++	return phy_read_mmd_poll_timeout(phydev, MDIO_MMD_PCS, MDIO_CTRL1, val,
++					 !(val & MDIO_CTRL1_RESET),
++					 1000, 500000, false);
+ }
+ 
+ static int rtl826x_suspend(struct phy_device *phydev)
+@@ -3521,6 +3669,9 @@
+ 	if (!priv->enable_pma_low_power)
+ 		return -EOPNOTSUPP;
+ 
++	WRITE_ONCE(priv->sds_work_active, false);
++	cancel_delayed_work_sync(&priv->sds_work);
++
+ 	return genphy_c45_pma_suspend(phydev);
+ }
+ 
+@@ -3532,11 +3683,14 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	/* not support 10M modes */
++	/* not support 10M modes or half-duplex 100M over full-duplex USXGMII */
+ 	linkmode_clear_bit(ETHTOOL_LINK_MODE_10baseT_Half_BIT,
+ 			   phydev->supported);
+ 	linkmode_clear_bit(ETHTOOL_LINK_MODE_10baseT_Full_BIT,
+ 			   phydev->supported);
++	linkmode_clear_bit(ETHTOOL_LINK_MODE_100baseT_Half_BIT,
++			   phydev->supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT, phydev->supported);
+ 
+ 	return 0;
+ }
