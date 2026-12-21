@@ -4006,6 +4006,7 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 	struct nf_conntrack_tuple_hash *h;
 	u8 grp = DPI_AUDIT_GRP_OTHER;
 	u8 mac[ETH_ALEN];
+	u8 mwan_id = 0;
 	bool has_mac = false;
 	bool flow_blocked = false;
 
@@ -4028,9 +4029,6 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 	odev = dev_get_by_index_rcu(&init_net, q->egress_ifindex);
 	in_wan = idev && dpi_is_wan_ifname(idev->name);
 	out_wan = odev && dpi_is_wan_ifname(odev->name);
-	if (in_wan == out_wan)
-		return;
-	is_ul = out_wan;
 
 	memset(&tuple, 0, sizeof(tuple));
 	tuple.dst.protonum = q->proto;
@@ -4047,6 +4045,39 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 		tuple.dst.u3.in6 = q->v6.daddr;
 	}
 
+	/*
+	 * Even if an Ethernet WAN (e.g. lan2) is not yet listed in wan_devs,
+	 * Multi-WAN marks routed connections in ct->mark [23:16] (1..15).
+	 * Bind ACNT_G1 (UL slots 0..14, DL slots 15..29) without disturbing
+	 * G0/G2 QoS accounting on pure LAN-to-LAN flows (mwan_id == 0).
+	 */
+	if (in_wan == out_wan) {
+#ifdef CONFIG_NF_CONNTRACK_MARK
+		if (!in_wan && q->egress_type == AIROHA_ACNT_EGRESS_QDMA &&
+		    READ_ONCE(dpi_acnt_g1_slots) >= 30U) {
+			h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt,
+						  &tuple);
+			if (h) {
+				struct nf_conn *ct = nf_ct_tuplehash_to_ctrack(h);
+				u32 ctm = READ_ONCE(ct->mark);
+
+				mwan_id = (u8)((ctm >> 16) & 0xffU);
+				if (mwan_id >= 1U && mwan_id <= 15U) {
+					bool g1_ul = (NF_CT_DIRECTION(h) ==
+						      IP_CT_DIR_ORIGINAL);
+
+					out->acnt_g1 = g1_ul ?
+						(u8)(mwan_id - 1U) :
+						(u8)(15U + mwan_id - 1U);
+				}
+				nf_ct_put(ct);
+			}
+		}
+#endif
+		return;
+	}
+	is_ul = out_wan;
+
 	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
 	if (h) {
 		struct nf_conn *ct = nf_ct_tuplehash_to_ctrack(h);
@@ -4054,6 +4085,9 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 			&ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
 		struct dpi_tuple_key okey;
 
+#ifdef CONFIG_NF_CONNTRACK_MARK
+		mwan_id = (u8)((READ_ONCE(ct->mark) >> 16) & 0xffU);
+#endif
 		if (dpi_tuple_from_ct(ot, &okey)) {
 			u32 khash = dpi_tuple_hash(&okey);
 			struct dpi_flow_entry *fe;
@@ -4107,6 +4141,10 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 	if (q->egress_type == AIROHA_ACNT_EGRESS_QDMA) {
 		if (READ_ONCE(dpi_acnt_g0_slots) >= 62U)
 			out->acnt_g0 = is_ul ? (u8)(grp - 1U) : (u8)(31U + grp - 1U);
+		if (mwan_id >= 1U && mwan_id <= 15U &&
+		    READ_ONCE(dpi_acnt_g1_slots) >= 30U)
+			out->acnt_g1 = is_ul ? (u8)(mwan_id - 1U) :
+				       (u8)(15U + mwan_id - 1U);
 		if (has_mac && READ_ONCE(dpi_acnt_g2_slots) >= 126U) {
 			int hslot = dpi_hw_host_get_or_alloc_slot(mac);
 

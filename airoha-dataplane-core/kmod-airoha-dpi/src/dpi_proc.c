@@ -191,12 +191,13 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "group_rate_supported=1\n");
 	seq_printf(m, "host_limit_supported=1\n");
 	{
-		u32 hw_g0 = 0, hw_g2 = 0;
+		u32 hw_g0 = 0, hw_g1 = 0, hw_g2 = 0;
 
-		dpi_hw_acnt_get_caps(&hw_g0, NULL, &hw_g2);
+		dpi_hw_acnt_get_caps(&hw_g0, &hw_g1, &hw_g2);
 		seq_printf(m, "hw_acnt_supported=%u\n",
 			   (dpi_hw_acnt_g0_active() || dpi_hw_acnt_g2_active()) ? 1U : 0U);
 		seq_printf(m, "hw_acnt_g0_slots=%u\n", hw_g0);
+		seq_printf(m, "hw_acnt_g1_slots=%u\n", hw_g1);
 		seq_printf(m, "hw_acnt_g2_slots=%u\n", hw_g2);
 	}
 	seq_printf(m, "ext_acnt_supported=1\n");
