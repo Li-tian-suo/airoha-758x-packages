@@ -9,6 +9,8 @@ import { glob, popen, access, open } from 'fs';
 import { cursor } from 'uci';
 
 const DPI_OFFLOAD_PROC = '/proc/airoha_dpi/npu_offload';
+const SCHED_PROC = '/proc/airoha_npu/sched';
+const TCN_PROC = '/proc/airoha_npu/tcn';
 
 const CLI_PATHS = [
 	'/usr/bin/airoha-soc-ctl',
@@ -323,14 +325,14 @@ function parse_kv_lines(text) {
 	return count > 0 ? out : null;
 }
 
-function read_dpi_offload() {
-	if (!access(DPI_OFFLOAD_PROC, 'r'))
+function read_proc_kv(path) {
+	if (!access(path, 'r'))
 		return null;
 
 	let fd = null, text = null;
 
 	try {
-		fd = open(DPI_OFFLOAD_PROC, 'r');
+		fd = open(path, 'r');
 		if (!fd)
 			return null;
 		text = fd.read('all');
@@ -344,6 +346,36 @@ function read_dpi_offload() {
 	}
 
 	return parse_kv_lines(text);
+}
+
+function write_proc_cmd(path, payload) {
+	if (!access(path, 'f'))
+		return { ok: false, error: 'proc interface not available (' + path + ')' };
+
+	let fd = null, wrote = null;
+
+	try {
+		fd = open(path, 'w');
+		if (!fd)
+			return { ok: false, error: 'failed to open ' + path + ' for write' };
+		wrote = fd.write(payload);
+		fd.close();
+	}
+	catch (e) {
+		if (fd) {
+			try { fd.close(); } catch (e2) {}
+		}
+		return { ok: false, error: 'failed to write to ' + path };
+	}
+
+	if (wrote == null || wrote <= 0)
+		return { ok: false, error: 'write failed on ' + path };
+
+	return { ok: true };
+}
+
+function read_dpi_offload() {
+	return read_proc_kv(DPI_OFFLOAD_PROC);
 }
 
 function wrap_run(args, norm) {
@@ -436,6 +468,8 @@ function overview() {
 	}
 
 	res.dpi_offload = read_dpi_offload();
+	res.sched = read_proc_kv(SCHED_PROC);
+	res.tcn = read_proc_kv(TCN_PROC);
 
 	return res;
 }
@@ -541,6 +575,90 @@ function dpi_selftest() {
 	return { ok: true, dpi_offload: read_dpi_offload() };
 }
 
+function set_sched(req) {
+	const parts = [];
+	const mode = req.args?.mode;
+	const bg_budget = as_int(req.args?.bg_budget_us);
+	const hot_thresh = as_int(req.args?.hot_thresh_x10);
+	const wmask = req.args?.worker_mask;
+
+	if (mode != null && '' + mode != '') {
+		const ms = lc(trim('' + mode));
+		if (ms == 'auto' || ms == '1')
+			push(parts, 'mode=auto');
+		else if (ms == 'pinned' || ms == '0')
+			push(parts, 'mode=pinned');
+		else
+			return { ok: false, error: 'mode must be auto or pinned' };
+	}
+	if (bg_budget != null && bg_budget > 0) {
+		if (bg_budget < 50 || bg_budget > 5000)
+			return { ok: false, error: 'bg_budget_us must be between 50 and 5000' };
+		push(parts, 'bg_budget_us=' + bg_budget);
+	}
+	if (hot_thresh != null && hot_thresh > 0) {
+		if (hot_thresh < 100 || hot_thresh > 1000)
+			return { ok: false, error: 'hot_thresh_x10 must be between 100 and 1000' };
+		push(parts, 'hot_thresh_x10=' + hot_thresh);
+	}
+	if (wmask != null && '' + wmask != '') {
+		const ws = trim('' + wmask);
+		if (!match(ws, /^(0x[0-9a-fA-F]+|[0-9]+)$/))
+			return { ok: false, error: 'invalid worker_mask' };
+		push(parts, 'worker_mask=' + ws);
+	}
+	if (!length(parts))
+		return { ok: false, error: 'no scheduler parameter provided' };
+
+	const w = write_proc_cmd(SCHED_PROC, join(' ', parts) + '\n');
+	if (!w.ok)
+		return { ok: false, error: w.error, sched: read_proc_kv(SCHED_PROC) };
+
+	return { ok: true, sched: read_proc_kv(SCHED_PROC) };
+}
+
+function set_role_mask(req) {
+	const hart = valid_hart(req.args?.hart);
+	const raw = req.args?.role_mask;
+
+	if (hart == null)
+		return { ok: false, error: 'hart must be an integer between 0 and 7' };
+	const ms = trim('' + (raw ?? ''));
+	if (!match(ms, /^(0x[0-9a-fA-F]+|[0-9]+)$/))
+		return { ok: false, error: 'invalid role_mask' };
+
+	const w = write_proc_cmd(SCHED_PROC, sprintf('role_mask %d %s\n', hart, ms));
+	if (!w.ok)
+		return { ok: false, error: w.error, sched: read_proc_kv(SCHED_PROC) };
+
+	return { ok: true, hart: hart, role_mask: ms, sched: read_proc_kv(SCHED_PROC) };
+}
+
+function sched_ping(req) {
+	const prio = lc(trim('' + (req.args?.prio ?? 'rt'))) == 'bg' ? 'bg' : 'rt';
+	const w = write_proc_cmd(SCHED_PROC, 'ping_job ' + prio + '\n');
+	if (!w.ok)
+		return { ok: false, error: w.error, sched: read_proc_kv(SCHED_PROC) };
+
+	return { ok: true, prio: prio, sched: read_proc_kv(SCHED_PROC) };
+}
+
+function tcn_selftest() {
+	const w = write_proc_cmd(TCN_PROC, 'selftest\n');
+	if (!w.ok)
+		return { ok: false, error: w.error, tcn: read_proc_kv(TCN_PROC) };
+
+	return { ok: true, tcn: read_proc_kv(TCN_PROC) };
+}
+
+function tcn_reset() {
+	const w = write_proc_cmd(TCN_PROC, 'reset\n');
+	if (!w.ok)
+		return { ok: false, error: w.error, tcn: read_proc_kv(TCN_PROC) };
+
+	return { ok: true, tcn: read_proc_kv(TCN_PROC) };
+}
+
 return {
 	'luci.airoha-npu': {
 		overview: {
@@ -560,6 +678,24 @@ return {
 		},
 		dpiSelftest: {
 			call: dpi_selftest
+		},
+		setSched: {
+			args: { mode: '', bg_budget_us: 0, hot_thresh_x10: 0, worker_mask: '' },
+			call: set_sched
+		},
+		setRoleMask: {
+			args: { hart: 0, role_mask: '' },
+			call: set_role_mask
+		},
+		schedPing: {
+			args: { prio: 'rt' },
+			call: sched_ping
+		},
+		tcnSelftest: {
+			call: tcn_selftest
+		},
+		tcnReset: {
+			call: tcn_reset
 		}
 	}
 };

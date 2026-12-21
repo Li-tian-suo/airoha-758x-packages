@@ -1272,7 +1272,7 @@ return {
 				let snap = learn.build_discovery_snapshot(mem, flows, compiled, cfg, app_cat, null, now);
 				snap.learn_enabled = !!cfg.global.learn_enabled;
 				snap.tcn_enabled = !!(cfg.global.learn_enabled && cfg.global.learn_tcn_enabled);
-				snap.tcn_available = !!access(learn.TCN_BIN, 'x');
+				snap.tcn_available = !!(access('/proc/airoha_npu/tcn_infer', 'w') || access(learn.TCN_BIN, 'x'));
 				snap.tcn_factors = {};
 				snap.learn_ignore = cfg.global.learn_ignore || [];
 				_learn_fb_cache = { ts: now, data: snap };

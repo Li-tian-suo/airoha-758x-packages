@@ -157,9 +157,14 @@ int npu_uart_muted(void);
 extern struct npu_shared npu_sh;
 uint32_t npu_active_harts(void);
 void npu_rebind_hart_role(uint32_t hart, uint32_t role);
+void npu_rebind_hart_role_mask(uint32_t hart, uint32_t role_mask);
 void npu_hart_mark_busy(uint32_t hart_id);
 
 /* app_notify.c: MFUNC_NOTIFY handler reachable from every hart. */
 int npu_notify_handle(uint32_t hart_id, void *payload, uint16_t len);
+
+/* app_tcn.c: MFUNC_TCN pure-integer Q16/Q15 1D-TCN inference & SGD engine. */
+void npu_tcn_app_init(void);
+int  npu_tcn_handle_mbox(uint32_t hart_id, void *payload, uint16_t len);
 
 #endif /* NPU_INTERNAL_H */

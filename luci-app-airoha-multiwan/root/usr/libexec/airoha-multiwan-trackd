@@ -16,6 +16,7 @@ import * as autopilot from 'airoha.multiwan_autopilot';
 const APPLY_BIN = '/usr/libexec/airoha-multiwan-apply';
 const TRIGGER_PATH = topo.STATE_DIR + '/probe.trigger';
 const AP_RELOAD_PATH = topo.STATE_DIR + '/autopilot.reload';
+const NPU_TCN_INFER_PROC = '/proc/airoha_npu/tcn_infer';
 
 function ensure_dir(p) {
 	if (!access(p, 'r'))
@@ -122,7 +123,26 @@ function apply_nft_batch(cmds) {
 }
 
 function run_tcn_infer(stdin_txt, do_train) {
-	if (!stdin_txt || stdin_txt == '' || !access(learn.TCN_BIN, 'x'))
+	if (!stdin_txt || stdin_txt == '')
+		return null;
+
+	/* Fast path: zero-fork OpenNPU RV32 Q16 neural engine & async BG SGD */
+	if (access(NPU_TCN_INFER_PROC, 'w')) {
+		let payload = (do_train ? 'TRAIN=1\n' : '') + stdin_txt;
+		let w = writefile(NPU_TCN_INFER_PROC, payload);
+		if (w != null && w > 0) {
+			let raw = readfile(NPU_TCN_INFER_PROC);
+			if (raw && trim(raw) != '') {
+				try {
+					let obj = json(raw);
+					if (type(obj) == 'object' && obj.ok)
+						return obj;
+				} catch (e) {}
+			}
+		}
+	}
+
+	if (!access(learn.TCN_BIN, 'x'))
 		return null;
 	ensure_dir(topo.STATE_DIR);
 	let in_path = topo.STATE_DIR + '/tcn.in';
@@ -141,7 +161,12 @@ function run_tcn_infer(stdin_txt, do_train) {
 		return null;
 	try {
 		let obj = json(out);
-		return (type(obj) == 'object' && obj.ok) ? obj : null;
+		if (type(obj) == 'object' && obj.ok) {
+			if (!obj.engine)
+				obj.engine = 'cpu_fp32';
+			return obj;
+		}
+		return null;
 	} catch (e) {
 		return null;
 	}
@@ -498,8 +523,8 @@ while (true) {
 				if (length(lres.nft_cmds) > 0)
 					apply_nft_batch(lres.nft_cmds);
 
-				/* L3a: Pure-C11 1D-TCN congestion forecaster & idle-time L2-anchored SGD */
-				if (g.learn_tcn_enabled && access(learn.TCN_BIN, 'x')) {
+				/* L3a: Pure-C11 1D-TCN congestion forecaster (OpenNPU Q16 offload with CPU FP32 fallback) */
+				if (g.learn_tcn_enabled && (access(NPU_TCN_INFER_PROC, 'w') || access(learn.TCN_BIN, 'x'))) {
 					let online_seqs = {};
 					let base_ws = {};
 					for (let sid in keys(wan_tel)) {
@@ -553,7 +578,7 @@ while (true) {
 			let snap = learn.build_discovery_snapshot(learn_mem, dpi_flows, compiled, cfg, cached_catalog, last_tcn_info, now);
 			snap.learn_enabled = !!g.learn_enabled;
 			snap.tcn_enabled = !!(g.learn_enabled && g.learn_tcn_enabled);
-			snap.tcn_available = !!access(learn.TCN_BIN, 'x');
+			snap.tcn_available = !!(access(NPU_TCN_INFER_PROC, 'w') || access(learn.TCN_BIN, 'x'));
 			snap.tcn_factors = state_tcn_factors;
 			write_json_atomic(learn.LEARN_STATE_PATH, snap);
 

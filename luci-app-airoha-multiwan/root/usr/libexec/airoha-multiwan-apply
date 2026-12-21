@@ -1178,6 +1178,8 @@ if (cmd == 'evict_learned') {
 
 if (cmd == 'reset_tcn') {
 	let rc = 0;
+	if (access('/proc/airoha_npu/tcn', 'w'))
+		writefile('/proc/airoha_npu/tcn', 'reset\n');
 	if (access(learn.TCN_BIN, 'x'))
 		rc = system([learn.TCN_BIN, 'reset', '--state', learn.TCN_STATE_PATH]);
 	else if (access(learn.TCN_STATE_PATH, 'r'))

@@ -14,6 +14,7 @@
 #include "npu_internal.h"
 #include "npu_bridge.h"
 #include "npu_shared.h"
+#include "npu_sched.h"
 
 #if defined(SOC_AN7552)
 #define NPU_ACTIVE_HARTS 2u
@@ -111,7 +112,7 @@ static uint32_t npu_lowest_role_hart(uint32_t role)
     uint32_t h;
 
     for (h = 0; h < NPU_ACTIVE_HARTS; h++) {
-        if (npu_sh.role_id[h] == role)
+        if (npu_sched_hart_has_role(h, role))
             return h;
     }
     return NPU_HARTS_MAX;
@@ -161,6 +162,10 @@ static int npu_dispatch_mbox(uint32_t hart, uint32_t func, void *slot, uint16_t 
 
     if (func == AIROHA_MFUNC_NOTIFY)
         return npu_notify_handle(hart, slot, len);
+    if (func == AIROHA_MFUNC_SCHED)
+        return npu_sched_handle_mbox(hart, slot, len);
+    if (func == AIROHA_MFUNC_TCN)
+        return npu_tcn_handle_mbox(hart, slot, len);
     for (i = 0; i < g_hart_local[hart].app_count; i++) {
         const struct npu_hart_app *app = g_hart_local[hart].apps[i];
         int rc;
@@ -475,21 +480,31 @@ NPU_HOT static int npu_poll_packets(uint32_t hart)
         return (r0 || r1 || b1) ? 1 : 0;
     }
 #else
-    if (hart == npu_lowest_role_hart(NPU_ROLE_TUNNEL)) {
-        int r0 = npu_poll_hostadpt_ring(hart, 0u);
-        int b3 = npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_FRAG);
+    {
+        int did = 0;
 
-        return (r0 || b3) ? 1 : 0;
-    } else if (hart == npu_lowest_role_hart(NPU_ROLE_SQM_DL)) {
-        return npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_LAN_L4S);
-    } else if (hart == npu_lowest_role_hart(NPU_ROLE_SQM)) {
-        int b2 = npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_WAN_L4S);
-        int r1 = (npu_lowest_role_hart(NPU_ROLE_M2U) == NPU_HARTS_MAX) ?
-                 npu_poll_hostadpt_ring(hart, 1u) : 0;
-
-        return (b2 || r1) ? 1 : 0;
-    } else if (hart == npu_lowest_role_hart(NPU_ROLE_M2U)) {
-        return npu_poll_hostadpt_ring(hart, 1u);
+        if (hart == npu_lowest_role_hart(NPU_ROLE_TUNNEL)) {
+            if (npu_poll_hostadpt_ring(hart, 0u))
+                did = 1;
+            if (npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_FRAG))
+                did = 1;
+        }
+        if (hart == npu_lowest_role_hart(NPU_ROLE_SQM_DL)) {
+            if (npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_LAN_L4S))
+                did = 1;
+        }
+        if (hart == npu_lowest_role_hart(NPU_ROLE_SQM)) {
+            if (npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_WAN_L4S))
+                did = 1;
+            if (npu_lowest_role_hart(NPU_ROLE_M2U) == NPU_HARTS_MAX &&
+                npu_poll_hostadpt_ring(hart, 1u))
+                did = 1;
+        }
+        if (hart == npu_lowest_role_hart(NPU_ROLE_M2U)) {
+            if (npu_poll_hostadpt_ring(hart, 1u))
+                did = 1;
+        }
+        return did;
     }
 #endif
     return 0;
@@ -545,23 +560,63 @@ static int npu_app_matches_role(const struct npu_hart_app *app, uint32_t hart,
     }
 }
 
-void npu_rebind_hart_role(uint32_t hart, uint32_t role)
+static uint32_t npu_primary_role_from_mask(uint32_t role_mask)
+{
+    uint32_t r;
+
+    for (r = 1u; r <= NPU_ROLE_MAX; r++) {
+        if (role_mask & (1u << r))
+            return r;
+    }
+    return NPU_ROLE_IDLE;
+}
+
+static int npu_app_matches_mask(const struct npu_hart_app *app, uint32_t hart,
+                                uint32_t role_mask)
+{
+    uint32_t r;
+
+    for (r = 1u; r <= NPU_ROLE_MAX; r++) {
+        if ((role_mask & (1u << r)) == 0u)
+            continue;
+        if (npu_app_matches_role(app, hart, r))
+            return 1;
+    }
+    return 0;
+}
+
+void npu_rebind_hart_role_mask(uint32_t hart, uint32_t role_mask)
 {
     const struct npu_hart_app *const *p;
     uint32_t count = 0;
     uint32_t i;
+    uint32_t valid_bits = ((1u << (NPU_ROLE_MAX + 1u)) - 1u) & ~1u;
+    uint32_t primary_role;
 #if defined(SOC_AN7552)
     int boot_multi = 0;
 #endif
 
     if (hart >= NPU_ACTIVE_HARTS)
         return;
-    /* Idempotent SET_ROLE to the same active role preserves synced rules/state. */
-    if (g_hart_local[hart].booted && npu_sh.role_id[hart] == role)
+    role_mask &= valid_bits;
+    primary_role = npu_primary_role_from_mask(role_mask);
+
+    /* Idempotent rebind to the exact same role_mask preserves synced rules/state. */
+    if (g_hart_local[hart].booted && npu_sched_get_role_mask(hart) == role_mask &&
+        npu_sh.role_id[hart] == primary_role)
         return;
 #if defined(SOC_AN7552)
-    if (!g_hart_local[hart].booted && role == npu_default_role(hart))
+    if (!g_hart_local[hart].booted && primary_role == npu_default_role(hart)) {
         boot_multi = 1;
+        if (hart == 0u) {
+            role_mask = (1u << NPU_ROLE_SUPERVISOR) | (1u << NPU_ROLE_DBA);
+        } else {
+            role_mask = (1u << NPU_ROLE_TUNNEL) | (1u << NPU_ROLE_M2U) |
+                        (1u << NPU_ROLE_SQM) | (1u << NPU_ROLE_DPI) |
+                        (NPU_WIFI_PROFILE ? (1u << NPU_ROLE_WFO_RX) : 0u);
+        }
+        primary_role = npu_default_role(hart);
+    }
 #endif
     g_hart_local[hart].booted = 1u;
     for (p = __npu_apps_start; p < __npu_apps_end; p++) {
@@ -586,10 +641,10 @@ void npu_rebind_hart_role(uint32_t hart, uint32_t role)
                          (NPU_WIFI_PROFILE != 0u && f == AIROHA_MFUNC_WIFI));
             }
         } else {
-            match = npu_app_matches_role(app, hart, role);
+            match = npu_app_matches_mask(app, hart, role_mask);
         }
 #else
-        match = npu_app_matches_role(app, hart, role);
+        match = npu_app_matches_mask(app, hart, role_mask);
 #endif
         if (!match)
             continue;
@@ -599,7 +654,8 @@ void npu_rebind_hart_role(uint32_t hart, uint32_t role)
         }
         g_hart_local[hart].apps[count++] = app;
     }
-    npu_sh.role_id[hart] = role;
+    npu_sh.role_id[hart] = primary_role;
+    npu_sched_note_role_mask(hart, role_mask);
     g_hart_local[hart].app_count = (uint8_t)count;
     npu_sh.apps_count[hart] = count;
     npu_fence_rw_rw();
@@ -614,6 +670,14 @@ void npu_rebind_hart_role(uint32_t hart, uint32_t role)
                            hart, app->name ? app->name : "?", rc);
         }
     }
+}
+
+void npu_rebind_hart_role(uint32_t hart, uint32_t role)
+{
+    uint32_t mask = (role != NPU_ROLE_IDLE && role <= NPU_ROLE_MAX) ?
+                    (1u << role) : 0u;
+
+    npu_rebind_hart_role_mask(hart, mask);
 }
 
 void npu_hart_main(uint32_t hart)
@@ -638,6 +702,8 @@ void npu_hart_main(uint32_t hart)
         npu_sh.wifi_profile = NPU_WIFI_PROFILE;
         npu_printf("[OpenNPU] %s/%s harts=%u chip_id=0x%08x variant=0x%08x\n",
                    "SOC", NPU_WIFI_NAME, NPU_ACTIVE_HARTS, cid, var);
+        npu_sched_init(NPU_ACTIVE_HARTS);
+        npu_tcn_app_init();
     }
 
     npu_rebind_hart_role(hart, npu_default_role(hart));
@@ -681,10 +747,17 @@ void npu_hart_main(uint32_t hart)
             if (hart == 0u) {
                 t0 = npu_rdmcycle();
                 did_work = npu_notify_drain();
+                npu_sched_pump_spill();
                 t1 = npu_rdmcycle();
                 if (did_work)
                     busy_cyc += (t1 - t0);
             }
+
+            t0 = npu_rdmcycle();
+            did_work = npu_sched_poll_hart(hart);
+            t1 = npu_rdmcycle();
+            if (did_work)
+                busy_cyc += (t1 - t0);
 
             for (i = 0; i < hl->app_count; i++) {
                 const struct npu_hart_app *app = hl->apps[i];

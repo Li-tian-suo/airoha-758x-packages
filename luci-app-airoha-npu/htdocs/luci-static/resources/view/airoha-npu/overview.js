@@ -41,6 +41,30 @@ var callDpiSelftest = rpc.declare({
 	params: []
 });
 
+var callSetSched = rpc.declare({
+	object: 'luci.airoha-npu',
+	method: 'setSched',
+	params: ['mode', 'bg_budget_us', 'hot_thresh_x10', 'worker_mask']
+});
+
+var callSchedPing = rpc.declare({
+	object: 'luci.airoha-npu',
+	method: 'schedPing',
+	params: ['prio']
+});
+
+var callTcnSelftest = rpc.declare({
+	object: 'luci.airoha-npu',
+	method: 'tcnSelftest',
+	params: []
+});
+
+var callTcnReset = rpc.declare({
+	object: 'luci.airoha-npu',
+	method: 'tcnReset',
+	params: []
+});
+
 var ROLE_LABELS = [
 	_('Off'),
 	_('Supervisor'),
@@ -209,6 +233,31 @@ function formatDpiOffloadDetail(data) {
 	return parts.join(' · ');
 }
 
+function parseMaskInt(v) {
+	if (isNum(v))
+		return Math.max(0, Math.floor(v));
+	if (typeof v === 'string') {
+		var s = v.trim();
+		if (/^0x[0-9a-f]+$/i.test(s))
+			return parseInt(s, 16);
+		if (/^\d+$/.test(s))
+			return parseInt(s, 10);
+	}
+	return 0;
+}
+
+function formatRoleMask(mask) {
+	var m = parseMaskInt(mask);
+	if (!m)
+		return _('Off');
+	var names = [];
+	for (var r = 1; r < ROLE_LABELS.length; r++) {
+		if (m & (1 << r))
+			names.push(ROLE_LABELS[r]);
+	}
+	return names.length ? names.join(' + ') : ('0x' + m.toString(16));
+}
+
 return view.extend({
 	render: function () {
 		ahui.loadCss();
@@ -225,8 +274,12 @@ return view.extend({
 		var lastMagic = null;
 		var lastAppStats = [];
 		var lastDpiOffload = null;
+		var lastSched = null;
+		var lastTcn = null;
 		var selftestBusy = false;
 		var selftestOutcome = null;
+		var schedBusy = false;
+		var tcnBusy = false;
 
 		var headerSlot = E('div', {});
 		var alertSlot = E('div', { 'class': 'ah-stack' });
@@ -235,6 +288,8 @@ return view.extend({
 		var kpiSlot = E('div', {});
 		var featSlot = E('div', {});
 		var grid = E('div', { 'class': 'ah-grid ah-grid-4' });
+		var schedSlot = E('div', {});
+		var tcnSlot = E('div', {});
 		var appStatsSlot = E('div', {});
 		var diagSlot = E('div', {});
 
@@ -757,6 +812,355 @@ return view.extend({
 			});
 		}
 
+		function renderScheduler(sched, list) {
+			if (!sched || typeof sched !== 'object' || Number(sched.online) !== 1) {
+				dom.content(schedSlot, ahui.card(_('Cooperative Multi-Task Scheduler & Work-Stealing Pool'), [
+					E('div', { 'class': 'ah-empty' }, _('OpenNPU scheduler interface unavailable (/proc/airoha_npu/sched).'))
+				], {
+					compact: true,
+					icon: 'layers',
+					subtitle: _('Dynamic load-aware RT/BG job dispatch and multi-role co-hosting across RV32 harts')
+				}));
+				return;
+			}
+
+			var isAuto = String(sched.mode || '') === 'auto' || Number(sched.mode_id) === 1;
+			var wmask = parseMaskInt(sched.worker_mask);
+			var amask = parseMaskInt(sched.active_workers);
+			var hotThresh = isNum(sched.hot_thresh_x10) ? sched.hot_thresh_x10 : 650;
+			var bgBudget = isNum(sched.bg_budget_us) ? sched.bg_budget_us : 500;
+
+			var modeSwitch = ahui.toggleSwitch(isAuto, function (nextAuto) {
+				if (schedBusy) return;
+				schedBusy = true;
+				showGlobalMsg(_('Updating OpenNPU scheduler policy...'), '');
+				callSafe(function () {
+					return callSetSched(nextAuto ? 'auto' : 'pinned', bgBudget, hotThresh, '');
+				}).then(function (r) {
+					schedBusy = false;
+					if (r && r.ok) {
+						showGlobalMsg(nextAuto ? _('Auto Work-Stealing Pool enabled') : _('Scheduler pinned to Hart 0'), 'ok');
+						if (r.sched) lastSched = r.sched;
+					} else {
+						showGlobalMsg((r && r.error) || _('Scheduler update failed'), 'err');
+					}
+					refresh();
+				});
+			}, { disabled: schedBusy });
+
+			function doPing(prio) {
+				if (schedBusy) return;
+				schedBusy = true;
+				showGlobalMsg(_('Dispatching test %s job to OpenNPU work pool...').format(prio.toUpperCase()), '');
+				callSafe(function () { return callSchedPing(prio); }).then(function (r) {
+					schedBusy = false;
+					if (r && r.ok && r.sched) {
+						lastSched = r.sched;
+						showGlobalMsg(_('Dispatched %s job -> Hart %s (%s µs)').format(
+							String(r.sched.last_ping_prio || prio).toUpperCase(),
+							String(r.sched.last_ping_hart != null ? r.sched.last_ping_hart : '-'),
+							String(r.sched.last_ping_us != null ? r.sched.last_ping_us : 0)
+						), 'ok');
+					} else {
+						showGlobalMsg((r && r.error) || _('Job dispatch failed'), 'err');
+					}
+					refresh();
+				});
+			}
+
+			var pingDetail = Number(sched.last_ping_ran) === 1
+				? ahui.pill(_('Last Ping: %s · Hart %s · %s µs').format(
+					String(sched.last_ping_prio || 'rt').toUpperCase(),
+					String(sched.last_ping_hart != null ? sched.last_ping_hart : '-'),
+					String(sched.last_ping_us != null ? sched.last_ping_us : 0)
+				), 'ok')
+				: ahui.pill(_('No ping job yet'), '');
+
+			var budgetSel = E('select', { style: 'width:auto;min-width:96px' }, [
+				E('option', { value: '200', selected: bgBudget === 200 ? 'selected' : null }, '200 µs'),
+				E('option', { value: '500', selected: bgBudget === 500 ? 'selected' : null }, '500 µs'),
+				E('option', { value: '1000', selected: bgBudget === 1000 ? 'selected' : null }, '1000 µs'),
+				E('option', { value: '2000', selected: bgBudget === 2000 ? 'selected' : null }, '2000 µs')
+			]);
+			if ([200, 500, 1000, 2000].indexOf(bgBudget) < 0)
+				budgetSel.appendChild(E('option', { value: String(bgBudget), selected: 'selected' }, bgBudget + ' µs'));
+
+			var hotSel = E('select', { style: 'width:auto;min-width:86px' }, [
+				E('option', { value: '500', selected: hotThresh === 500 ? 'selected' : null }, '50%'),
+				E('option', { value: '650', selected: hotThresh === 650 ? 'selected' : null }, '65%'),
+				E('option', { value: '750', selected: hotThresh === 750 ? 'selected' : null }, '75%'),
+				E('option', { value: '850', selected: hotThresh === 850 ? 'selected' : null }, '85%')
+			]);
+			if ([500, 650, 750, 850].indexOf(hotThresh) < 0)
+				hotSel.appendChild(E('option', { value: String(hotThresh), selected: 'selected' }, (hotThresh / 10).toFixed(0) + '%'));
+
+			var applyTuneBtn = ahui.button(_('Apply'), {
+				small: true,
+				kind: 'primary',
+				disabled: schedBusy,
+				onClick: function () {
+					if (schedBusy) return;
+					schedBusy = true;
+					callSafe(function () {
+						return callSetSched(isAuto ? 'auto' : 'pinned', parseInt(budgetSel.value, 10), parseInt(hotSel.value, 10), '');
+					}).then(function (r) {
+						schedBusy = false;
+						if (r && r.ok)
+							showGlobalMsg(_('Scheduler tuning applied'), 'ok');
+						else
+							showGlobalMsg((r && r.error) || _('Scheduler update failed'), 'err');
+						refresh();
+					});
+				}
+			});
+
+			var hartCount = list.length || 8;
+			var rows = [];
+			for (var h = 0; h < hartCount; h++) {
+				var rmask = sched['hart' + h + '_role_mask'];
+				var hjobs = sched['hart' + h + '_jobs'];
+				var hslices = sched['hart' + h + '_bg_slices'];
+				var hbusy = sched['hart' + h + '_busy_x10'];
+				var eligible = (wmask & (1 << h)) !== 0 && (amask & (1 << h)) !== 0;
+				var statePill;
+				if (h === 0)
+					statePill = ahui.pill(_('Dispatcher'), 'accent');
+				else if (!isAuto)
+					statePill = ahui.pill(_('Pinned'), '');
+				else if (!eligible)
+					statePill = ahui.pill(_('Excluded'), '');
+				else if (isNum(hbusy) && hbusy >= hotThresh)
+					statePill = ahui.pill(_('Hot Skipped'), 'warn');
+				else
+					statePill = ahui.pill(_('Pool Ready'), 'ok');
+
+				rows.push([
+					'Hart ' + h,
+					E('span', { 'class': 'ah-mono', style: 'font-size:11.5px;color:var(--ah-text-2)' }, formatRoleMask(rmask)),
+					isNum(hbusy) ? ((hbusy / 10).toFixed(1) + '%') : '-',
+					fmtCount(hjobs),
+					fmtCount(hslices),
+					statePill
+				]);
+			}
+
+			var ctrlBar = E('div', {
+				'class': 'ah-between',
+				style: 'flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:8px;background:var(--ah-elevated)'
+			}, [
+				E('div', { 'class': 'ah-row', style: 'gap:10px;flex-wrap:wrap' }, [
+					E('span', { style: 'font-size:12.5px;font-weight:600;color:var(--ah-text)' }, _('Auto Work-Stealing Pool')),
+					modeSwitch,
+					ahui.pill(isAuto ? _('AUTO') : _('PINNED'), isAuto ? 'ok' : 'warn'),
+					pingDetail
+				]),
+				E('div', { 'class': 'ah-row', style: 'gap:8px;flex-wrap:wrap' }, [
+					E('span', { style: 'font-size:11.5px;color:var(--ah-text-3)' }, _('BG Slice')),
+					budgetSel,
+					E('span', { style: 'font-size:11.5px;color:var(--ah-text-3)' }, _('Hot Cutoff')),
+					hotSel,
+					applyTuneBtn,
+					ahui.button(_('Ping RT Job'), { small: true, icon: 'activity', disabled: schedBusy, onClick: function () { doPing('rt'); } }),
+					ahui.button(_('Ping BG Job'), { small: true, disabled: schedBusy, onClick: function () { doPing('bg'); } })
+				])
+			]);
+
+			var summaryStrip = ahui.kpiGrid([
+				ahui.kpiCard({
+					label: _('Pooled Jobs Done'),
+					value: fmtCount(sched.jobs_completed),
+					icon: 'activity',
+					sub: _('RT %s · Enqueued %s').format(fmtCount(sched.rt_jobs), fmtCount(sched.jobs_enqueued))
+				}),
+				ahui.kpiCard({
+					label: _('Work-Stealing Offloads'),
+					value: fmtCount(sched.jobs_stolen),
+					icon: 'layers',
+					sub: _('Last Worker: Hart %s').format(sched.last_worker_hart != null ? String(sched.last_worker_hart) : '-')
+				}),
+				ahui.kpiCard({
+					label: _('BG Time-Slices'),
+					value: fmtCount(sched.bg_slices),
+					icon: 'cpu',
+					sub: _('Budget %s µs · Pending %s').format(String(bgBudget), fmtCount(sched.bg_pending))
+				}),
+				ahui.kpiCard({
+					label: _('Hot Hart Cutoff'),
+					value: (hotThresh / 10).toFixed(0) + '%',
+					icon: 'sliders',
+					sub: _('Workers %s / Active %s').format(String(sched.worker_mask || '-'), String(sched.active_workers || '-'))
+				})
+			], 4);
+
+			dom.content(schedSlot, ahui.card(_('Cooperative Multi-Task Scheduler & Work-Stealing Pool'), [
+				ctrlBar,
+				summaryStrip,
+				ahui.table([
+					{ label: _('Hart'), mono: true },
+					{ label: _('Co-Hosted Roles') },
+					{ label: _('Core Load'), numeric: true },
+					{ label: _('Pooled Jobs'), numeric: true },
+					{ label: _('BG Slices'), numeric: true },
+					{ label: _('Pool Status') }
+				], rows, { emptyText: _('No scheduler telemetry available.') })
+			], {
+				compact: true,
+				icon: 'layers',
+				subtitle: _('Lock-free SPSC RT/BG work queues in Main SRAM; automatically avoids overloaded harts')
+			}));
+		}
+
+		function renderTcnEngine(tcn) {
+			if (!tcn || typeof tcn !== 'object' || Number(tcn.enabled) !== 1) {
+				dom.content(tcnSlot, ahui.card(_('OpenNPU Q16 1D-TCN Neural Engine'), [
+					E('div', { 'class': 'ah-empty' }, _('OpenNPU 1D-TCN engine interface unavailable (/proc/airoha_npu/tcn).'))
+				], {
+					compact: true,
+					icon: 'cpu',
+					subtitle: _('Zero-FPU Q16/Q15 Multi-WAN congestion forecaster & background online SGD fine-tuning')
+				}));
+				return;
+			}
+
+			var tripped = Number(tcn.breaker_tripped) === 1;
+			var maeVal = isNum(tcn.rolling_mae_milli) ? (tcn.rolling_mae_milli / 1000).toFixed(3) : '0.000';
+
+			var stBadge, stDetail;
+			if (tcnBusy) {
+				stBadge = ahui.pill(_('Running'), 'warn');
+				stDetail = _('Running OpenNPU Q16 1D-TCN self-test...');
+			} else if (Number(tcn.selftest_ran) === 1) {
+				var ok = Number(tcn.selftest_passed) === 1;
+				stBadge = ahui.pill(ok ? _('PASS') : _('FAIL'), ok ? 'ok' : 'err');
+				var idleR = isNum(tcn.selftest_idle_risk_milli) ? (tcn.selftest_idle_risk_milli / 1000).toFixed(3) : '-';
+				var congR = isNum(tcn.selftest_cong_risk_milli) ? (tcn.selftest_cong_risk_milli / 1000).toFixed(3) : '-';
+				stDetail = _('Idle Risk %s vs Congested %s · Infer Hart %s (%s µs) · BG Train Hart %s (+%s SGD)').format(
+					idleR, congR,
+					String(tcn.selftest_exec_hart != null ? tcn.selftest_exec_hart : '-'),
+					String(tcn.selftest_infer_us != null ? tcn.selftest_infer_us : 0),
+					String(tcn.selftest_train_hart != null ? tcn.selftest_train_hart : '-'),
+					String(tcn.selftest_train_delta != null ? tcn.selftest_train_delta : 0)
+				);
+			} else {
+				stBadge = ahui.pill(_('Not Run'), '');
+				stDetail = _('Click Run 1D-TCN Self-Test to verify Q16 inference & BG SGD on idle worker harts.');
+			}
+
+			var runTcnTestBtn = ahui.button(tcnBusy ? _('Running') : _('Run 1D-TCN Self-Test'), {
+				small: true,
+				kind: 'primary',
+				icon: 'activity',
+				disabled: tcnBusy,
+				onClick: function () {
+					if (tcnBusy) return;
+					tcnBusy = true;
+					renderTcnEngine(lastTcn);
+					callSafe(callTcnSelftest).then(function (r) {
+						tcnBusy = false;
+						if (r && r.ok && r.tcn) {
+							lastTcn = r.tcn;
+							showGlobalMsg(Number(r.tcn.selftest_passed) === 1
+								? _('OpenNPU 1D-TCN self-test passed')
+								: _('OpenNPU 1D-TCN self-test failed'),
+								Number(r.tcn.selftest_passed) === 1 ? 'ok' : 'err');
+						} else {
+							showGlobalMsg((r && r.error) || _('OpenNPU 1D-TCN self-test failed'), 'err');
+						}
+						refresh();
+					});
+				}
+			});
+
+			var resetTcnBtn = ahui.button(_('Reset Weights'), {
+				small: true,
+				disabled: tcnBusy,
+				onClick: function () {
+					confirmModal(
+						_('Reset 1D-TCN Weights'),
+						_('Restore the 362 pretrained Q16 base weights and clear the 512-sample SRAM training ring?'),
+						_('Reset'),
+						'danger',
+						function () {
+							tcnBusy = true;
+							callSafe(callTcnReset).then(function (r) {
+								tcnBusy = false;
+								if (r && r.ok)
+									showGlobalMsg(_('1D-TCN weights restored to pretrained baseline'), 'ok');
+								else
+									showGlobalMsg((r && r.error) || _('1D-TCN reset failed'), 'err');
+								refresh();
+							});
+						}
+					);
+				}
+			});
+
+			var tcnBar = E('div', {
+				'class': 'ah-between',
+				style: 'flex-wrap:wrap;gap:10px;padding:10px 12px;border-radius:8px;background:var(--ah-elevated)'
+			}, [
+				E('div', { style: 'min-width:0;flex:1 1 260px;display:flex;flex-direction:column;gap:4px' }, [
+					E('div', { 'class': 'ah-row', style: 'gap:8px;flex-wrap:wrap' }, [
+						ahui.pill(_('RV32 Q16 Active'), 'ok'),
+						ahui.pill((tcn.params || 362) + ' params · 1.4 KB', 'accent'),
+						tripped
+							? ahui.pill(_('CBF Fallback'), 'warn')
+							: ahui.pill(_('CBF Shield Active'), 'ok'),
+						stBadge
+					]),
+					E('span', { 'class': 'ah-mono', style: 'font-size:11.5px;color:var(--ah-text-2);overflow-wrap:anywhere' }, stDetail)
+				]),
+				E('div', { 'class': 'ah-row', style: 'gap:8px' }, [runTcnTestBtn, resetTcnBtn])
+			]);
+
+			var tcnKpis = ahui.kpiGrid([
+				ahui.kpiCard({
+					label: _('NPU Inferences'),
+					value: fmtCount(tcn.inferences),
+					icon: 'activity',
+					sub: _('Last: Hart %s · %s µs').format(
+						String(tcn.last_exec_hart != null ? tcn.last_exec_hart : '-'),
+						String(tcn.last_infer_us != null ? tcn.last_infer_us : 0)
+					)
+				}),
+				ahui.kpiCard({
+					label: _('BG Online SGD Steps'),
+					value: fmtCount(tcn.train_steps),
+					icon: 'cpu',
+					sub: _('Batches %s · Last Hart %s (%s µs)').format(
+						fmtCount(tcn.train_batches),
+						String(tcn.last_train_hart != null ? tcn.last_train_hart : '-'),
+						String(tcn.last_train_slice_us != null ? tcn.last_train_slice_us : 0)
+					)
+				}),
+				ahui.kpiCard({
+					label: _('SRAM Sample Ring'),
+					value: fmtCount(tcn.ring_count),
+					unit: '/ ' + String(tcn.ring_cap || 512),
+					icon: 'server',
+					sub: _('Weight Bank %s · Pending %s').format(
+						String(tcn.active_w_bank != null ? tcn.active_w_bank : 0),
+						fmtCount(tcn.pending_train_steps)
+					)
+				}),
+				ahui.kpiCard({
+					label: _('Rolling MAE'),
+					value: maeVal,
+					icon: 'sliders',
+					sub: _('Observations %s · Trip > 0.280').format(fmtCount(tcn.mae_count))
+				})
+			], 4);
+
+			dom.content(tcnSlot, ahui.card(_('OpenNPU Q16 1D-TCN Neural Engine'), [
+				tcnBar,
+				tcnKpis
+			], {
+				compact: true,
+				icon: 'cpu',
+				subtitle: _('Zero-fork Multi-WAN congestion forecasting & background double-buffered SGD on idle RV32 harts')
+			}));
+		}
+
 		function runDpiSelftest() {
 			if (selftestBusy) return;
 			selftestBusy = true;
@@ -925,6 +1329,8 @@ return view.extend({
 				dom.content(kpiSlot, '');
 				dom.content(featSlot, '');
 				dom.content(grid, '');
+				dom.content(schedSlot, '');
+				dom.content(tcnSlot, '');
 				dom.content(appStatsSlot, '');
 				dom.content(diagSlot, '');
 				return;
@@ -936,6 +1342,8 @@ return view.extend({
 			lastMagic = isNum(res.ready_magic) ? res.ready_magic : null;
 			lastAppStats = Array.isArray(res.app_stats) ? res.app_stats : [];
 			lastDpiOffload = (res.dpi_offload && typeof res.dpi_offload === 'object') ? res.dpi_offload : null;
+			lastSched = (res.sched && typeof res.sched === 'object') ? res.sched : null;
+			lastTcn = (res.tcn && typeof res.tcn === 'object') ? res.tcn : null;
 			var magicOk = isNum(lastMagic) && lastMagic === READY_MAGIC;
 
 			var list = (res.harts && res.harts.ok && Array.isArray(res.harts.data)) ? res.harts.data : [];
@@ -1017,6 +1425,8 @@ return view.extend({
 			], 4));
 
 			renderFeatureStrip(list);
+			renderScheduler(lastSched, list);
+			renderTcnEngine(lastTcn);
 			renderAppStats(lastAppStats, lastDpiOffload);
 			renderDiagnostics(res, list);
 
@@ -1060,6 +1470,8 @@ return view.extend({
 			kpiSlot,
 			featSlot,
 			grid,
+			schedSlot,
+			tcnSlot,
 			appStatsSlot,
 			diagSlot
 		]);

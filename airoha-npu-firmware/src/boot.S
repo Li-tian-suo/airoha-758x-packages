@@ -57,6 +57,15 @@ _npu_boot_entry:
     addi    t0, t0, 64
     j       .Lbss_flush_loop
 .Lbss_flush_done:
+    /* Clear uncached on-chip Main SRAM work pool (.npu_sram_work) before waking slaves. */
+    la      t1, __sram_work_start
+    la      t2, __sram_work_end
+.Lsram_work_loop:
+    bgeu    t1, t2, .Lsram_work_done
+    sw      zero, 0(t1)
+    addi    t1, t1, 4
+    j       .Lsram_work_loop
+.Lsram_work_done:
     fence   rw, rw
     li      t3, NPU_BOOT_MAGIC
     li      t0, NPU_SHMEM_BOOT_SYNC

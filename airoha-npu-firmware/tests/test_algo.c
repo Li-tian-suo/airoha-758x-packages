@@ -15,6 +15,8 @@
 #include "algo_wfo.h"
 #include "algo_dpi.h"
 #include "algo_tr471.h"
+#include "algo_tcn.h"
+#include "npu_sched.h"
 #include "npu_bridge.h"
 #include "npu_shared.h"
 #include "npu_app.h"
@@ -984,6 +986,146 @@ static void test_silicon_align_dualpi2_tr471(void)
     }
 }
 
+static void test_sched_and_tcn(void)
+{
+    /* 1. Scheduler worker selection under realistic AN7581 asymmetric load. */
+    {
+        uint32_t busy[8] = { 0u, 0u, 0u, 837u, 2u, 796u, 0u, 214u };
+        struct npu_sched_select_in in;
+        uint32_t rr = 1u;
+        uint32_t seen_mask = 0u;
+        uint32_t i;
+
+        memset(&in, 0, sizeof(in));
+        in.mode = AIROHA_NPU_SCHED_MODE_AUTO;
+        in.active_harts = 8u;
+        in.worker_mask = 0xFFu;
+        in.online_mask = 0xFFu;
+        in.hot_thresh_x10 = 650u;
+        in.exclude_hart = AIROHA_NPU_MAX_HARTS;
+        in.busy_pct_x10 = busy;
+
+        for (i = 0u; i < 8u; i++) {
+            uint32_t h;
+
+            in.rr_cursor = rr;
+            h = npu_sched_select_worker(&in, &rr);
+            CHECK(h != 0u && h != 3u && h != 5u && h != 7u);
+            seen_mask |= (1u << h);
+        }
+        /* All four near-idle slave harts (1, 2, 4, 6) share pooled jobs. */
+        CHECK(seen_mask == ((1u << 1) | (1u << 2) | (1u << 4) | (1u << 6)));
+
+        /* Migration excludes the hot/spilling hart. */
+        in.rr_cursor = 1u;
+        in.exclude_hart = 1u;
+        CHECK(npu_sched_select_worker(&in, &rr) == 2u);
+
+        /* Offline harts are skipped cleanly. */
+        in.exclude_hart = AIROHA_NPU_MAX_HARTS;
+        in.online_mask = (1u << 0) | (1u << 3) | (1u << 5) | (1u << 7);
+        in.rr_cursor = 1u;
+        CHECK(npu_sched_select_worker(&in, &rr) == 7u);
+
+        /* All slaves hot -> falls back to cool Hart 0. */
+        busy[7] = 700u;
+        CHECK(npu_sched_select_worker(&in, &rr) == 0u);
+
+        /* PINNED mode always stays on Hart 0. */
+        in.mode = AIROHA_NPU_SCHED_MODE_PINNED;
+        in.online_mask = 0xFFu;
+        CHECK(npu_sched_select_worker(&in, &rr) == 0u);
+    }
+
+    /* 2. Q16/Q15 sigmoid LUT monotonicity and symmetry. */
+    {
+        uint16_t s_neg = npu_tcn_sigmoid_q16_to_q15(-2 * NPU_TCN_Q16_ONE);
+        uint16_t s_zero = npu_tcn_sigmoid_q16_to_q15(0);
+        uint16_t s_pos = npu_tcn_sigmoid_q16_to_q15(2 * NPU_TCN_Q16_ONE);
+
+        CHECK(s_zero == 16384u);
+        CHECK(s_neg < s_zero && s_zero < s_pos);
+        CHECK(s_neg + s_pos >= 32767u && s_neg + s_pos <= 32769u);
+        CHECK(npu_tcn_sigmoid_q16_to_q15(-12 * NPU_TCN_Q16_ONE) <= 20u);
+        CHECK(npu_tcn_sigmoid_q16_to_q15(12 * NPU_TCN_Q16_ONE) >= 32748u);
+    }
+
+    /* 3. Pure-integer Q16 1D-TCN inference, SGD convergence, and CBF breaker. */
+    {
+        static struct npu_tcn_engine eng;
+        uint16_t idle_x[NPU_TCN_SEQ_LEN][NPU_TCN_IN_CH];
+        uint16_t cong_x[NPU_TCN_SEQ_LEN][NPU_TCN_IN_CH];
+        uint16_t short_in[3][NPU_TCN_IN_CH];
+        uint16_t padded[NPU_TCN_SEQ_LEN][NPU_TCN_IN_CH];
+        struct npu_tcn_pred_q16 p_idle, p_cong, p_brk;
+        struct npu_tcn_sample_q15 smp;
+        struct npu_tcn_cache_q16 c0, c1;
+        int32_t err_before, err_after;
+        uint32_t i;
+
+        npu_tcn_engine_init(&eng);
+        CHECK(npu_tcn_weights_valid(&eng.w[0]) == 1);
+
+        npu_tcn_build_selftest_inputs(idle_x, cong_x);
+        npu_tcn_predict_cbf(&eng.w[0], 0u, idle_x, 10u, &eng.infer_cache, &p_idle);
+        npu_tcn_predict_cbf(&eng.w[0], 0u, cong_x, 10u, &eng.infer_cache, &p_cong);
+
+        /* Pretrained Q16 model matches FP32 selftest thresholds cleanly. */
+        CHECK(p_idle.risk_q15 < 8192u);   /* < 0.25 */
+        CHECK(p_cong.risk_q15 > 24576u);  /* > 0.75 */
+        CHECK(p_idle.factor_q16 > p_cong.factor_q16);
+        CHECK(p_idle.eff_weight > p_cong.eff_weight);
+        CHECK(p_idle.factor_q16 >= NPU_TCN_CBF_MIN_Q16 && p_idle.factor_q16 <= NPU_TCN_CBF_MAX_Q16);
+        CHECK(p_cong.factor_q16 >= NPU_TCN_CBF_MIN_Q16 && p_cong.factor_q16 <= NPU_TCN_CBF_MAX_Q16);
+        CHECK(p_idle.formula_fallback == 0u && p_cong.formula_fallback == 0u);
+
+        /* Left-padding check for short (< 16) sequences. */
+        memset(short_in, 0, sizeof(short_in));
+        short_in[0][0] = 4096u;
+        short_in[1][0] = 8192u;
+        short_in[2][0] = 16384u;
+        npu_tcn_pad_sequence(short_in, 3u, padded);
+        CHECK(padded[0][0] == 4096u && padded[13][0] == 4096u);
+        CHECK(padded[14][0] == 8192u && padded[15][0] == 16384u);
+
+        /* Online Q16 SGD reduces error on a shifted target while staying bounded. */
+        memcpy(smp.x_q15, idle_x, sizeof(smp.x_q15));
+        smp.y_q15[0] = 26214u; /* 0.80 */
+        smp.y_q15[1] = 6554u;  /* 0.20 */
+        npu_tcn_forward_q16(&eng.w[1], smp.x_q15, &c0);
+        err_before = (int32_t)smp.y_q15[0] - (int32_t)c0.y_q15[0];
+        if (err_before < 0) err_before = -err_before;
+        for (i = 0u; i < 60u; i++) {
+            npu_tcn_sgd_step_q16(&eng.w[1], &smp,
+                                 NPU_TCN_DEFAULT_LR_Q16 * 4,
+                                 NPU_TCN_DEFAULT_L2_Q16,
+                                 &eng.train_scratch);
+        }
+        CHECK(npu_tcn_weights_valid(&eng.w[1]) == 1);
+        npu_tcn_forward_q16(&eng.w[1], smp.x_q15, &c1);
+        err_after = (int32_t)smp.y_q15[0] - (int32_t)c1.y_q15[0];
+        if (err_after < 0) err_after = -err_after;
+        CHECK(err_after < err_before);
+
+        /* CBF Layer 3 MAE circuit breaker trips on sustained drift & recovers. */
+        for (i = 0u; i < 25u; i++)
+            npu_tcn_observe_q15(&eng, idle_x, 32768u, 0u, 1);
+        CHECK(eng.ring_count == 25u);
+        CHECK(eng.breaker_tripped == 1u);
+
+        /* Fallback formula when tripped: 1.0 - 0.5*drtt - 0.5*loss. */
+        npu_tcn_predict_cbf(&eng.w[0], eng.breaker_tripped, cong_x, 10u,
+                            &eng.infer_cache, &p_brk);
+        CHECK(p_brk.formula_fallback == 1u && p_brk.breaker_tripped == 1u);
+        CHECK(p_brk.factor_q16 >= NPU_TCN_CBF_MIN_Q16 && p_brk.factor_q16 <= NPU_TCN_CBF_MAX_Q16);
+
+        /* Feed matching labels so rolling MAE cools below recovery threshold. */
+        for (i = 0u; i < 30u; i++)
+            npu_tcn_observe_q15(&eng, idle_x, p_idle.risk_q15, p_idle.stability_q15, 1);
+        CHECK(eng.breaker_tripped == 0u);
+    }
+}
+
 int main(void)
 {
     test_vxlan();
@@ -999,6 +1141,7 @@ int main(void)
     test_dispatch_an7552();
     test_dpi();
     test_silicon_align_dualpi2_tr471();
+    test_sched_and_tcn();
     printf("test_algo: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

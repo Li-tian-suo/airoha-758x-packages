@@ -1063,6 +1063,11 @@ return view.extend({
 				E('div', { 'class': 'mw-sec-title' }, [
 					E('span', {}, _('1D-TCN Dilated Causal Convolution Path & CBF Safety Shield')),
 					E('div', { 'class': 'mw-actions' }, [
+						tcn && tcn.engine === 'opennpu_q16'
+							? mw.badge(_('OpenNPU RV32 Q16 · Hart %s · %s µs').format(
+								String(tcn.exec_hart != null ? tcn.exec_hart : 0),
+								String(tcn.infer_us != null ? tcn.infer_us : 0)), 'good')
+							: (tcn ? mw.badge(_('CPU FP32'), 'info') : ''),
 						mw.badge((tcn && tcn.params ? tcn.params : 362) + ' params · 1.4 KB', 'info'),
 						tcn && tcn.breaker_tripped
 							? mw.badge(_('Circuit Breaker Fallback'), 'warn')

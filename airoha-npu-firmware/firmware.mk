@@ -17,10 +17,10 @@ SIZE    := $(CROSS_COMPILE)size
 
 BUILD_DIR := build/$(SOC)_$(WIFI)
 SRC_S := src/boot.S
-SRC_C := src/npu_util.c src/npu_core.c src/app_notify.c src/app_dba.c \
+SRC_C := src/npu_util.c src/npu_core.c src/npu_sched.c src/app_notify.c src/app_dba.c \
          src/app_tunnel.c src/app_m2u.c src/app_sqm.c src/app_dpi.c \
-         src/app_tr471.c src/algo_tunnel.c src/algo_sqm.c src/algo_dba.c \
-         src/algo_m2u.c src/algo_dpi.c src/algo_tr471.c
+         src/app_tr471.c src/app_tcn.c src/algo_tunnel.c src/algo_sqm.c src/algo_dba.c \
+         src/algo_m2u.c src/algo_dpi.c src/algo_tr471.c src/algo_tcn.c
 INCLUDES := -Iinclude -I../airoha-soc-specs/include
 
 ifeq ($(WIFI),NOWIFI)
@@ -50,7 +50,7 @@ $(BUILD_DIR)/npu_rv32.elf: $(SRC_C) $(SRC_S) $(wildcard include/*.h) $(wildcard 
 	$(CC) $(CFLAGS) $(SRC_S) $(SRC_C) $(LDFLAGS) -o $@ -lgcc
 
 $(BUILD_DIR)/npu_rv32.bin: $(BUILD_DIR)/npu_rv32.elf
-	$(OBJCOPY) -O binary -R .shared_dsram -R .shared_pool $< $@
+	$(OBJCOPY) -O binary -R .shared_dsram -R .shared_pool -R .npu_sram_work $< $@
 	@sz=$$(stat -c%s $@); \
 	if [ $$sz -ge 49152 ]; then \
 		echo "ERROR: $$sz bytes exceeds the 48 KiB npu_rv32.bin limit" >&2; \

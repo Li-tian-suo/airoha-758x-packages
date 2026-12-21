@@ -31,6 +31,9 @@
 #include <linux/slab.h>
 #include <linux/jiffies.h>
 #include <linux/string.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 #include <linux/netdevice.h>
 #include <linux/ethtool.h>
 #include <net/rtnetlink.h>
@@ -124,6 +127,16 @@ struct airoha_npu {
 	unsigned int powered_mask;
 	bool clocks_gated;
 	struct npu_hart harts[AIROHA_NPU_MAX_HARTS];
+
+	struct proc_dir_entry *proc_dir;
+	struct mutex tcn_io_lock;
+	struct airoha_npu_sched_ping_rsp sched_last_ping;
+	bool sched_ping_ran;
+	u32 sched_ping_seq;
+	struct airoha_npu_tcn_selftest_rsp tcn_last_selftest;
+	bool tcn_selftest_ran;
+	char tcn_last_json[4096];
+	size_t tcn_last_json_len;
 };
 
 static struct airoha_npu *g_npu;
@@ -1578,6 +1591,703 @@ static int npu_load_firmware(struct airoha_npu *np)
 	return 0;
 }
 
+/* ---------------------------------------------------------------------- */
+/* /proc/airoha_npu/{sched,tcn,tcn_infer} cooperative scheduler & 1D-TCN  */
+/* ---------------------------------------------------------------------- */
+
+#define NPU_TCN_MAX_BATCH_WANS	16U
+#define NPU_TCN_INFER_MAX_BUF	16384U
+
+static bool npu_hart0_ready(struct airoha_npu *np)
+{
+	return np && np->harts[0].online && np->harts[0].clock_on;
+}
+
+static int npu_sched_proc_show(struct seq_file *m, void *v)
+{
+	struct airoha_npu *np = m->private;
+	struct airoha_npu_sched_stats st;
+	u32 rx_len = 0, status = 0;
+	unsigned int h;
+	int ret;
+
+	if (!npu_hart0_ready(np)) {
+		seq_puts(m, "online=0\n");
+		return 0;
+	}
+	memset(&st, 0, sizeof(st));
+	ret = npu_mbox_send_rx(np, 0, AIROHA_MFUNC_SCHED,
+			       AIROHA_NPU_SCHED_CMD_GET_STATS,
+			       NULL, 0, &st, sizeof(st), &rx_len, &status);
+	if (ret || status != 1U || rx_len < sizeof(st)) {
+		seq_printf(m, "online=0\nerror=%d\nstatus=%u\n", ret, status);
+		return 0;
+	}
+
+	seq_puts(m, "online=1\n");
+	seq_printf(m, "mode=%s\n",
+		   st.mode == AIROHA_NPU_SCHED_MODE_AUTO ? "auto" : "pinned");
+	seq_printf(m, "mode_id=%u\n", st.mode);
+	seq_printf(m, "worker_mask=0x%02x\n", st.worker_mask);
+	seq_printf(m, "active_workers=0x%02x\n", st.active_workers);
+	seq_printf(m, "bg_budget_us=%u\n", st.bg_budget_us);
+	seq_printf(m, "hot_thresh_x10=%u\n", st.hot_thresh_x10);
+	seq_printf(m, "jobs_enqueued=%u\n", st.jobs_enqueued);
+	seq_printf(m, "jobs_completed=%u\n", st.jobs_completed);
+	seq_printf(m, "jobs_stolen=%u\n", st.jobs_stolen);
+	seq_printf(m, "rt_jobs=%u\n", st.rt_jobs);
+	seq_printf(m, "bg_slices=%u\n", st.bg_slices);
+	seq_printf(m, "bg_pending=%u\n", st.bg_pending);
+	seq_printf(m, "last_worker_hart=%u\n", st.last_worker_hart);
+	seq_printf(m, "last_ping_ran=%u\n", np->sched_ping_ran ? 1U : 0U);
+	if (np->sched_ping_ran) {
+		seq_printf(m, "last_ping_hart=%u\n",
+			   np->sched_last_ping.exec_hart);
+		seq_printf(m, "last_ping_prio=%s\n",
+			   np->sched_last_ping.prio == AIROHA_NPU_SCHED_PRIO_BG ?
+			   "bg" : "rt");
+		seq_printf(m, "last_ping_us=%u\n",
+			   np->sched_last_ping.latency_us);
+		seq_printf(m, "last_ping_seq=%u\n", np->sched_last_ping.seq);
+	}
+	for (h = 0; h < np->info.active_harts; h++) {
+		seq_printf(m,
+			   "hart%u_role_mask=0x%03x hart%u_jobs=%u hart%u_bg_slices=%u hart%u_busy_x10=%u\n",
+			   h, st.role_mask[h], h, st.hart_jobs[h],
+			   h, st.hart_bg_slices[h], h, st.busy_pct_x10[h]);
+	}
+	return 0;
+}
+
+static int npu_sched_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, npu_sched_proc_show, pde_data(inode));
+}
+
+static ssize_t npu_sched_proc_write(struct file *file, const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct airoha_npu *np = pde_data(file_inode(file));
+	char kbuf[256];
+	char *p, *tok;
+	struct airoha_npu_sched_stats cur;
+	struct airoha_npu_sched_cfg cfg;
+	bool cfg_dirty = false;
+	u32 rx_len = 0, status = 0;
+	int ret;
+
+	if (!npu_hart0_ready(np))
+		return -ENODEV;
+	if (count == 0)
+		return 0;
+	if (count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+
+	p = strim(kbuf);
+	if (!*p)
+		return count;
+
+	if (strcmp(p, "reset") == 0) {
+		ret = npu_mbox_send(np, 0, AIROHA_MFUNC_SCHED,
+				    AIROHA_NPU_SCHED_CMD_RESET_STATS,
+				    NULL, 0, &status);
+		return ret ? ret : (status == 1U ? (ssize_t)count : -EIO);
+	}
+
+	if (strncmp(p, "ping_job", 8) == 0 || strncmp(p, "ping", 4) == 0) {
+		struct airoha_npu_sched_ping_req preq;
+		struct airoha_npu_sched_ping_rsp prsp;
+
+		memset(&preq, 0, sizeof(preq));
+		memset(&prsp, 0, sizeof(prsp));
+		preq.prio = strstr(p, "bg") ? AIROHA_NPU_SCHED_PRIO_BG :
+					      AIROHA_NPU_SCHED_PRIO_RT;
+		preq.seq = ++np->sched_ping_seq;
+		ret = npu_mbox_send_rx(np, 0, AIROHA_MFUNC_SCHED,
+				       AIROHA_NPU_SCHED_CMD_PING_JOB,
+				       &preq, sizeof(preq),
+				       &prsp, sizeof(prsp), &rx_len, &status);
+		if (ret)
+			return ret;
+		if (status != 1U || rx_len < sizeof(prsp))
+			return -EIO;
+		np->sched_last_ping = prsp;
+		np->sched_ping_ran = true;
+		return count;
+	}
+
+	if (strncmp(p, "role_mask", 9) == 0) {
+		struct airoha_npu_sched_role_mask_req rreq;
+		unsigned int hart = 0, rmask = 0;
+		u32 primary;
+
+		if (sscanf(p + 9, " %u %i", &hart, &rmask) != 2)
+			return -EINVAL;
+		if (hart >= np->info.active_harts)
+			return -EINVAL;
+		rreq.hart = hart;
+		rreq.role_mask = rmask;
+		ret = npu_mbox_send(np, 0, AIROHA_MFUNC_SCHED,
+				    AIROHA_NPU_SCHED_CMD_SET_ROLE_MASK,
+				    &rreq, sizeof(rreq), &status);
+		if (ret)
+			return ret;
+		if (status != 1U)
+			return -EINVAL;
+		primary = ioread32(np->shared + 0x80U + (hart << 2));
+		if (primary <= AIROHA_NPU_ROLE_MAX)
+			np->harts[hart].role = (u8)primary;
+		return count;
+	}
+
+	/* Read current scheduler configuration before applying partial key=val updates. */
+	memset(&cur, 0, sizeof(cur));
+	ret = npu_mbox_send_rx(np, 0, AIROHA_MFUNC_SCHED,
+			       AIROHA_NPU_SCHED_CMD_GET_STATS,
+			       NULL, 0, &cur, sizeof(cur), &rx_len, &status);
+	if (ret || status != 1U || rx_len < sizeof(cur))
+		return ret ? ret : -EIO;
+
+	cfg.mode = cur.mode;
+	cfg.worker_mask = cur.worker_mask;
+	cfg.bg_budget_us = cur.bg_budget_us;
+	cfg.hot_thresh_x10 = cur.hot_thresh_x10;
+
+	while ((tok = strsep(&p, " \t\r\n")) != NULL) {
+		unsigned long v;
+
+		if (!*tok)
+			continue;
+		if (strncmp(tok, "mode=", 5) == 0) {
+			const char *mv = tok + 5;
+
+			if (strcmp(mv, "auto") == 0 || strcmp(mv, "1") == 0)
+				cfg.mode = AIROHA_NPU_SCHED_MODE_AUTO;
+			else if (strcmp(mv, "pinned") == 0 || strcmp(mv, "0") == 0)
+				cfg.mode = AIROHA_NPU_SCHED_MODE_PINNED;
+			else
+				return -EINVAL;
+			cfg_dirty = true;
+		} else if (strncmp(tok, "worker_mask=", 12) == 0) {
+			if (kstrtoul(tok + 12, 0, &v) != 0)
+				return -EINVAL;
+			cfg.worker_mask = (u32)v;
+			cfg_dirty = true;
+		} else if (strncmp(tok, "bg_budget_us=", 13) == 0) {
+			if (kstrtoul(tok + 13, 0, &v) != 0)
+				return -EINVAL;
+			cfg.bg_budget_us = (u32)v;
+			cfg_dirty = true;
+		} else if (strncmp(tok, "hot_thresh_x10=", 15) == 0) {
+			if (kstrtoul(tok + 15, 0, &v) != 0)
+				return -EINVAL;
+			cfg.hot_thresh_x10 = (u32)v;
+			cfg_dirty = true;
+		} else if (strncmp(tok, "hot_thresh=", 11) == 0) {
+			if (kstrtoul(tok + 11, 0, &v) != 0)
+				return -EINVAL;
+			cfg.hot_thresh_x10 = (u32)v;
+			cfg_dirty = true;
+		} else {
+			return -EINVAL;
+		}
+	}
+
+	if (!cfg_dirty)
+		return -EINVAL;
+
+	ret = npu_mbox_send(np, 0, AIROHA_MFUNC_SCHED,
+			    AIROHA_NPU_SCHED_CMD_SET_CONFIG,
+			    &cfg, sizeof(cfg), &status);
+	if (ret)
+		return ret;
+	return status == 1U ? (ssize_t)count : -EINVAL;
+}
+
+static const struct proc_ops npu_sched_proc_ops = {
+	.proc_open    = npu_sched_proc_open,
+	.proc_read    = seq_read,
+	.proc_write   = npu_sched_proc_write,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+
+static u32 npu_q15_to_milli(u32 q15)
+{
+	return (q15 * 1000U + 16384U) >> 15;
+}
+
+static u32 npu_q15_to_tenk(u32 q15)
+{
+	return (u32)(((u64)q15 * 10000ULL + 16384ULL) >> 15);
+}
+
+static u32 npu_q16_to_milli(u32 q16)
+{
+	return (u32)(((u64)q16 * 1000ULL + 32768ULL) >> 16);
+}
+
+static int npu_tcn_proc_show(struct seq_file *m, void *v)
+{
+	struct airoha_npu *np = m->private;
+	struct airoha_npu_tcn_stats st;
+	u32 rx_len = 0, status = 0;
+	int ret;
+
+	if (!npu_hart0_ready(np)) {
+		seq_puts(m, "enabled=0\nengine=offline\n");
+		return 0;
+	}
+	memset(&st, 0, sizeof(st));
+	ret = npu_mbox_send_rx(np, 0, AIROHA_MFUNC_TCN,
+			       AIROHA_NPU_TCN_CMD_GET_STATS,
+			       NULL, 0, &st, sizeof(st), &rx_len, &status);
+	if (ret || status != 1U || rx_len < sizeof(st)) {
+		seq_printf(m, "enabled=0\nerror=%d\nstatus=%u\n", ret, status);
+		return 0;
+	}
+
+	seq_printf(m, "enabled=%u\n", st.enabled);
+	seq_puts(m, "engine=opennpu_q16\n");
+	seq_printf(m, "params=%u\n", st.param_count);
+	seq_puts(m, "weights_bytes=1448\n");
+	seq_printf(m, "inferences=%u\n", st.inferences);
+	seq_printf(m, "train_steps=%u\n", st.train_steps);
+	seq_printf(m, "train_batches=%u\n", st.train_batches);
+	seq_printf(m, "ring_count=%u\n", st.ring_count);
+	seq_printf(m, "ring_cap=%u\n", st.ring_cap);
+	seq_printf(m, "mae_count=%u\n", st.mae_count);
+	seq_printf(m, "rolling_mae_q15=%u\n", st.rolling_mae_q15);
+	seq_printf(m, "rolling_mae_milli=%u\n",
+		   npu_q15_to_milli(st.rolling_mae_q15));
+	seq_printf(m, "breaker_tripped=%u\n", st.breaker_tripped);
+	seq_printf(m, "last_exec_hart=%u\n", st.last_exec_hart);
+	seq_printf(m, "last_train_hart=%u\n", st.last_train_hart);
+	seq_printf(m, "last_infer_us=%u\n", st.last_infer_us);
+	seq_printf(m, "last_train_slice_us=%u\n", st.last_train_slice_us);
+	seq_printf(m, "pending_train_steps=%u\n", st.pending_train_steps);
+	seq_printf(m, "active_w_bank=%u\n", st.active_w_bank);
+	seq_printf(m, "selftest_ran=%u\n", np->tcn_selftest_ran ? 1U : 0U);
+	if (np->tcn_selftest_ran) {
+		seq_printf(m, "selftest_passed=%u\n",
+			   np->tcn_last_selftest.passed);
+		seq_printf(m, "selftest_idle_risk_milli=%u\n",
+			   npu_q15_to_milli(np->tcn_last_selftest.idle_risk_q15));
+		seq_printf(m, "selftest_cong_risk_milli=%u\n",
+			   npu_q15_to_milli(np->tcn_last_selftest.cong_risk_q15));
+		seq_printf(m, "selftest_exec_hart=%u\n",
+			   np->tcn_last_selftest.exec_hart);
+		seq_printf(m, "selftest_train_hart=%u\n",
+			   np->tcn_last_selftest.train_hart);
+		seq_printf(m, "selftest_infer_us=%u\n",
+			   np->tcn_last_selftest.infer_us);
+		seq_printf(m, "selftest_train_delta=%u\n",
+			   np->tcn_last_selftest.train_steps_delta);
+	}
+	return 0;
+}
+
+static int npu_tcn_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, npu_tcn_proc_show, pde_data(inode));
+}
+
+static ssize_t npu_tcn_proc_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct airoha_npu *np = pde_data(file_inode(file));
+	char kbuf[64];
+	char *p;
+	u32 rx_len = 0, status = 0;
+	int ret;
+
+	if (!npu_hart0_ready(np))
+		return -ENODEV;
+	if (count == 0)
+		return 0;
+	if (count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	p = strim(kbuf);
+
+	if (strcmp(p, "reset") == 0) {
+		ret = npu_mbox_send(np, 0, AIROHA_MFUNC_TCN,
+				    AIROHA_NPU_TCN_CMD_RESET,
+				    NULL, 0, &status);
+		if (ret)
+			return ret;
+		if (status != 1U)
+			return -EIO;
+		np->tcn_selftest_ran = false;
+		return count;
+	}
+
+	if (strcmp(p, "selftest") == 0) {
+		struct airoha_npu_tcn_selftest_rsp srsp;
+
+		memset(&srsp, 0, sizeof(srsp));
+		ret = npu_mbox_send_rx(np, 0, AIROHA_MFUNC_TCN,
+				       AIROHA_NPU_TCN_CMD_SELFTEST,
+				       NULL, 0, &srsp, sizeof(srsp),
+				       &rx_len, &status);
+		if (ret)
+			return ret;
+		if (status != 1U || rx_len < sizeof(srsp))
+			return -EIO;
+		np->tcn_last_selftest = srsp;
+		np->tcn_selftest_ran = true;
+		return count;
+	}
+
+	return -EINVAL;
+}
+
+static const struct proc_ops npu_tcn_proc_ops = {
+	.proc_open    = npu_tcn_proc_open,
+	.proc_read    = seq_read,
+	.proc_write   = npu_tcn_proc_write,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+
+/* Parse a decimal float in [0.0, 1.0] into Q15 [0..32768] without FPU. */
+static bool npu_parse_unit_q15(const char **pp, u16 *out_q15)
+{
+	const char *s = *pp;
+	bool neg = false;
+	u64 int_part = 0;
+	u64 frac_part = 0;
+	u64 frac_scale = 1;
+	bool saw_digit = false;
+	u64 scaled;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+	if (*s == '-') {
+		neg = true;
+		s++;
+	} else if (*s == '+') {
+		s++;
+	}
+	while (*s >= '0' && *s <= '9') {
+		saw_digit = true;
+		if (int_part < 1000ULL)
+			int_part = int_part * 10ULL + (u64)(*s - '0');
+		s++;
+	}
+	if (*s == '.') {
+		s++;
+		while (*s >= '0' && *s <= '9') {
+			saw_digit = true;
+			if (frac_scale < 100000ULL) {
+				frac_part = frac_part * 10ULL + (u64)(*s - '0');
+				frac_scale *= 10ULL;
+			}
+			s++;
+		}
+	}
+	if (!saw_digit)
+		return false;
+
+	*pp = s;
+	if (neg) {
+		*out_q15 = 0;
+		return true;
+	}
+	if (int_part >= 1ULL) {
+		*out_q15 = 32768U;
+		return true;
+	}
+	scaled = (frac_part * 32768ULL + (frac_scale >> 1)) / frac_scale;
+	if (scaled > 32768ULL)
+		scaled = 32768ULL;
+	*out_q15 = (u16)scaled;
+	return true;
+}
+
+static bool npu_parse_uint_tok(const char **pp, u32 *out_val)
+{
+	const char *s = *pp;
+	u32 val = 0;
+	bool saw = false;
+
+	while (*s == ' ' || *s == '\t')
+		s++;
+	while (*s >= '0' && *s <= '9') {
+		saw = true;
+		val = val * 10U + (u32)(*s - '0');
+		s++;
+	}
+	if (!saw)
+		return false;
+	*pp = s;
+	*out_val = val;
+	return true;
+}
+
+static void npu_sanitize_wan_id(char *dst, size_t cap, const char *src,
+				size_t len)
+{
+	size_t i, j = 0;
+
+	for (i = 0; i < len && j + 1 < cap; i++) {
+		unsigned char c = (unsigned char)src[i];
+
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
+			dst[j++] = (char)c;
+	}
+	dst[j] = '\0';
+}
+
+struct npu_tcn_batch_out {
+	char id[32];
+	struct airoha_npu_tcn_infer_rsp rsp;
+};
+
+static ssize_t npu_tcn_infer_read(struct file *file, char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct airoha_npu *np = pde_data(file_inode(file));
+	ssize_t ret;
+
+	mutex_lock(&np->tcn_io_lock);
+	if (np->tcn_last_json_len == 0) {
+		np->tcn_last_json_len = scnprintf(np->tcn_last_json,
+						  sizeof(np->tcn_last_json),
+						  "{\"ok\":false,\"error\":\"no_request\"}\n");
+	}
+	ret = simple_read_from_buffer(ubuf, count, ppos,
+				      np->tcn_last_json, np->tcn_last_json_len);
+	mutex_unlock(&np->tcn_io_lock);
+	return ret;
+}
+
+static ssize_t npu_tcn_infer_write(struct file *file, const char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct airoha_npu *np = pde_data(file_inode(file));
+	char *buf, *cur, *line;
+	struct npu_tcn_batch_out *outs;
+	unsigned int n_outs = 0;
+	bool do_train = false;
+	u32 sum_infer_us = 0;
+	u32 last_exec_hart = 0;
+	u32 last_train_hart = 0;
+	u32 last_inferences = 0;
+	u32 last_train_steps = 0;
+	u32 last_ring_count = 0;
+	u32 last_mae_q15 = 0;
+	u8 last_breaker = 0;
+	u32 trained_queued = 0;
+	int pos = 0;
+	unsigned int i;
+
+	if (!npu_hart0_ready(np))
+		return -ENODEV;
+	if (count == 0 || count > NPU_TCN_INFER_MAX_BUF)
+		return -EINVAL;
+
+	buf = kmalloc(count + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (copy_from_user(buf, ubuf, count)) {
+		kfree(buf);
+		return -EFAULT;
+	}
+	buf[count] = '\0';
+
+	outs = kcalloc(NPU_TCN_MAX_BATCH_WANS, sizeof(*outs), GFP_KERNEL);
+	if (!outs) {
+		kfree(buf);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&np->tcn_io_lock);
+
+	cur = buf;
+	while ((line = strsep(&cur, "\n")) != NULL) {
+		const char *p = line;
+		const char *id_start;
+		size_t id_len;
+		u32 base_w = 1, has_lbl = 0, seq_len = 0;
+		u16 lbl_c = 0, lbl_s = 32768;
+		struct airoha_npu_tcn_infer_req req;
+		struct airoha_npu_tcn_infer_rsp rsp;
+		u32 rx_len = 0, status = 0;
+		u32 got = 0;
+		int ret;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r')
+			p++;
+		if (!*p)
+			continue;
+		if (strncmp(p, "TRAIN=1", 7) == 0) {
+			do_train = true;
+			continue;
+		}
+		if (strncmp(p, "WAN ", 4) != 0)
+			continue;
+		p += 4;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		id_start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r')
+			p++;
+		id_len = (size_t)(p - id_start);
+		if (id_len == 0)
+			continue;
+		if (!npu_parse_uint_tok(&p, &base_w) ||
+		    !npu_parse_uint_tok(&p, &has_lbl) ||
+		    !npu_parse_unit_q15(&p, &lbl_c) ||
+		    !npu_parse_unit_q15(&p, &lbl_s) ||
+		    !npu_parse_uint_tok(&p, &seq_len))
+			continue;
+
+		if (seq_len < 1U)
+			seq_len = 1U;
+		if (seq_len > AIROHA_NPU_TCN_SEQ_LEN)
+			seq_len = AIROHA_NPU_TCN_SEQ_LEN;
+
+		memset(&req, 0, sizeof(req));
+		req.wan_idx = (u16)n_outs;
+		req.base_weight = (u16)clamp_t(u32, base_w, 1U, 100U);
+		req.flags = (has_lbl ? AIROHA_NPU_TCN_F_HAS_LABEL : 0U) |
+			    (do_train ? AIROHA_NPU_TCN_F_DO_TRAIN : 0U);
+		req.label_risk_q15 = lbl_c;
+		req.label_stab_q15 = lbl_s;
+
+		for (i = 0; i < seq_len; i++) {
+			char *fline = strsep(&cur, "\n");
+			const char *fp;
+			u16 f0, f1, f2, f3, f4;
+
+			if (!fline)
+				break;
+			fp = fline;
+			if (npu_parse_unit_q15(&fp, &f0) &&
+			    npu_parse_unit_q15(&fp, &f1) &&
+			    npu_parse_unit_q15(&fp, &f2) &&
+			    npu_parse_unit_q15(&fp, &f3) &&
+			    npu_parse_unit_q15(&fp, &f4)) {
+				req.x_q15[got][0] = f0;
+				req.x_q15[got][1] = f1;
+				req.x_q15[got][2] = f2;
+				req.x_q15[got][3] = f3;
+				req.x_q15[got][4] = f4;
+				got++;
+			}
+		}
+		if (got == 0 || n_outs >= NPU_TCN_MAX_BATCH_WANS)
+			continue;
+		req.seq_len = (u8)got;
+
+		memset(&rsp, 0, sizeof(rsp));
+		ret = npu_mbox_send_rx(np, 0, AIROHA_MFUNC_TCN,
+				       AIROHA_NPU_TCN_CMD_INFER,
+				       &req, sizeof(req),
+				       &rsp, sizeof(rsp), &rx_len, &status);
+		if (ret || status != 1U || rx_len < sizeof(rsp))
+			continue;
+
+		npu_sanitize_wan_id(outs[n_outs].id, sizeof(outs[n_outs].id),
+				    id_start, id_len);
+		if (outs[n_outs].id[0] == '\0')
+			scnprintf(outs[n_outs].id, sizeof(outs[n_outs].id),
+				  "wan%u", n_outs);
+		outs[n_outs].rsp = rsp;
+		n_outs++;
+
+		sum_infer_us += rsp.infer_us;
+		last_exec_hart = rsp.exec_hart;
+		last_train_hart = rsp.last_train_hart;
+		last_inferences = rsp.inferences;
+		last_train_steps = rsp.train_steps;
+		last_ring_count = rsp.ring_count;
+		last_mae_q15 = rsp.rolling_mae_q15;
+		last_breaker = rsp.breaker_tripped;
+		if (rsp.train_queued)
+			trained_queued++;
+	}
+
+	if (n_outs == 0) {
+		np->tcn_last_json_len = scnprintf(np->tcn_last_json,
+						  sizeof(np->tcn_last_json),
+						  "{\"ok\":false,\"engine\":\"opennpu_q16\",\"error\":\"empty_batch\"}\n");
+	} else {
+		u32 mae_10k = npu_q15_to_tenk(last_mae_q15);
+
+		pos = scnprintf(np->tcn_last_json, sizeof(np->tcn_last_json),
+				"{\"ok\":true,\"engine\":\"opennpu_q16\",\"exec_hart\":%u,"
+				"\"last_train_hart\":%u,\"infer_us\":%u,\"params\":362,"
+				"\"weights_bytes\":1448,\"state_kb\":91,\"inferences\":%u,"
+				"\"train_steps\":%u,\"samples\":%u,\"rolling_mae\":%u.%04u,"
+				"\"breaker_tripped\":%s,\"trained_now\":%u,\"wans\":{",
+				last_exec_hart, last_train_hart, sum_infer_us,
+				last_inferences, last_train_steps, last_ring_count,
+				mae_10k / 10000U, mae_10k % 10000U,
+				last_breaker ? "true" : "false", trained_queued);
+		for (i = 0; i < n_outs; i++) {
+			u32 r_m = npu_q15_to_milli(outs[i].rsp.risk_q15);
+			u32 s_m = npu_q15_to_milli(outs[i].rsp.stability_q15);
+			u32 f_m = npu_q16_to_milli(outs[i].rsp.factor_q16);
+
+			pos += scnprintf(np->tcn_last_json + pos,
+					 sizeof(np->tcn_last_json) - pos,
+					 "%s\"%s\":{\"risk\":%u.%03u,\"stability\":%u.%03u,"
+					 "\"factor\":%u.%03u,\"eff_weight\":%u,"
+					 "\"formula_fallback\":%s,\"exec_hart\":%u,\"infer_us\":%u}",
+					 i ? "," : "", outs[i].id,
+					 r_m / 1000U, r_m % 1000U,
+					 s_m / 1000U, s_m % 1000U,
+					 f_m / 1000U, f_m % 1000U,
+					 outs[i].rsp.eff_weight,
+					 outs[i].rsp.formula_fallback ? "true" : "false",
+					 outs[i].rsp.exec_hart, outs[i].rsp.infer_us);
+		}
+		pos += scnprintf(np->tcn_last_json + pos,
+				 sizeof(np->tcn_last_json) - pos, "}}\n");
+		np->tcn_last_json_len = (size_t)pos;
+	}
+
+	mutex_unlock(&np->tcn_io_lock);
+	kfree(outs);
+	kfree(buf);
+	return count;
+}
+
+static const struct proc_ops npu_tcn_infer_proc_ops = {
+	.proc_read  = npu_tcn_infer_read,
+	.proc_write = npu_tcn_infer_write,
+	.proc_lseek = noop_llseek,
+};
+
+static void npu_proc_init(struct airoha_npu *np)
+{
+	np->proc_dir = proc_mkdir("airoha_npu", NULL);
+	if (!np->proc_dir) {
+		dev_warn(np->dev, "failed to create /proc/airoha_npu\n");
+		return;
+	}
+	proc_create_data("sched", 0644, np->proc_dir, &npu_sched_proc_ops, np);
+	proc_create_data("tcn", 0644, np->proc_dir, &npu_tcn_proc_ops, np);
+	proc_create_data("tcn_infer", 0644, np->proc_dir,
+			 &npu_tcn_infer_proc_ops, np);
+}
+
+static void npu_proc_exit(struct airoha_npu *np)
+{
+	if (np->proc_dir) {
+		proc_remove(np->proc_dir);
+		np->proc_dir = NULL;
+	}
+}
+
 static int npu_probe(struct platform_device *pdev)
 {
 	const struct npu_soc_info *info;
@@ -1600,6 +2310,7 @@ static int npu_probe(struct platform_device *pdev)
 	np->wdt_miss_limit = NPU_DEFAULT_MISS_LIMIT;
 
 	mutex_init(&np->lock);
+	mutex_init(&np->tcn_io_lock);
 	for (i = 0; i < AIROHA_NPU_MAX_HARTS; i++)
 		mutex_init(&np->mbox_lock[i]);
 	spin_lock_init(&np->slot_lock);
@@ -1699,6 +2410,7 @@ static int npu_probe(struct platform_device *pdev)
 	}
 
 	schedule_delayed_work(&np->wdt_work, HZ);
+	npu_proc_init(np);
 	dev_info(np->dev,
 		 "OpenNPU host driver: %u harts, fw %u bytes, slot pool %u x %u\n",
 		 np->info.active_harts, np->fw_bytes, NPU_SLOT_COUNT,
@@ -1732,6 +2444,7 @@ static void npu_remove(struct platform_device *pdev)
 	if (!np)
 		return;
 	WRITE_ONCE(g_npu, NULL);
+	npu_proc_exit(np);
 	cancel_delayed_work_sync(&np->wdt_work);
 	if (np->irq > 0)
 		devm_free_irq(np->dev, np->irq, np);
@@ -1746,6 +2459,7 @@ static void npu_remove(struct platform_device *pdev)
 	genl_unregister_family(&airoha_npu_genl_family);
 	for (i = 0; i < AIROHA_NPU_MAX_HARTS; i++)
 		mutex_destroy(&np->mbox_lock[i]);
+	mutex_destroy(&np->tcn_io_lock);
 	mutex_destroy(&np->lock);
 	dma_free_coherent(np->dev, NPU_SLOT_COUNT * NPU_SLOT_SIZE,
 			  np->slots, np->slots_dma);

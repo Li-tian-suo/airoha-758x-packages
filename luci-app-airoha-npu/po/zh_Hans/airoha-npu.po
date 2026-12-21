@@ -533,3 +533,198 @@ msgstr "未运行"
 
 msgid "Hardware Acceleration"
 msgstr "硬件加速引擎"
+
+msgid "Cooperative Multi-Task Scheduler & Work-Stealing Pool"
+msgstr "协作式多任务调度器与工作窃取池"
+
+msgid "OpenNPU scheduler interface unavailable (/proc/airoha_npu/sched)."
+msgstr "未检测到 OpenNPU 调度器接口（/proc/airoha_npu/sched）。"
+
+msgid "Dynamic load-aware RT/BG job dispatch and multi-role co-hosting across RV32 harts"
+msgstr "跨 RV32 核心的负载均衡 RT/BG 任务调度与单核多角色混部"
+
+msgid "Lock-free SPSC RT/BG work queues in Main SRAM; automatically avoids overloaded harts"
+msgstr "基于片上 Main SRAM 的无锁 SPSC 实时/后台任务队列，自动避开高负载核心"
+
+msgid "Updating OpenNPU scheduler policy..."
+msgstr "正在更新 OpenNPU 调度策略..."
+
+msgid "Auto Work-Stealing Pool enabled"
+msgstr "已启用自动负载均衡工作窃取池"
+
+msgid "Scheduler pinned to Hart 0"
+msgstr "调度器已切换为固定核心 0 模式"
+
+msgid "Scheduler update failed"
+msgstr "调度器配置更新失败"
+
+msgid "Dispatching test %s job to OpenNPU work pool..."
+msgstr "正在向 OpenNPU 任务池派发 %s 测试任务..."
+
+msgid "Dispatched %s job -> Hart %s (%s µs)"
+msgstr "已派发 %s 任务 → 核心 %s（耗时 %s µs）"
+
+msgid "Job dispatch failed"
+msgstr "任务派发失败"
+
+msgid "Last Ping: %s · Hart %s · %s µs"
+msgstr "上次测试：%s · 核心 %s · %s µs"
+
+msgid "No ping job yet"
+msgstr "尚未执行调度测试"
+
+msgid "Scheduler tuning applied"
+msgstr "调度器参数已生效"
+
+msgid "Dispatcher"
+msgstr "主控调度"
+
+msgid "Pinned"
+msgstr "已锁定"
+
+msgid "Excluded"
+msgstr "已排除"
+
+msgid "Hot Skipped"
+msgstr "高载避让"
+
+msgid "Pool Ready"
+msgstr "就绪可用"
+
+msgid "Auto Work-Stealing Pool"
+msgstr "自动负载均衡池"
+
+msgid "AUTO"
+msgstr "自动调度"
+
+msgid "PINNED"
+msgstr "固定核心 0"
+
+msgid "BG Slice"
+msgstr "后台时间片"
+
+msgid "Hot Cutoff"
+msgstr "高载避让阈值"
+
+msgid "Ping RT Job"
+msgstr "派发实时任务"
+
+msgid "Ping BG Job"
+msgstr "派发后台任务"
+
+msgid "Pooled Jobs Done"
+msgstr "已完成池化任务"
+
+msgid "RT %s · Enqueued %s"
+msgstr "实时 %s · 总入队 %s"
+
+msgid "Work-Stealing Offloads"
+msgstr "跨核窃取卸载"
+
+msgid "Last Worker: Hart %s"
+msgstr "最近执行核心：核心 %s"
+
+msgid "BG Time-Slices"
+msgstr "后台时间片计数"
+
+msgid "Budget %s µs · Pending %s"
+msgstr "单片预算 %s µs · 待执行 %s"
+
+msgid "Hot Hart Cutoff"
+msgstr "高负载避让阈值"
+
+msgid "Workers %s / Active %s"
+msgstr "允许掩码 %s / 在线 %s"
+
+msgid "Co-Hosted Roles"
+msgstr "混部角色"
+
+msgid "Pooled Jobs"
+msgstr "池化任务数"
+
+msgid "BG Slices"
+msgstr "后台切片数"
+
+msgid "Pool Status"
+msgstr "调度状态"
+
+msgid "No scheduler telemetry available."
+msgstr "暂无调度器遥测数据。"
+
+msgid "OpenNPU Q16 1D-TCN Neural Engine"
+msgstr "OpenNPU Q16 1D-TCN 神经网络引擎"
+
+msgid "OpenNPU 1D-TCN engine interface unavailable (/proc/airoha_npu/tcn)."
+msgstr "未检测到 OpenNPU 1D-TCN 引擎接口（/proc/airoha_npu/tcn）。"
+
+msgid "Zero-FPU Q16/Q15 Multi-WAN congestion forecaster & background online SGD fine-tuning"
+msgstr "纯整数 Q16/Q15 多 WAN 拥塞预测与后台在线 SGD 微调引擎"
+
+msgid "Zero-fork Multi-WAN congestion forecasting & background double-buffered SGD on idle RV32 harts"
+msgstr "零进程派生多 WAN 拥塞推理与空闲 RV32 核心双缓冲后台在线训练"
+
+msgid "Running OpenNPU Q16 1D-TCN self-test..."
+msgstr "正在执行 OpenNPU Q16 1D-TCN 自检..."
+
+msgid "Idle Risk %s vs Congested %s · Infer Hart %s (%s µs) · BG Train Hart %s (+%s SGD)"
+msgstr "空闲风险 %s / 拥塞风险 %s · 推理核心 %s（%s µs）· 后台训练核心 %s（+%s 步 SGD）"
+
+msgid "Click Run 1D-TCN Self-Test to verify Q16 inference & BG SGD on idle worker harts."
+msgstr "点击「运行 1D-TCN 自检」验证空闲核心上的 Q16 推理与后台 SGD 训练。"
+
+msgid "Run 1D-TCN Self-Test"
+msgstr "运行 1D-TCN 自检"
+
+msgid "OpenNPU 1D-TCN self-test passed"
+msgstr "OpenNPU 1D-TCN 自检通过"
+
+msgid "OpenNPU 1D-TCN self-test failed"
+msgstr "OpenNPU 1D-TCN 自检失败"
+
+msgid "Reset Weights"
+msgstr "重置权重"
+
+msgid "Reset 1D-TCN Weights"
+msgstr "重置 1D-TCN 神经网络权重"
+
+msgid "Restore the 362 pretrained Q16 base weights and clear the 512-sample SRAM training ring?"
+msgstr "确定恢复 362 个预训练 Q16 基础权重并清空 512 样本片上 SRAM 训练环吗？"
+
+msgid "1D-TCN weights restored to pretrained baseline"
+msgstr "1D-TCN 权重已恢复至预训练基线"
+
+msgid "1D-TCN reset failed"
+msgstr "1D-TCN 重置失败"
+
+msgid "RV32 Q16 Active"
+msgstr "RV32 Q16 运行中"
+
+msgid "CBF Fallback"
+msgstr "CBF 熔断回退"
+
+msgid "CBF Shield Active"
+msgstr "CBF 安全护盾生效"
+
+msgid "NPU Inferences"
+msgstr "NPU 推理次数"
+
+msgid "Last: Hart %s · %s µs"
+msgstr "最近：核心 %s · %s µs"
+
+msgid "BG Online SGD Steps"
+msgstr "后台在线 SGD 步数"
+
+msgid "Batches %s · Last Hart %s (%s µs)"
+msgstr "批次 %s · 最近训练核心 %s（%s µs）"
+
+msgid "SRAM Sample Ring"
+msgstr "片上 SRAM 样本环"
+
+msgid "Weight Bank %s · Pending %s"
+msgstr "活跃权重库 %s · 待训练 %s"
+
+msgid "Rolling MAE"
+msgstr "滚动预测误差 (MAE)"
+
+msgid "Observations %s · Trip > 0.280"
+msgstr "已观测 %s 次 · 熔断阈值 > 0.280"

@@ -80,10 +80,17 @@ SECTIONS
         __shared_pool_end = .;
     } > NPU_MAIN_SRAM
 
+    .npu_sram_work (NOLOAD) : ALIGN(64) {
+        __sram_work_start = .;
+        *(.npu_sram_work .npu_sram_work.*)
+        . = ALIGN(64);
+        __sram_work_end = .;
+    } > NPU_MAIN_SRAM
+
     /DISCARD/ : { *(.comment) *(.note.*) }
 }
 
 ASSERT(__stacks_top <= 0x84000000 + 384K, "NPU code overflow")
 ASSERT(__shared_dsram_end <= 0x3e900000 + 0x4000,
        "initialized shared table exceeds documented 16 KiB region")
-ASSERT(__shared_pool_end <= 0x3e800000 + 480K, "NPU main SRAM overflow")
+ASSERT(__sram_work_end <= 0x3e800000 + 384K, "NPU main SRAM overflow (384K AN7552 minimum)")

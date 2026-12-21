@@ -14,7 +14,12 @@
 					"setRole",
 					"resetHart",
 					"setPower",
-					"dpiSelftest"
+					"dpiSelftest",
+					"setSched",
+					"setRoleMask",
+					"schedPing",
+					"tcnSelftest",
+					"tcnReset"
 				]
 			}
 		}

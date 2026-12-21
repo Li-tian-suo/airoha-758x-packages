@@ -3240,3 +3240,9 @@ msgstr "负载均衡与策略"
 
 msgid "Health & Settings"
 msgstr "健康检查与设置"
+
+msgid "OpenNPU RV32 Q16 · Hart %s · %s µs"
+msgstr "OpenNPU RV32 Q16 · 核心 %s · %s µs"
+
+msgid "CPU FP32"
+msgstr "CPU FP32"

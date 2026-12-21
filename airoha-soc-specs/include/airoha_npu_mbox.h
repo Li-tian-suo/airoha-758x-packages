@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define AIROHA_NPU_MAX_HARTS            8U
-#define AIROHA_NPU_MAX_FUNCS            8U
+#define AIROHA_NPU_MAX_FUNCS            10U
 #define AIROHA_NPU_MBOX2HOST_IDX        8U
 #define AIROHA_NPU_MBOX_SLOT_ALIGN      256U /* Mandatory cache-line safe alignment */
 #define AIROHA_NPU_READY_MAGIC          0x4F4E5055U /* "ONPU" in CR_NPU_MIB13 */
@@ -44,6 +44,8 @@ enum airoha_npu_func_id {
     AIROHA_MFUNC_M2U    = 5, /* Clean-room 0-CPU IPTV Multicast-to-Unicast */
     AIROHA_MFUNC_SQM    = 6, /* Clean-room RV32 FQ-CoDel shaper (UL/DL) */
     AIROHA_MFUNC_DPI    = 7, /* Clean-room RV32 L7 DPI & Audit Aggregator */
+    AIROHA_MFUNC_SCHED  = 8, /* Cooperative multi-role scheduler & work pool */
+    AIROHA_MFUNC_TCN    = 9, /* Pure-integer Q16/Q15 1D-TCN inference & SGD */
 };
 
 /* -------------------------------------------------------------------------
@@ -278,6 +280,130 @@ struct airoha_npu_dpi_stats {
     uint32_t reserved;
 };
 
+/* AIROHA_MFUNC_SCHED opcodes (Cooperative Multi-Role Scheduler & Work Pool) */
+#define AIROHA_NPU_SCHED_CMD_GET_STATS      0U
+#define AIROHA_NPU_SCHED_CMD_SET_CONFIG     1U
+#define AIROHA_NPU_SCHED_CMD_SET_ROLE_MASK  2U
+#define AIROHA_NPU_SCHED_CMD_RESET_STATS    3U
+#define AIROHA_NPU_SCHED_CMD_PING_JOB       4U
+
+#define AIROHA_NPU_SCHED_MODE_PINNED        0U
+#define AIROHA_NPU_SCHED_MODE_AUTO          1U
+#define AIROHA_NPU_SCHED_PRIO_RT            0U
+#define AIROHA_NPU_SCHED_PRIO_BG            1U
+
+struct airoha_npu_sched_cfg {
+    uint32_t mode;               /* 0=pinned (Hart 0), 1=auto least-loaded pool */
+    uint32_t worker_mask;        /* bitmask of harts eligible for pooled work */
+    uint32_t bg_budget_us;       /* per-tick BG time-slice budget in us */
+    uint32_t hot_thresh_x10;     /* busy_pct_x10 cutoff to skip busy harts (e.g. 650) */
+};
+
+struct airoha_npu_sched_role_mask_req {
+    uint32_t hart;               /* target hart 0..7 */
+    uint32_t role_mask;          /* bitmask of (1u << enum npu_role_id) */
+};
+
+struct airoha_npu_sched_ping_req {
+    uint32_t prio;               /* 0=RT, 1=BG */
+    uint32_t seq;                /* caller cookie echoed back */
+};
+
+struct airoha_npu_sched_ping_rsp {
+    uint32_t exec_hart;          /* hart that actually executed the job */
+    uint32_t prio;
+    uint32_t latency_us;
+    uint32_t seq;
+};
+
+struct airoha_npu_sched_stats {
+    uint32_t mode;
+    uint32_t worker_mask;
+    uint32_t active_workers;     /* bitmask of online worker harts */
+    uint32_t bg_budget_us;
+    uint32_t hot_thresh_x10;
+    uint32_t jobs_enqueued;
+    uint32_t jobs_completed;
+    uint32_t jobs_stolen;        /* jobs offloaded/migrated to idle worker harts */
+    uint32_t rt_jobs;
+    uint32_t bg_slices;
+    uint32_t bg_pending;
+    uint32_t last_worker_hart;
+    uint32_t role_mask[AIROHA_NPU_MAX_HARTS];
+    uint32_t hart_jobs[AIROHA_NPU_MAX_HARTS];
+    uint32_t hart_bg_slices[AIROHA_NPU_MAX_HARTS];
+    uint32_t busy_pct_x10[AIROHA_NPU_MAX_HARTS];
+};
+
+/* AIROHA_MFUNC_TCN opcodes (Pure-Integer Q16/Q15 1D-TCN Inference & Online SGD) */
+#define AIROHA_NPU_TCN_CMD_GET_STATS        0U
+#define AIROHA_NPU_TCN_CMD_INFER            1U
+#define AIROHA_NPU_TCN_CMD_RESET            2U
+#define AIROHA_NPU_TCN_CMD_SELFTEST         3U
+
+#define AIROHA_NPU_TCN_SEQ_LEN              16U
+#define AIROHA_NPU_TCN_IN_CH                5U
+#define AIROHA_NPU_TCN_F_HAS_LABEL          (1U << 0)
+#define AIROHA_NPU_TCN_F_DO_TRAIN           (1U << 1)
+
+struct airoha_npu_tcn_infer_req {
+    uint16_t wan_idx;
+    uint16_t base_weight;
+    uint8_t  flags;              /* AIROHA_NPU_TCN_F_* */
+    uint8_t  seq_len;            /* 1..16; left-padded with frame 0 if < 16 */
+    uint16_t label_risk_q15;     /* 0..32768 */
+    uint16_t label_stab_q15;     /* 0..32768 */
+    uint16_t reserved;
+    uint16_t x_q15[AIROHA_NPU_TCN_SEQ_LEN][AIROHA_NPU_TCN_IN_CH];
+};
+
+struct airoha_npu_tcn_infer_rsp {
+    uint16_t risk_q15;           /* 0..32768 */
+    uint16_t stability_q15;      /* 0..32768 */
+    uint32_t factor_q16;         /* 16384..98304 (0.25..1.50) */
+    uint16_t eff_weight;         /* 1..100 */
+    uint8_t  formula_fallback;
+    uint8_t  breaker_tripped;
+    uint8_t  exec_hart;
+    uint8_t  train_queued;
+    uint16_t infer_us;
+    uint32_t rolling_mae_q15;    /* 0..32768 */
+    uint32_t inferences;
+    uint32_t train_steps;
+    uint32_t ring_count;
+    uint32_t last_train_hart;
+};
+
+struct airoha_npu_tcn_stats {
+    uint32_t enabled;
+    uint32_t param_count;        /* 362 */
+    uint32_t inferences;
+    uint32_t train_steps;
+    uint32_t train_batches;
+    uint32_t ring_count;
+    uint32_t ring_cap;           /* 512 */
+    uint32_t mae_count;
+    uint32_t rolling_mae_q15;    /* 0..32768 */
+    uint32_t breaker_tripped;
+    uint32_t last_exec_hart;
+    uint32_t last_train_hart;
+    uint32_t last_infer_us;
+    uint32_t last_train_slice_us;
+    uint32_t pending_train_steps;
+    uint32_t active_w_bank;
+};
+
+struct airoha_npu_tcn_selftest_rsp {
+    uint32_t passed;
+    uint32_t idle_risk_q15;
+    uint32_t cong_risk_q15;
+    uint32_t exec_hart;
+    uint32_t train_hart;
+    uint32_t infer_us;
+    uint32_t train_steps_delta;
+    uint32_t reserved;
+};
+
 union airoha_npu_mbox_arg {
     struct {
         uint16_t block_mode  : 1;  /* bit 0 */
@@ -315,5 +441,14 @@ _Static_assert(sizeof(struct airoha_npu_tr471_stats)           <= 240, "tr471_st
 _Static_assert(sizeof(struct airoha_npu_dpi_audit_batch)       <= 240, "dpi_audit_batch fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_audit_drain_rsp)   <= 240, "dpi_audit_drain_rsp fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_stats)             == 64,  "dpi_stats must be 64B");
+_Static_assert(sizeof(struct airoha_npu_sched_cfg)             == 16,  "sched_cfg must be 16B");
+_Static_assert(sizeof(struct airoha_npu_sched_role_mask_req)   == 8,   "sched_role_mask_req must be 8B");
+_Static_assert(sizeof(struct airoha_npu_sched_ping_req)        == 8,   "sched_ping_req must be 8B");
+_Static_assert(sizeof(struct airoha_npu_sched_ping_rsp)        == 16,  "sched_ping_rsp must be 16B");
+_Static_assert(sizeof(struct airoha_npu_sched_stats)           == 176, "sched_stats must be 176B");
+_Static_assert(sizeof(struct airoha_npu_tcn_infer_req)         == 172, "tcn_infer_req must be 172B");
+_Static_assert(sizeof(struct airoha_npu_tcn_infer_rsp)         == 36,  "tcn_infer_rsp must be 36B");
+_Static_assert(sizeof(struct airoha_npu_tcn_stats)             == 64,  "tcn_stats must be 64B");
+_Static_assert(sizeof(struct airoha_npu_tcn_selftest_rsp)      == 32,  "tcn_selftest_rsp must be 32B");
 
 #endif /* AIROHA_NPU_MBOX_H */
