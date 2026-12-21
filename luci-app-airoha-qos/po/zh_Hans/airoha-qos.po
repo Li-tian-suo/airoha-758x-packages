@@ -6558,3 +6558,45 @@ msgstr "操作失败"
 
 msgid "RPC failed"
 msgstr "RPC 调用失败"
+
+msgid "Smart SQM & Security"
+msgstr "智能流控与安全"
+
+msgid "Hardware Acceleration"
+msgstr "硬件加速引擎"
+
+msgid "Forwarding Offload"
+msgstr "转发卸载"
+
+msgid "Crypto, VPN & TRNG"
+msgstr "加解密、VPN 与熵源"
+
+msgid "Crypto, VPN & Hardware TRNG"
+msgstr "加解密、VPN 与硬件熵源"
+
+msgid "Live telemetry for Airoha EIP-93 (1fb70000.crypto), kTLS in-place RX, 4x NEON GHASH, Hardware TRNG (1faa1000.rng), and active VPN tunnel interfaces."
+msgstr "Airoha EIP-93 (1fb70000.crypto)、kTLS 原地接收、4x NEON GHASH、硬件真随机数源 (1faa1000.rng) 与 VPN 隧道接口实时状态。"
+
+msgid "Kernel TLS (kTLS) & Hardware TRNG"
+msgstr "内核 TLS (kTLS) 与硬件真随机数源"
+
+msgid "No HW TRNG"
+msgstr "未检测到硬件熵源"
+
+msgid "kTLS: %s · GHASH: %s · TRNG IRQs: %s"
+msgstr "kTLS: %s · GHASH: %s · 熵源中断: %s"
+
+msgid "4x ARMv8 NEON"
+msgstr "4 路 ARMv8 NEON"
+
+msgid "QDMA0 DRAM (mode 0)"
+msgstr "QDMA0 DDR 缓冲（模式 0）"
+
+msgid "QDMA0 SRAM FastPath (mode 1)"
+msgstr "QDMA0 SRAM 快路径（模式 1）"
+
+msgid "Direct PSE→GDMA L2 (mode 2)"
+msgstr "PSE 直通 GDMA 二层（模式 2）"
+
+msgid "Direct PSE→GDMA All (mode 3)"
+msgstr "PSE 直通 GDMA 全部（模式 3）"

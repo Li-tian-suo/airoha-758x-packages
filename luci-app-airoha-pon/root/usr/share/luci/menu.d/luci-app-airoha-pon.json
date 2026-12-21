@@ -36,7 +36,7 @@
 		}
 	},
 	"admin/onu/diagnostics": {
-		"title": "Diagnostics",
+		"title": "Optical Diagnostics",
 		"order": 70,
 		"action": {
 			"type": "view",
@@ -55,7 +55,7 @@
 		}
 	},
 	"admin/system/airoha-cpu": {
-		"title": "CPU Frequency",
+		"title": "CPU & Thermal",
 		"order": 15,
 		"action": {
 			"type": "view",
@@ -65,6 +65,35 @@
 			"acl": [
 				"luci-app-airoha-pon"
 			]
+		}
+	},
+	"admin/system/airoha-hw": {
+		"title": "Hardware Health & Protection",
+		"order": 16,
+		"action": {
+			"type": "view",
+			"path": "system/airoha-hw"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-pon"
+			]
+		}
+	},
+	"admin/system/airoha-leds": {
+		"title": "Hardware Breathing LED",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "system/airoha-leds"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-airoha-pon"
+			],
+			"fs": {
+				"/sys/class/pwm/pwmchip0/device/breathing": "file"
+			}
 		}
 	}
 }

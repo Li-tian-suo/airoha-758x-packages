@@ -1015,7 +1015,7 @@ return view.extend({
 					E('div', { 'class': 'pb-banner-title' }, _('Multi-WAN Conflict Detected')),
 					E('div', {}, [
 						_('luci-app-airoha-multiwan is currently enabled and manages br-lan / pon0. Use Multi-WAN for bridging or disable it before activating this plugin. '),
-						E('a', { 'href': L.url('admin/network/airoha_multiwan/services') }, _('Open Multi-WAN'))
+						E('a', { 'href': L.url('admin/network/airoha-multiwan/services') }, _('Open Multi-WAN'))
 					])
 				])
 			]));

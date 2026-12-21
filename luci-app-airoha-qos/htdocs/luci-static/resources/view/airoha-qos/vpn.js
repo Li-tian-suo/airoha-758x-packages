@@ -32,6 +32,8 @@ function renderLiveVpn(container, data) {
 	var ifaces = vpn.interfaces || [];
 	var crypto = vpn.crypto || {};
 	var hw = crypto.hw || {};
+	var ktls = crypto.ktls || {};
+	var trng = crypto.trng || {};
 
 	var kmodReady = kmods.filter(function(m) { return m.loaded; }).length;
 	var toolReady = tools.filter(function(t) { return t.present; }).length;
@@ -132,6 +134,30 @@ function renderLiveVpn(container, data) {
 				]
 			),
 			q.card(
+				_('Kernel TLS (kTLS) & Hardware TRNG'),
+				q.badge(
+					(ktls.available || trng.available)
+						? ((ktls.available ? 'kTLS' : '') + (ktls.available && trng.available ? ' · ' : '') + (trng.available ? 'TRNG' : ''))
+						: _('Unavailable'),
+					(ktls.available || trng.available) ? 'good' : 'warn'
+				),
+				[
+					E('div', { class: 'aq-kpi' }, [
+						(trng.current || _('No HW TRNG')) + (trng.quality != null ? (' (q=' + trng.quality + ')') : '')
+					]),
+					E('p', { class: 'aq-note' }, [
+						_('kTLS: %s · GHASH: %s · TRNG IRQs: %s').format(
+							ktls.available
+								? ('rx_inplace=' + (ktls.rx_inplace === true ? 'Y' : (ktls.rx_inplace === false ? 'N' : '—')) +
+								   ', TX/RX ' + fmtNum(ktls.tx_sw || 0) + '/' + fmtNum(ktls.rx_sw || 0))
+								: _('Not loaded'),
+							crypto.ghash_4x_neon ? _('4x ARMv8 NEON') : _('Default'),
+							fmtNum(trng.irqs || 0)
+						)
+					])
+				]
+			),
+			q.card(
 				_('Kernel Modules & Userspace Daemons'),
 				(kmodReady === kmods.length && toolReady === tools.length && (kmods.length + tools.length) > 0)
 					? q.badge(_('All Ready'), 'good')
@@ -208,8 +234,8 @@ return view.extend({
 		var combinedLive = E('div', {}, [ liveMount, npuMount ]);
 
 		return q.setupLivePage(
-			_('VPN Stack & EIP-93 Hardware Crypto Engine'),
-			_('Live telemetry for Airoha EIP-93 (1fb70000.crypto) hardware ciphers, VPN kernel modules, userspace daemons, and active tunnel interfaces.'),
+			_('Crypto, VPN & Hardware TRNG'),
+			_('Live telemetry for Airoha EIP-93 (1fb70000.crypto), kTLS in-place RX, 4x NEON GHASH, Hardware TRNG (1faa1000.rng), and active VPN tunnel interfaces.'),
 			combinedLive,
 			function(next) {
 				renderLiveVpn(liveMount, next);

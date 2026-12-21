@@ -1510,7 +1510,7 @@ function openRuleDrilldownModal(spec, hints, dpiAvail) {
 				]),
 				E('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [
 					dpiAvail ? E('a', {
-						href: L.url('admin/network/airoha_audit'),
+						href: L.url('admin/network/airoha_qos/audit'),
 						class: 'btn cbi-button aq-btn-sm'
 					}, [_('Hardware Audit ↗')]) : null,
 					E('a', {
@@ -2139,7 +2139,7 @@ return view.extend({
 				]),
 				E('div', { class: 'aq-actions-row' }, [
 					dpiAvail ? E('a', { href: L.url('admin/network/airoha_qos/applimit'), class: 'btn cbi-button cbi-button-action aq-btn-sm' }, [_('App & Domain Limits ↗')]) : null,
-					dpiAvail ? E('a', { href: L.url('admin/network/airoha_audit'), class: 'btn cbi-button aq-btn-sm' }, [_('Hardware Audit ↗')]) : null,
+					dpiAvail ? E('a', { href: L.url('admin/network/airoha_qos/audit'), class: 'btn cbi-button aq-btn-sm' }, [_('Hardware Audit ↗')]) : null,
 					E('a', { href: L.url('admin/network/airoha_qos/conntrack'), class: 'btn cbi-button aq-btn-sm' }, [_('Inspect Live Connections ↗')]),
 					E('a', { href: L.url('admin/network/airoha_qos/cockpit'), class: 'btn cbi-button aq-btn-sm' }, [_('Scenario Presets ↗')])
 				])

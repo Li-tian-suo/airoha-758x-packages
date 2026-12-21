@@ -530,3 +530,6 @@ msgstr "看门狗心跳：%s"
 
 msgid "Not Run"
 msgstr "未运行"
+
+msgid "Hardware Acceleration"
+msgstr "硬件加速引擎"

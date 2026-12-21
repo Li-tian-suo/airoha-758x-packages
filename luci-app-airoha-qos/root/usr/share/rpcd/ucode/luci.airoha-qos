@@ -901,9 +901,10 @@ function is_cmdline_running(prog_name) {
 }
 
 function read_crypto_status() {
+	let crypto_raw = readfile('/proc/crypto') || '';
 	let hw = qos.parse_airoha_eip93(
 		'/sys/bus/platform/devices/1fb70000.crypto',
-		readfile('/proc/crypto'),
+		crypto_raw,
 		readfile('/proc/interrupts')
 	);
 	let algos = hw.algorithms || [];
@@ -916,8 +917,14 @@ function read_crypto_status() {
 		}
 	}
 	let ktls_raw = readfile('/proc/net/tls_stat');
+	let ktls_rx_inplace_raw = readfile('/sys/module/tls/parameters/rx_inplace');
+	let ktls_rx_aligned_raw = readfile('/sys/module/tls/parameters/rx_aligned_output');
+	let ktls_rx_inplace = ktls_rx_inplace_raw != null ? (uc(trim(ktls_rx_inplace_raw)) == 'Y' || trim(ktls_rx_inplace_raw) == '1') : null;
+	let ktls_rx_aligned = ktls_rx_aligned_raw != null ? (uc(trim(ktls_rx_aligned_raw)) == 'Y' || trim(ktls_rx_aligned_raw) == '1') : null;
 	let ktls = {
-		available: ktls_raw != null,
+		available: ktls_raw != null || ktls_rx_inplace != null,
+		rx_inplace: ktls_rx_inplace,
+		rx_aligned_output: ktls_rx_aligned,
 		curr_tx_sw: 0,
 		curr_rx_sw: 0,
 		tx_sw: 0,
@@ -933,6 +940,26 @@ function read_crypto_status() {
 			else if (km[1] == 'TlsRxSw') ktls.rx_sw = +km[2];
 		}
 	}
+	let ghash_4x_neon = (index(lc(crypto_raw), 'ghash-neon') >= 0);
+	let trng_cur = trim(readfile('/sys/class/misc/hw_random/rng_current') || '');
+	let trng_qual_raw = readfile('/sys/class/misc/hw_random/rng_quality');
+	let trng_irqs = 0;
+	let intr_raw = readfile('/proc/interrupts') || '';
+	for (let line in split(intr_raw, '\n')) {
+		if (index(line, '1faa1000.rng') >= 0) {
+			let cols = split(trim(line), /\s+/);
+			for (let i = 1; i < length(cols); i++) {
+				if (match(cols[i], /^[0-9]+$/)) trng_irqs += +cols[i];
+				else break;
+			}
+		}
+	}
+	let trng = {
+		available: length(trng_cur) > 0 && trng_cur != 'none',
+		current: length(trng_cur) > 0 ? trng_cur : null,
+		quality: trng_qual_raw != null ? +trim(trng_qual_raw) : null,
+		irqs: trng_irqs
+	};
 	return {
 		available: hw.available,
 		supported: hw.supported,
@@ -941,9 +968,11 @@ function read_crypto_status() {
 		hw_total,
 		clk_mhz: null,
 		irqs: hw.irq_total || 0,
+		ghash_4x_neon,
 		algos,
 		hw,
-		ktls
+		ktls,
+		trng
 	};
 }
 
@@ -1022,6 +1051,8 @@ function read_tx_offload() {
 		fullcone: fw4.fullcone
 	};
 
+	let lan_10g_ppe_raw = readfile('/sys/module/airoha_eth/parameters/lan_10g_ppe_mode');
+	let lan_10g_ppe_mode = lan_10g_ppe_raw != null ? +trim(lan_10g_ppe_raw) : null;
 	return {
 		available,
 		tx_csum: nic ? !!nic.tx_csum : false,
@@ -1039,6 +1070,7 @@ function read_tx_offload() {
 		vpn_offload: false,
 		clear_on_free: false,
 		ppe,
+		lan_10g_ppe_mode,
 		srcmac,
 		flowtable: fw4.flowtable_ft,
 		bridge_flowtable: fw4.bridge_fb,

@@ -82,7 +82,7 @@ return view.extend({
 
 		var refreshBtn = ahui.button(_('Refresh'), { icon: 'refresh', small: true });
 		var openNpuLink = E('a', {
-			href: L.url('admin/network/airoha-npu'),
+			href: L.url('admin/network/airoha_accel/npu'),
 			'class': 'ah-btn ah-btn-sm'
 		}, [_('Configure OpenNPU ↗')]);
 		var addGroupBtn = ahui.button(_('Add Group'), { kind: 'primary', icon: 'plus', disabled: !L.hasViewPermission() });

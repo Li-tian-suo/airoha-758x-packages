@@ -389,9 +389,9 @@ return view.extend({
 			var navCard = q.card(_('Related Hardware & Security Views'), null, [
 				E('div', { style: 'display:flex;flex-wrap:wrap;gap:8px' }, [
 					E('a', { href: L.url('admin/network/airoha_qos/ports'), class: 'btn cbi-button aq-btn-sm' }, [_('Port 8-VoQ Shaping & Autorate')]),
-					E('a', { href: L.url('admin/network/airoha_dos'), class: 'btn cbi-button aq-btn-sm' }, [_('DoS & Flood Protection (Netfilter)')]),
-					E('a', { href: L.url('admin/network/airoha_mirror'), class: 'btn cbi-button aq-btn-sm' }, [_('Port Traffic Mirroring')]),
-					E('a', { href: L.url('admin/network/airoha_qos/offload'), class: 'btn cbi-button aq-btn-sm' }, [_('Hardware Acceleration & Offload')])
+					E('a', { href: L.url('admin/network/airoha_qos/dos'), class: 'btn cbi-button aq-btn-sm' }, [_('DoS & Flood Protection (Netfilter)')]),
+					E('a', { href: L.url('admin/network/airoha_qos/mirror'), class: 'btn cbi-button aq-btn-sm' }, [_('Port Traffic Mirroring')]),
+					E('a', { href: L.url('admin/network/airoha_accel/offload'), class: 'btn cbi-button aq-btn-sm' }, [_('Forwarding Offload')])
 				])
 			]);
 

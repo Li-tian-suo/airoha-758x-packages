@@ -715,6 +715,52 @@ body.dark .ah-widget {
 	overflow: hidden;
 }
 
+.ah-bar-track {
+	position: relative;
+	width: 100%;
+	height: 10px;
+	border-radius: var(--ah-r-pill);
+	overflow: hidden;
+	background-color: var(--ah-elevated);
+	background-image: repeating-linear-gradient(
+		-45deg,
+		transparent 0 4px,
+		rgba(113, 113, 122, 0.22) 4px 5.5px
+	);
+	display: flex;
+	align-items: stretch;
+}
+
+.ah-bar-fill {
+	height: 100%;
+	border-radius: var(--ah-r-pill);
+	background: var(--ah-accent-fill);
+	transition: width 200ms ease;
+	flex-shrink: 0;
+}
+
+.ah-bar-stacked {
+	gap: 2px;
+}
+
+.ah-bar-seg {
+	height: 100%;
+	border-radius: 3px;
+	flex-shrink: 1;
+	min-width: 2px;
+	transition: width 200ms ease;
+}
+
+.ah-bar-seg:first-child {
+	border-top-left-radius: var(--ah-r-pill);
+	border-bottom-left-radius: var(--ah-r-pill);
+}
+
+.ah-bar-seg:last-child {
+	border-top-right-radius: var(--ah-r-pill);
+	border-bottom-right-radius: var(--ah-r-pill);
+}
+
 .ah-sparkline {
 	width: 100%;
 	height: 44px;

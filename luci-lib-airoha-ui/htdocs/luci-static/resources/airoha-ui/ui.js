@@ -268,92 +268,63 @@ function sparkline(values, opts) {
 	]);
 }
 
-/* Capacity / progress bar with 45-degree diagonal hatch on remaining track. */
+/* Capacity / progress bar with true 45-degree diagonal hatch on remaining track. */
 function capacityBar(used, total, opts) {
 	opts = opts || {};
 	var u = Math.max(0, Number(used) || 0);
 	var t = Math.max(1, Number(total) || 1);
 	var pct = Math.max(0, Math.min(100, (u / t) * 100));
-	var patId = 'ah-hatch-' + (++svgIdSeq);
 	var fillTone = opts.tone ? ('var(--ah-' + opts.tone + ')') : 'var(--ah-accent-fill)';
 
-	var svg = svgEl('svg', {
-		'class': 'ah-svg-bar',
-		viewBox: '0 0 200 10',
-		preserveAspectRatio: 'none',
-		'aria-hidden': 'true'
-	}, [
-		svgEl('defs', {}, [
-			svgEl('pattern', {
-				id: patId, width: '6', height: '6',
-				patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'
-			}, [
-				svgEl('line', {
-					x1: '0', y1: '0', x2: '0', y2: '6',
-					stroke: 'var(--ah-text-3)', 'stroke-width': '1.5', 'stroke-opacity': '0.24'
-				})
-			])
-		]),
-		svgEl('rect', { x: '0', y: '0', width: '200', height: '10', rx: '4', fill: 'var(--ah-elevated)' }),
-		svgEl('rect', { x: '0', y: '0', width: '200', height: '10', rx: '4', fill: 'url(#' + patId + ')' }),
-		pct > 0 ? svgEl('rect', {
-			x: '0', y: '0', width: ((pct / 100) * 200).toFixed(1), height: '10', rx: '4', fill: fillTone
-		}) : null
-	]);
+	var bar = E('div', {
+		'class': 'ah-bar-track',
+		role: 'progressbar',
+		'aria-valuemin': '0',
+		'aria-valuemax': '100',
+		'aria-valuenow': pct.toFixed(1)
+	}, pct > 0 ? [
+		E('div', {
+			'class': 'ah-bar-fill',
+			style: 'width:' + pct.toFixed(2) + '%;background:' + fillTone
+		})
+	] : []);
 
 	if (!opts.label && !opts.rightText)
-		return svg;
+		return bar;
 
 	return E('div', { 'class': 'ah-bar-wrap' }, [
 		E('div', { 'class': 'ah-bar-meta' }, [
 			E('span', {}, [String(opts.label || '')]),
 			E('span', { 'class': 'ah-num' }, [String(opts.rightText || (pct.toFixed(1) + '%'))])
 		]),
-		svg
+		bar
 	]);
 }
 
-/* Segmented stacked bar with 45-degree hatch remainder. */
+/* Segmented stacked bar with true 45-degree hatch remainder. */
 function stackedBar(segments, total, opts) {
 	opts = opts || {};
 	var t = Math.max(1, Number(total) || 1);
-	var patId = 'ah-shatch-' + (++svgIdSeq);
-	var x = 0;
-	var rects = [
-		svgEl('defs', {}, [
-			svgEl('pattern', {
-				id: patId, width: '6', height: '6',
-				patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)'
-			}, [
-				svgEl('line', {
-					x1: '0', y1: '0', x2: '0', y2: '6',
-					stroke: 'var(--ah-text-3)', 'stroke-width': '1.5', 'stroke-opacity': '0.22'
-				})
-			])
-		]),
-		svgEl('rect', { x: '0', y: '0', width: '200', height: '10', rx: '4', fill: 'var(--ah-elevated)' }),
-		svgEl('rect', { x: '0', y: '0', width: '200', height: '10', rx: '4', fill: 'url(#' + patId + ')' })
-	];
+	var usedPct = 0;
+	var segEls = [];
 
 	(segments || []).forEach(function (seg) {
 		var val = Math.max(0, Number(seg.value) || 0);
 		if (!val) return;
-		var segW = Math.min(200 - x, (val / t) * 200);
-		if (segW <= 0) return;
-		rects.push(svgEl('rect', {
-			x: x.toFixed(1), y: '0', width: Math.max(1.5, segW - 1).toFixed(1), height: '10', rx: '3',
-			fill: seg.color || (seg.tone ? ('var(--ah-' + seg.tone + ')') : 'var(--ah-accent-fill)'),
-			'fill-opacity': seg.opacity != null ? String(seg.opacity) : '1'
-		}));
-		x += segW;
+		var segPct = Math.min(100 - usedPct, (val / t) * 100);
+		if (segPct <= 0) return;
+		var color = seg.color || (seg.tone ? ('var(--ah-' + seg.tone + ')') : 'var(--ah-accent-fill)');
+		var style = 'width:' + segPct.toFixed(2) + '%;background:' + color;
+		if (seg.opacity != null)
+			style += ';opacity:' + String(seg.opacity);
+		segEls.push(E('div', { 'class': 'ah-bar-seg', style: style }));
+		usedPct += segPct;
 	});
 
-	var bar = svgEl('svg', {
-		'class': 'ah-svg-bar',
-		viewBox: '0 0 200 10',
-		preserveAspectRatio: 'none',
+	var bar = E('div', {
+		'class': 'ah-bar-track ah-bar-stacked',
 		'aria-hidden': 'true'
-	}, rects);
+	}, segEls);
 
 	if (!opts.legend)
 		return bar;

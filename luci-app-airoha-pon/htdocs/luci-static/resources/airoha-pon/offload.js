@@ -1802,10 +1802,10 @@ function renderOffloadCard(ov, opt) {
 			icon: 'cpu',
 			badge: pillHost,
 			actions: [
-				navLink(_('Hardware Offload'), 'admin/network/airoha-offload', 'zap'),
-				navLink(_('Diagnostics'), 'admin/onu/diagnostics', 'eye'),
-				navLink(_('Traffic Audit'), 'admin/network/airoha_audit', 'activity'),
-				navLink(_('OpenNPU'), 'admin/network/airoha-npu', 'cpu'),
+				navLink(_('Hardware Acceleration'), 'admin/network/airoha_accel/offload', 'zap'),
+				navLink(_('Optical Diagnostics'), 'admin/onu/diagnostics', 'eye'),
+				navLink(_('Traffic Audit'), 'admin/network/airoha_qos/audit', 'activity'),
+				navLink(_('OpenNPU'), 'admin/network/airoha_accel/npu', 'cpu'),
 				navLink(_('Firewall'), 'admin/network/firewall', 'shield')
 			]
 		});

@@ -245,11 +245,11 @@ return view.extend({
 						E('span', { class: 'aq-note', style: 'margin:0;font-weight:600' }, [
 							_('Group Meter Traffic (%s total):').format(qos.formatBytes(auditMib.total_bytes || 0))
 						]),
-						dpiAvail ? E('a', { href: L.url('admin/network/airoha_audit'), class: 'btn cbi-button aq-btn-sm' }, [_('Open Network Behavior Audit ↗')]) : null
+						dpiAvail ? E('a', { href: L.url('admin/network/airoha_qos/audit'), class: 'btn cbi-button aq-btn-sm' }, [_('Open Network Behavior Audit ↗')]) : null
 					]),
 					E('div', { class: 'aq-pill-cloud' }, pol2Pills)
 				]) : (dpiAvail ? E('div', { class: 'aq-actions-row' }, [
-					E('a', { href: L.url('admin/network/airoha_audit'), class: 'btn cbi-button aq-btn-sm' }, [_('Open Network Behavior Audit ↗')])
+					E('a', { href: L.url('admin/network/airoha_qos/audit'), class: 'btn cbi-button aq-btn-sm' }, [_('Open Network Behavior Audit ↗')])
 				]) : null)
 			]);
 

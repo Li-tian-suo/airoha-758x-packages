@@ -48,6 +48,14 @@ function renderLiveOffload(container, data, onRefresh) {
 	var ppe1Text = ppe.ppe1_active === false ? _('Standby') : (ppeActive ? _('Active') : _('Standby'));
 	var ppe2Text = ppe.ppe2_active === false ? _('Standby') : (ppeActive ? _('Active') : _('Standby'));
 	var unbindAge = ppe.unbind_age != null ? ppe.unbind_age : (ppe.age != null ? ppe.age : null);
+	var ppe10gMode = txOffload.lan_10g_ppe_mode;
+	var ppe10gLabels = {
+		0: _('QDMA0 DRAM (mode 0)'),
+		1: _('QDMA0 SRAM FastPath (mode 1)'),
+		2: _('Direct PSE→GDMA L2 (mode 2)'),
+		3: _('Direct PSE→GDMA All (mode 3)')
+	};
+	var ppe10gText = (ppe10gMode != null && ppe10gLabels[ppe10gMode]) ? ppe10gLabels[ppe10gMode] : (ppe10gMode != null ? String(ppe10gMode) : null);
 
 	var ppeCard = q.card(
 		_('PPE2 Hardware Flow Table & fw4 Offload'),
@@ -71,7 +79,7 @@ function renderLiveOffload(container, data, onRefresh) {
 					fullconeOn ? _('On') : _('Off'),
 					unbindAge != null ? (String(unbindAge) + 's') : '—',
 					srcmacVal != null ? fmtNum(srcmacVal) : '—'
-				)
+				) + (ppe10gText ? (' · 10G LAN PPE: ' + ppe10gText) : '')
 			]),
 			(wanDev && wanInFt === false) ? E('div', { class: 'aq-notice', style: 'margin:8px 0 0' }, [
 				q.badge(_('WAN Not in Flowtable'), 'warn'),
@@ -81,8 +89,8 @@ function renderLiveOffload(container, data, onRefresh) {
 			E('div', { class: 'aq-actions-row' }, [
 				E('a', { href: L.url('admin/network/firewall'), class: 'btn cbi-button aq-btn-sm' }, [_('Firewall')]),
 				E('a', { href: L.url('admin/onu/iptv'), class: 'btn cbi-button aq-btn-sm' }, [_('IPTV')]),
-				E('a', { href: L.url('admin/network/airoha_vpn'), class: 'btn cbi-button aq-btn-sm' }, [_('VPN & Crypto')]),
-				E('a', { href: L.url('admin/network/airoha_qos/te'), class: 'btn cbi-button aq-btn-sm' }, [_('Hardware Pipeline')])
+				E('a', { href: L.url('admin/network/airoha_accel/crypto'), class: 'btn cbi-button aq-btn-sm' }, [_('Crypto, VPN & TRNG')]),
+				E('a', { href: L.url('admin/network/airoha_accel/pipeline'), class: 'btn cbi-button aq-btn-sm' }, [_('Hardware Pipeline')])
 			])
 		]
 	);

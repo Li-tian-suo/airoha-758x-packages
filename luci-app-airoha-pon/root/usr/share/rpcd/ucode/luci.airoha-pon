@@ -948,7 +948,8 @@ function serdes_scan(req) {
 	const a = req.args ?? {};
 	const pcs = trim('' + (a.pcs ?? ''));
 	const lane = as_int(a.lane);
-	const mode = lc(trim('' + (a.mode ?? 'eo')));
+	const mode_raw = lc(trim('' + (a.mode ?? 'eo')));
+	const mode = (mode_raw == 'prbs') ? 'prbs_status' : mode_raw;
 	const req_step = as_int(a.eye_step) ?? 8;
 
 	if (!match(pcs, /^[0-9a-f]{4,16}\.pcs$/))
@@ -984,8 +985,8 @@ function serdes_scan(req) {
 	}
 
 	if (mode == 'eye2d') {
-		let step = 8;
-		if (req_step == 2 || req_step == 4 || req_step == 8 || req_step == 16)
+		let step = 4;
+		if (req_step == 1 || req_step == 2 || req_step == 4 || req_step == 8 || req_step == 16)
 			step = req_step;
 		write_sysfs_str(lane_dir + '/eye_step', '' + step + '\n');
 		const raw = readfile(lane_dir + '/eye_2d');
@@ -1000,9 +1001,11 @@ function serdes_scan(req) {
 			const mr = match(rline, /^\s*([+-]?[0-9]+)\s*\|([^|]+)\|$/);
 			if (mr) {
 				const cells = mr[2];
-				for (let i = 0; i < length(cells); i++) {
-					if (substr(cells, i, 1) == '?')
-						timeout_points++;
+				if (index(cells, '?') >= 0) {
+					for (let i = 0; i < length(cells); i++) {
+						if (substr(cells, i, 1) == '?')
+							timeout_points++;
+					}
 				}
 				push(rows, { y: as_int(replace(mr[1], /^\+/, '')) ?? 0, cells: cells });
 				continue;
@@ -4161,6 +4164,15 @@ function diagnostics() {
 	return res;
 }
 
+function read_hw_health() {
+	return {
+		ok: true,
+		fault_log: read_fault_log(),
+		serdes_pma: read_serdes_pma(),
+		hw_peripherals: read_hw_peripherals()
+	};
+}
+
 function read_cpufreq_state() {
 	const policies = [];
 	const dirs = glob('/sys/devices/system/cpu/cpufreq/policy*') ?? [];
@@ -4209,7 +4221,7 @@ function read_cpufreq_state() {
 		ok: true,
 		policies: policies,
 		thermals: read_thermals(),
-		hw_peripherals: read_hw_peripherals(),
+		hwmon: read_hwmon(),
 		config: cfg
 	};
 }
@@ -4433,6 +4445,12 @@ return {
 		},
 		cpufreq: {
 			call: read_cpufreq_state
+		},
+		hwPeripherals: {
+			call: read_hw_peripherals
+		},
+		hwHealth: {
+			call: read_hw_health
 		},
 		setMode: {
 			args: { mode: 0 },

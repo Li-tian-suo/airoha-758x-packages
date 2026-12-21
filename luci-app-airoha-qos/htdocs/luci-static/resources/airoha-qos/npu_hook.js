@@ -147,7 +147,7 @@ return baseclass.extend({
 								extraText
 							]),
 							E('a', {
-								href: L.url('admin/network/airoha-npu'),
+								href: L.url('admin/network/airoha_accel/npu'),
 								class: 'btn cbi-button aq-btn-sm'
 							}, [_('Configure OpenNPU ↗')])
 						])
@@ -192,7 +192,7 @@ return baseclass.extend({
 				}
 				dom.content(container, [
 					E('a', {
-						href: L.url('admin/network/airoha-npu'),
+						href: L.url('admin/network/airoha_accel/npu'),
 						class: 'aq-badge' + tone,
 						style: 'text-decoration:none;cursor:pointer',
 						title: tip

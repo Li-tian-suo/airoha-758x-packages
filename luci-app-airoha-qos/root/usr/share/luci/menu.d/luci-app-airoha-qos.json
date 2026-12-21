@@ -1,6 +1,6 @@
 {
 	"admin/network/airoha_qos": {
-		"title": "Smart Hardware SQM",
+		"title": "Smart SQM & Security",
 		"order": 58,
 		"action": {
 			"type": "firstchild"
@@ -76,51 +76,21 @@
 			"acl": [ "luci-app-airoha-qos" ]
 		}
 	},
-	"admin/network/airoha_qos/te": {
-		"title": "Hardware Pipeline (QDMA/IFC)",
-		"order": 60,
+	"admin/network/airoha_qos/audit": {
+		"title": "Network Behavior Audit",
+		"order": 55,
 		"action": {
 			"type": "view",
-			"path": "airoha-qos/te"
+			"path": "airoha-qos/audit"
 		},
 		"depends": {
-			"acl": [ "luci-app-airoha-qos" ]
+			"acl": [ "luci-app-airoha-qos" ],
+			"fs": { "/proc/airoha_dpi/status": "file" }
 		}
 	},
-	"admin/network/airoha_offload": {
-		"title": "Hardware Offload",
-		"order": 59,
-		"action": {
-			"type": "view",
-			"path": "airoha-qos/offload"
-		},
-		"depends": {
-			"acl": [ "luci-app-airoha-qos" ]
-		}
-	},
-	"admin/network/airoha-offload": {
-		"action": {
-			"type": "alias",
-			"path": "admin/network/airoha_offload"
-		},
-		"depends": {
-			"acl": [ "luci-app-airoha-qos" ]
-		}
-	},
-	"admin/network/airoha_vpn": {
-		"title": "VPN & EIP-93 Crypto",
-		"order": 60,
-		"action": {
-			"type": "view",
-			"path": "airoha-qos/vpn"
-		},
-		"depends": {
-			"acl": [ "luci-app-airoha-qos" ]
-		}
-	},
-	"admin/network/airoha_dos": {
+	"admin/network/airoha_qos/dos": {
 		"title": "DoS & Flood Protection",
-		"order": 61,
+		"order": 60,
 		"action": {
 			"type": "view",
 			"path": "airoha-qos/dos"
@@ -129,9 +99,9 @@
 			"acl": [ "luci-app-airoha-qos" ]
 		}
 	},
-	"admin/network/airoha_mirror": {
+	"admin/network/airoha_qos/mirror": {
 		"title": "Port Traffic Mirroring",
-		"order": 62,
+		"order": 65,
 		"action": {
 			"type": "view",
 			"path": "airoha-qos/mirror"
@@ -140,12 +110,104 @@
 			"acl": [ "luci-app-airoha-qos" ]
 		}
 	},
-	"admin/network/airoha_audit": {
-		"title": "Network Behavior Audit",
-		"order": 63,
+	"admin/network/airoha_accel": {
+		"title": "Hardware Acceleration",
+		"order": 59,
+		"action": {
+			"type": "firstchild"
+		}
+	},
+	"admin/network/airoha_accel/offload": {
+		"title": "Forwarding Offload",
+		"order": 10,
 		"action": {
 			"type": "view",
-			"path": "airoha-qos/audit"
+			"path": "airoha-qos/offload"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_accel/crypto": {
+		"title": "Crypto, VPN & TRNG",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "airoha-qos/vpn"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_accel/pipeline": {
+		"title": "Hardware Pipeline (QDMA/IFC)",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "airoha-qos/te"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_qos/te": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_accel/pipeline"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_offload": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_accel/offload"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha-offload": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_accel/offload"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_vpn": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_accel/crypto"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_dos": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_qos/dos"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_mirror": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_qos/mirror"
+		},
+		"depends": {
+			"acl": [ "luci-app-airoha-qos" ]
+		}
+	},
+	"admin/network/airoha_audit": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha_qos/audit"
 		},
 		"depends": {
 			"acl": [ "luci-app-airoha-qos" ],

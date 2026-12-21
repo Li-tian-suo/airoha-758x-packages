@@ -1,7 +1,7 @@
 {
-	"admin/network/airoha_pon_bridge": {
+	"admin/onu/bridge": {
 		"title": "PON L2 Bridge",
-		"order": 65,
+		"order": 40,
 		"action": {
 			"type": "view",
 			"path": "airoha-pon-bridge/bridge"
@@ -10,10 +10,10 @@
 			"acl": [ "luci-app-airoha-pon-bridge" ]
 		}
 	},
-	"admin/onu/bridge": {
+	"admin/network/airoha_pon_bridge": {
 		"action": {
 			"type": "alias",
-			"path": "admin/network/airoha_pon_bridge"
+			"path": "admin/onu/bridge"
 		},
 		"depends": {
 			"acl": [ "luci-app-airoha-pon-bridge" ]

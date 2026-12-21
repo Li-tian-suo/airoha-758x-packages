@@ -2751,6 +2751,12 @@ msgstr "步进 4（标准 · 32×32）"
 msgid "Step 2 (Fine · 64×64)"
 msgstr "步进 2（精细 · 64×64）"
 
+msgid "Step 1 (Native · 128×128 · ~15s)"
+msgstr "步进 1（原生满分辨率 · 128×128 · ~15s）"
+
+msgid "Scanning 128×128 Native Eye (~15s)…"
+msgstr "正在采集 128×128 原生眼图（约 15 秒）…"
+
 msgid "Run EO Scan"
 msgstr "运行 EO 扫描"
 
@@ -3251,3 +3257,123 @@ msgstr "确定要清空闪存中所有已持久化的异常记录吗？"
 
 msgid "Automatically persists xPON/GDM2/FE recovery faults, PBUS/RBUS bus errors, active PON link drops, thermal trips, and kernel crashes to UBIFS flash across reboots. Excludes LOID, passwords, and factory secrets."
 msgstr "跨重启自动将 xPON/GDM2/FE 恢复异常、PBUS/RBUS 总线故障、在线 PON 掉线、过温告警与内核崩溃持久化至 UBIFS 闪存，不包含 LOID、密码和出厂密钥。"
+
+msgid "Hardware Breathing LED"
+msgstr "硬件呼吸灯"
+
+msgid "Active Breathing Channels"
+msgstr "活动呼吸通道"
+
+msgid "%d Active"
+msgstr "%d 路运行中"
+
+msgid "%d of %d PWM generators in use"
+msgstr "已占用 %d / %d 路 PWM 发生器"
+
+msgid "PWM sysfs unavailable"
+msgstr "PWM sysfs 不可用"
+
+msgid "CPU Overhead"
+msgstr "CPU 占用"
+
+msgid "Hardware PWM"
+msgstr "硬件 PWM"
+
+msgid "Driven autonomously by pwmchip0"
+msgstr "由 pwmchip0 硬件自主驱动"
+
+msgid "Sysfs Interface"
+msgstr "Sysfs 接口"
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Missing"
+msgstr "未检测到"
+
+msgid "PWM Breathing Generators"
+msgstr "PWM 呼吸发生器状态"
+
+msgid "Optical Diagnostics"
+msgstr "光路诊断"
+
+msgid "CPU & Thermal"
+msgstr "CPU 与温控"
+
+msgid "Hardware Health & Protection"
+msgstr "硬件诊断与保护"
+
+msgid "Hardware Acceleration"
+msgstr "硬件加速引擎"
+
+msgid "Scaling governor, hardware OPP ceiling, thermal zones, and board hwmon sensors."
+msgstr "调频策略、硬件 OPP 频率上限、温度分区与板级 hwmon 传感器监控。"
+
+msgid "Persistent flash fault blackbox, 10G SerDes PMA eye monitor, PBUS/RBUS bus health, and Dying Gasp power-loss protection."
+msgstr "闪存故障黑匣子、10G SerDes PMA 眼图监控、PBUS/RBUS 总线健康与 Dying Gasp 硬件掉电保护。"
+
+msgid "PON optical telemetry, BOSA DDMI readings, carrier recovery counters, PCS link state, and OLT ToD/PTP sync diagnostics."
+msgstr "PON 光路遥测、BOSA DDMI 读数、载波恢复计数、PCS 链路状态与 OLT ToD/PTP 授时诊断。"
+
+msgid "Fault Blackbox"
+msgstr "闪存黑匣子"
+
+msgid "records"
+msgstr "条记录"
+
+msgid "%d / %d auto-writes today"
+msgstr "今日已自动写入 %d / %d 次"
+
+msgid "PBUS / RBUS Faults"
+msgstr "PBUS / RBUS 总线异常"
+
+msgid "Faults"
+msgstr "有异常"
+
+msgid "Dying Gasp Power Rail"
+msgstr "Dying Gasp 供电轨"
+
+msgid "Alert"
+msgstr "告警"
+
+msgid "Sync On"
+msgstr "紧急落盘已开"
+
+msgid "Sync Off"
+msgstr "紧急落盘已关"
+
+msgid "10G SerDes PMA Lanes"
+msgstr "10G SerDes 通道"
+
+msgid "Non-destructive EO & 2D eye"
+msgstr "无损 EO 扫描与二维眼图"
+
+msgid "Bus Clean"
+msgstr "总线正常"
+
+msgid "Power Normal"
+msgstr "供电正常"
+
+msgid "Not installed"
+msgstr "未安装"
+
+msgid "%d events"
+msgstr "%d 次事件"
+
+msgid "Locked"
+msgstr "已锁定"
+
+msgid "Pattern / Mode"
+msgstr "码型 / 模式"
+
+msgid "Checker Flags"
+msgstr "校验标志"
+
+msgid "Reading PRBS status…"
+msgstr "正在读取 PRBS 状态…"
+
+msgid "%d timeouts"
+msgstr "%d 点超时"
+
+msgid "Selected SerDes lane is inactive or has no active RX clock — select a locked lane (SigDet + Lock) to capture the 2D eye diagram."
+msgstr "所选 SerDes 通道未激活或无接收时钟——请选择已锁定通道（SigDet + Lock）后再采集二维眼图。"

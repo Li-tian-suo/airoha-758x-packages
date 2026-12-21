@@ -9,6 +9,8 @@
 					"identity",
 					"diagnostics",
 					"cpufreq",
+					"hwPeripherals",
+					"hwHealth",
 					"ppeFlows"
 				]
 			},
