@@ -189,7 +189,7 @@ struct npu_shared {
     /* --- per-hart egress descriptor ring --- */
     struct npu_pkt_out pkt_out[NPU_HARTS_MAX][NPU_PKT_OUT_DEPTH]; /* 0x1280..0x227f */
 
-    /* --- WFO region (layout mirrored in airoha-npu-wfo/include/wfo_layout.h) --- */
+    /* --- WFO region (layout mirrored in airoha-soc-specs/include/wfo_layout.h & airoha-758x-wfo) --- */
     uint8_t wfo_region[0x3F80 - 0x2280];              /* 0x2280..0x3f7f */
 
     /* --- SQM config --- */

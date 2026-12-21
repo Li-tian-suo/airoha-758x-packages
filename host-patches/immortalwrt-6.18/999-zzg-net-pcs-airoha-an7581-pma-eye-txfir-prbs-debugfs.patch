@@ -1,0 +1,931 @@
+SPDX-License-Identifier: GPL-2.0-only
+net: pcs: airoha: add AN7581 PMA EO scan, 2D BER eye diagram, TX-FIR and PRBS debugfs
+
+Expose AN7581 10G SerDes PMA diagnostics under /sys/kernel/debug/airoha-pcs/:
+status, live 4-tap TX-FIR + RX peaking tuning, auto EO scan & LEQ sweep,
+non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
+
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1287,6 +1287,9 @@
+ #define AIROHA_PCS_PMA_RX_DEBUG_0		0x20c
+ #define   AIROHA_PCS_PMA_RO_TOGGLE		BIT(24)
+ #define AIROHA_PCS_PMA_BISTCTL_CONTROL		0x210
++#define   AIROHA_PCS_PMA_BISTCTL_IO_DATA_INV	GENMASK(25, 24)
++#define   AIROHA_PCS_PMA_BISTCTL_PAT_RX_CHECK_EN BIT(16)
++#define   AIROHA_PCS_PMA_BISTCTL_PAT_TX_EN	BIT(8)
+ #define   AIROHA_PCS_PMA_BISTCTL_PAT_SEL	GENMASK(4, 0)
+ /*        AIROHA_PCS_PMA_BISTCTL_PAT_SEL_ALL_0	FIELD_PREP_CONST(AIROHA_PCS_PMA_BISTCTL_PAT_SEL, 0x0) */
+ #define   AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS7	FIELD_PREP_CONST(AIROHA_PCS_PMA_BISTCTL_PAT_SEL, 0x1)
+@@ -1312,13 +1315,25 @@
+ #define AIROHA_PCS_PMA_BISTCTL_POLLUTION	0x220
+ #define   AIROHA_PCS_PMA_BIST_TX_DATA_POLLUTION_LATCH BIT(16)
+ #define AIROHA_PCS_PMA_BISTCTL_PRBS_INITIAL_SEED 0x224
++#define AIROHA_PCS_PMA_BISTCTL_PRBS_EVENT	0x228
++#define   AIROHA_PCS_PMA_BISTCTL_PRBS_DONE	BIT(16)
++#define   AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL	BIT(8)
++#define   AIROHA_PCS_PMA_BISTCTL_PRBS_COMPARE	BIT(0)
++#define AIROHA_PCS_PMA_BISTCTL_PRBS_ERRCNT	0x22c
++#define   AIROHA_PCS_PMA_BISTCTL_PRBS_ERR_CNT	GENMASK(15, 0)
+ #define AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL_THRESHOLD 0x230
+ #define   AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL_THRESHOLD_MASK GENMASK(15, 0)
+ #define AIROHA_PCS_PMA_RX_TORGS_DEBUG_2		0x23c
+ #define   AIROHA_PCS_PMA_PI_CAL_DATA_OUT	GENMASK(22, 16)
++#define AIROHA_PCS_PMA_RX_TORGS_DEBUG_4		0x244
++#define   AIROHA_PCS_PMA_EYECNT_RDY		BIT(24)
++#define   AIROHA_PCS_PMA_RO_VEO			GENMASK(23, 16)
++#define   AIROHA_PCS_PMA_RO_HEO			GENMASK(10, 0)
+ #define AIROHA_PCS_PMA_RX_TORGS_DEBUG_5		0x248
+ #define   AIROHA_PCS_PMA_VEO_RDY		BIT(24)
+ #define   AIROHA_PCS_PMA_HEO_RDY		BIT(16)
++#define AIROHA_PCS_PMA_RX_TORGS_DEBUG_7		0x250
++#define   AIROHA_PCS_PMA_EYECNT			GENMASK(19, 0)
+ #define AIROHA_PCS_PMA_RX_TORGS_DEBUG_9		0x258
+ #define   AIROHA_PCS_PMA_EO_Y_DONE		BIT(24)
+ #define   AIROHA_PCS_PMA_EO_X_DONE		BIT(16)
+@@ -1664,6 +1679,7 @@
+ 	struct reset_control_bulk_data rsts[AIROHA_PCS_MAX_NUM_RSTS];
+ 
+ 	struct phy *phy;
++	struct dentry *debugfs;
+ 
+ 	bool manual_rx_calib;
+ };
+@@ -1700,6 +1716,9 @@
+ 	u8 rxlock_backoff_cnt;
+ 	unsigned long rxlock_last_reset;
+ 
++	/* Debugfs 2D eye scan step (1=128x128, 4=32x32 default). */
++	u8 eye_step;
++
+ 	struct phylink_pcs pcs;
+ };
+ 
+@@ -1736,6 +1755,8 @@
+ 
+ int an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index);
+ int an7581_pcs_rxlock_workaround(struct airoha_pcs_priv *priv, int index);
++void an7581_pcs_debugfs_init(struct airoha_pcs_priv *priv);
++void an7581_pcs_debugfs_remove(struct airoha_pcs_priv *priv);
+ #else
+ static inline int an7581_pcs_alloc_regmap_fields(struct airoha_pcs_priv *priv)
+ {
+@@ -1770,6 +1791,14 @@
+ {
+ 	return 0;
+ }
++
++static inline void an7581_pcs_debugfs_init(struct airoha_pcs_priv *priv)
++{
++}
++
++static inline void an7581_pcs_debugfs_remove(struct airoha_pcs_priv *priv)
++{
++}
+ #endif
+ 
+ #ifdef CONFIG_PCS_AIROHA_AN7583
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -1381,6 +1381,11 @@
+ 	return 0;
+ }
+ 
++static void airoha_pcs_debugfs_cleanup(void *data)
++{
++	an7581_pcs_debugfs_remove(data);
++}
++
+ static int airoha_pcs_probe(struct platform_device *pdev)
+ {
+ 	const struct airoha_pcs_match_data *data;
+@@ -1523,6 +1528,15 @@
+ 	if (IS_ERR(provider))
+ 		return dev_err_probe(dev, PTR_ERR(provider), "Failed to add PCS provider\n");
+ 
++	if (device_is_compatible(dev, "airoha,an7581-pcs-eth") ||
++	    device_is_compatible(dev, "airoha,an7581-pcs-pon") ||
++	    device_is_compatible(dev, "airoha,an7581-pcs-pcie")) {
++		an7581_pcs_debugfs_init(priv);
++		ret = devm_add_action_or_reset(dev, airoha_pcs_debugfs_cleanup, priv);
++		if (ret)
++			return ret;
++	}
++
+ 	return 0;
+ }
+ 
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -3,12 +3,15 @@
+  * Copyright (c) 2024 AIROHA Inc
+  * Author: Christian Marangi <ansuelsmth@gmail.com>
+  */
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/jiffies.h>
+ #include <linux/math.h>
+ #include <linux/phy/phy.h>
+ #include <linux/phylink.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
+ 
+ #include "pcs-airoha.h"
+ 
+@@ -2322,3 +2325,795 @@
+ 	port->rxlock_last_reset = 0;
+ 	return 0;
+ }
++
++#ifdef CONFIG_DEBUG_FS
++
++struct an7581_eo_result {
++	u32 ro_heo;
++	u32 ro_veo;
++	u32 eye_el;
++	u32 eye_er;
++	s32 eye_eu;
++	s32 eye_eb;
++	s32 dac_d0;
++	s32 dac_d1;
++	s32 dac_e0;
++	s32 dac_e1;
++	s32 dac_eye;
++	s32 feos;
++	bool heo_rdy;
++	bool veo_rdy;
++	bool timed_out;
++};
++
++static s32 an7581_pcs_sign_extend_7b(u32 v)
++{
++	return (v >= 64) ? (s32)v - 128 : (s32)v;
++}
++
++static s32 an7581_pcs_sign_extend_6b(u32 v)
++{
++	return (v >= 32) ? (s32)v - 64 : (s32)v;
++}
++
++static void an7581_pcs_ro_latch(struct regmap *pcs_pma)
++{
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
++			  AIROHA_PCS_PMA_RO_TOGGLE);
++	udelay(20);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
++			AIROHA_PCS_PMA_RO_TOGGLE);
++}
++
++static int an7581_pcs_run_eo_scan(struct airoha_pcs_port *port,
++				  struct an7581_eo_result *res)
++{
++	struct airoha_pcs_priv *priv = port->priv;
++	struct regmap *pcs_pma = priv->pcs_pma[port->index];
++	u32 saved_idx0, saved_idx3, saved_eo0, saved_eo1, saved_cnt0, saved_cnt2;
++	u32 saved_fm9, saved_dm8, saved_pwdb, val;
++	int ret;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	memset(res, 0, sizeof(*res));
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0, &saved_idx0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3, &saved_idx3);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0, &saved_eo0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1, &saved_eo1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, &saved_cnt0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, &saved_cnt2);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9, &saved_fm9);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8, &saved_dm8);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, &saved_pwdb);
++
++	/* Power up the eye-monitor phase interpolator while scanning. */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB,
++			AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE_PWDB |
++			AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE_PWDB);
++
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0,
++			   AIROHA_PCS_PMA_X_MAX | AIROHA_PCS_PMA_X_MIN,
++			   FIELD_PREP(AIROHA_PCS_PMA_X_MAX, 0x240) |
++			   FIELD_PREP(AIROHA_PCS_PMA_X_MIN, 0x1c0));
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
++			AIROHA_PCS_PMA_EYE_NEXTPTS);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0,
++			   AIROHA_PCS_PMA_EYECNT_VTH | AIROHA_PCS_PMA_EYECNT_HTH,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_VTH, 0x4) |
++			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_HTH, 0x4));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1,
++			   AIROHA_PCS_PMA_EO_VTH | AIROHA_PCS_PMA_EO_HTH,
++			   FIELD_PREP(AIROHA_PCS_PMA_EO_VTH, 0x4) |
++			   FIELD_PREP(AIROHA_PCS_PMA_EO_HTH, 0x4));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
++			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTLEN,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
++			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0xd0));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
++			   AIROHA_PCS_PMA_DATA_SHIFT | AIROHA_PCS_PMA_EYECNT_FAST,
++			   AIROHA_PCS_PMA_EYECNT_FAST);
++
++	/* Trigger an EO scan pulse via force mode. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
++			  AIROHA_PCS_PMA_DISB_EYE_TOP_EN |
++			  AIROHA_PCS_PMA_DISB_EYE_RESET_PLU_O);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			  AIROHA_PCS_PMA_FORCE_EYE_TOP_EN |
++			  AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	udelay(50);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			AIROHA_PCS_PMA_FORCE_EYE_TOP_EN |
++			AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++
++	ret = regmap_read_poll_timeout(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_9,
++				       val,
++				       (val & (AIROHA_PCS_PMA_EO_X_DONE |
++					       AIROHA_PCS_PMA_EO_Y_DONE)) ==
++				       (AIROHA_PCS_PMA_EO_X_DONE |
++					AIROHA_PCS_PMA_EO_Y_DONE),
++				       500, 100000);
++	res->timed_out = (ret != 0);
++
++	an7581_pcs_ro_latch(pcs_pma);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_4, &val);
++	res->ro_heo = FIELD_GET(AIROHA_PCS_PMA_RO_HEO, val);
++	res->ro_veo = FIELD_GET(AIROHA_PCS_PMA_RO_VEO, val);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_5, &val);
++	res->heo_rdy = !!(val & AIROHA_PCS_PMA_HEO_RDY);
++	res->veo_rdy = !!(val & AIROHA_PCS_PMA_VEO_RDY);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_10, &val);
++	res->eye_el = FIELD_GET(AIROHA_PCS_PMA_EYE_EL, val);
++	res->eye_er = FIELD_GET(AIROHA_PCS_PMA_EYE_ER, val);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_11, &val);
++	res->eye_eu = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_EYE_EU, val));
++	res->eye_eb = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_EYE_EB, val));
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_ADD_RX2ANA_1, &val);
++	res->dac_eye = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_RX_DAC_EYE, val));
++	res->dac_d0 = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_RX_DAC_D0, val));
++	res->dac_d1 = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_RX_DAC_D1, val));
++	res->dac_e0 = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_RX_DAC_E0, val));
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_ADD_RX2ANA_2, &val);
++	res->dac_e1 = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_RX_DAC_E1, val));
++	res->feos = an7581_pcs_sign_extend_6b(FIELD_GET(AIROHA_PCS_PMA_RX_FEOS_OUT, val));
++
++	/* Restore PMA eye engine state. */
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9, saved_fm9);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8, saved_dm8);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0, saved_idx0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3, saved_idx3);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0, saved_eo0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1, saved_eo1);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, saved_cnt0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, saved_cnt2);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, saved_pwdb);
++
++	return 0;
++}
++
++static int an7581_pcs_status_show(struct seq_file *s, void *unused)
++{
++	struct airoha_pcs_port *port = s->private;
++	struct airoha_pcs_priv *priv = port->priv;
++	struct regmap *pcs_pma = priv->pcs_pma[port->index];
++	u32 freqdet = 0, fir0 = 0, fir1 = 0, peak = 0, gain = 0, dbg4 = 0, dbg5 = 0;
++	bool sigdet;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	guard(mutex)(&port->lock);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FREQDET, &freqdet);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C0B, &fir0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C1, &fir1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN, &peak);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_FE_GAIN_CTRL, &gain);
++	an7581_pcs_ro_latch(pcs_pma);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_4, &dbg4);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_5, &dbg5);
++	sigdet = an7581_pcs_have_rx_signal(priv, port->index);
++
++	seq_printf(s, "lane: %d\n", port->index);
++	seq_printf(s, "interface: %s\n", phy_modes(port->interface));
++	seq_printf(s, "link_speed: %d\n", port->link_speed);
++	seq_printf(s, "rx_sigdet: %u\n", sigdet ? 1 : 0);
++	seq_printf(s, "fbck_lock: %lu (fl_out=0x%04lx)\n",
++		   FIELD_GET(AIROHA_PCS_PMA_FBCK_LOCK, freqdet),
++		   FIELD_GET(AIROHA_PCS_PMA_FL_OUT, freqdet));
++	seq_printf(s, "tx_fir: cn1=%lu(sel=%u) c0b=%lu(sel=%u) c1=%lu(sel=%u) c2=%lu(sel=%u)\n",
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_CN1, fir0),
++		   !!(fir0 & AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_CN1),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C0B, fir0),
++		   !!(fir0 & AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C0B),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C1, fir1),
++		   !!(fir1 & AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C1),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C2, fir1),
++		   !!(fir1 & AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C2));
++	seq_printf(s, "rx_fe: peaking=%lu(sel=%u) gain=%lu(sel=%u)\n",
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL, peak),
++		   !!(peak & AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_RX_FE_GAIN_CTRL, gain),
++		   !!(gain & AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_GAIN_CTRL));
++	seq_printf(s, "eye_ro: heo=%lu(rdy=%u) veo=%lu(rdy=%u)\n",
++		   FIELD_GET(AIROHA_PCS_PMA_RO_HEO, dbg4),
++		   !!(dbg5 & AIROHA_PCS_PMA_HEO_RDY),
++		   FIELD_GET(AIROHA_PCS_PMA_RO_VEO, dbg4),
++		   !!(dbg5 & AIROHA_PCS_PMA_VEO_RDY));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(an7581_pcs_status);
++
++static int an7581_pcs_tx_fir_show(struct seq_file *s, void *unused)
++{
++	struct airoha_pcs_port *port = s->private;
++	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
++	u32 fir0 = 0, fir1 = 0, peak = 0, gain = 0;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	guard(mutex)(&port->lock);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C0B, &fir0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C1, &fir1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN, &peak);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_FE_GAIN_CTRL, &gain);
++
++	seq_printf(s, "cn1=%lu c0b=%lu c1=%lu c2=%lu peaking=%lu gain=%lu\n",
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_CN1, fir0),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C0B, fir0),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C1, fir1),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C2, fir1),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL, peak),
++		   FIELD_GET(AIROHA_PCS_PMA_FORCE_DA_RX_FE_GAIN_CTRL, gain));
++	seq_puts(s, "# write: \"<cn1> <c0b> <c1> <c2> [peaking [gain]]\" or \"clear\"\n");
++
++	return 0;
++}
++
++static ssize_t an7581_pcs_tx_fir_write(struct file *file,
++				       const char __user *user_buf,
++				       size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct airoha_pcs_port *port = s->private;
++	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
++	u32 cn1, c0b, c1, c2, peak = 0, gain = 0;
++	char buf[64];
++	int n;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	guard(mutex)(&port->lock);
++
++	if (sysfs_streq(buf, "clear")) {
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C0B,
++				  AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_CN1 |
++				  AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C0B);
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C1,
++				  AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C1 |
++				  AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C2);
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN,
++				  AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL);
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_FE_GAIN_CTRL,
++				  AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_GAIN_CTRL);
++		return count;
++	}
++
++	n = sscanf(buf, "%u %u %u %u %u %u", &cn1, &c0b, &c1, &c2, &peak, &gain);
++	if (n < 4 || cn1 > 31 || c0b > 63 || c1 > 63 || c2 > 31 ||
++	    (n >= 5 && peak > 15) || (n >= 6 && gain > 3))
++		return -EINVAL;
++
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C0B,
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_CN1 |
++			   AIROHA_PCS_PMA_FORCE_DA_TX_FIR_CN1 |
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C0B |
++			   AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C0B,
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_CN1 |
++			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_CN1, cn1) |
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C0B |
++			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C0B, c0b));
++
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_FIR_C1,
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C1 |
++			   AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C1 |
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C2 |
++			   AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C2,
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C1 |
++			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C1, c1) |
++			   (c2 ? AIROHA_PCS_PMA_FORCE_SEL_DA_TX_FIR_C2 : 0) |
++			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_TX_FIR_C2, c2));
++
++	if (n >= 5)
++		regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL |
++				   AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL |
++				   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL, peak));
++
++	if (n >= 6)
++		regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_FE_GAIN_CTRL,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_GAIN_CTRL |
++				   AIROHA_PCS_PMA_FORCE_DA_RX_FE_GAIN_CTRL,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_GAIN_CTRL |
++				   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_FE_GAIN_CTRL, gain));
++
++	return count;
++}
++
++static int an7581_pcs_tx_fir_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, an7581_pcs_tx_fir_show, inode->i_private);
++}
++
++static const struct file_operations an7581_pcs_tx_fir_fops = {
++	.owner = THIS_MODULE,
++	.open = an7581_pcs_tx_fir_open,
++	.read = seq_read,
++	.write = an7581_pcs_tx_fir_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int an7581_pcs_eo_scan_show(struct seq_file *s, void *unused)
++{
++	struct airoha_pcs_port *port = s->private;
++	struct an7581_eo_result res;
++	u32 width, height;
++	int ret;
++
++	guard(mutex)(&port->lock);
++
++	ret = an7581_pcs_run_eo_scan(port, &res);
++	if (ret)
++		return ret;
++
++	width = abs_diff(res.eye_er, res.eye_el);
++	height = abs_diff(res.eye_eu, res.eye_eb);
++
++	seq_printf(s, "eo_done: %u heo_rdy: %u veo_rdy: %u\n",
++		   !res.timed_out, res.heo_rdy, res.veo_rdy);
++	seq_printf(s, "heo: %u veo: %u\n", res.ro_heo, res.ro_veo);
++	seq_printf(s, "eye_el: %u eye_er: %u width: %u\n",
++		   res.eye_el, res.eye_er, width);
++	seq_printf(s, "eye_eu: %d eye_eb: %d height: %u\n",
++		   res.eye_eu, res.eye_eb, height);
++	seq_printf(s, "slicer_dac: d0=%d d1=%d e0=%d e1=%d eye=%d feos=%d\n",
++		   res.dac_d0, res.dac_d1, res.dac_e0, res.dac_e1,
++		   res.dac_eye, res.feos);
++	seq_puts(s, "# write \"optimize\" to sweep RX LEQ peaking 0..7 and apply widest eye\n");
++
++	return 0;
++}
++
++static ssize_t an7581_pcs_eo_scan_write(struct file *file,
++					const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct airoha_pcs_port *port = s->private;
++	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
++	struct an7581_eo_result res;
++	u32 saved_peak, best_peak = 0, best_width = 0, p;
++	char buf[32];
++	bool apply;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (sysfs_streq(buf, "optimize"))
++		apply = true;
++	else if (sysfs_streq(buf, "sweep"))
++		apply = false;
++	else
++		return -EINVAL;
++
++	guard(mutex)(&port->lock);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN, &saved_peak);
++
++	for (p = 0; p < 8; p++) {
++		u32 w;
++
++		regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL |
++				   AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL |
++				   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL, p));
++		usleep_range(1000, 1500);
++
++		if (an7581_pcs_run_eo_scan(port, &res))
++			continue;
++
++		w = abs_diff(res.eye_er, res.eye_el);
++		dev_info(port->priv->dev,
++			 "PCS lane%d LEQ peaking=%u: width=%u height=%u heo=%u veo=%u rdy=%u/%u\n",
++			 port->index, p, w, abs_diff(res.eye_eu, res.eye_eb),
++			 res.ro_heo, res.ro_veo, res.heo_rdy, res.veo_rdy);
++		if (res.heo_rdy && w > best_width) {
++			best_width = w;
++			best_peak = p;
++		}
++	}
++
++	if (apply && best_width > 0) {
++		regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL |
++				   AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_FE_PEAKING_CTRL |
++				   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_FE_PEAKING_CTRL, best_peak));
++		dev_info(port->priv->dev,
++			 "PCS lane%d applied optimal LEQ peaking=%u (eye width=%u)\n",
++			 port->index, best_peak, best_width);
++	} else {
++		regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_JCPLL_SDM_SCAN, saved_peak);
++	}
++
++	return count;
++}
++
++static int an7581_pcs_eo_scan_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, an7581_pcs_eo_scan_show, inode->i_private);
++}
++
++static const struct file_operations an7581_pcs_eo_scan_fops = {
++	.owner = THIS_MODULE,
++	.open = an7581_pcs_eo_scan_open,
++	.read = seq_read,
++	.write = an7581_pcs_eo_scan_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int an7581_pcs_eye_2d_show(struct seq_file *s, void *unused)
++{
++	struct airoha_pcs_port *port = s->private;
++	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
++	u32 saved_rate, saved_fll, saved_pwdb, saved_fm8, saved_dm7;
++	u32 saved_cnt0, saved_cnt2, open_pts = 0, total_pts = 0;
++	int step, y, x;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	guard(mutex)(&port->lock);
++
++	step = port->eye_step;
++	if (step != 1 && step != 2 && step != 4 && step != 8)
++		step = 4;
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL, &saved_rate);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR, &saved_fll);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, &saved_pwdb);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, &saved_fm8);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, &saved_dm7);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, &saved_cnt0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, &saved_cnt2);
++
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB,
++			AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE_PWDB |
++			AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE_PWDB);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
++			  AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
++			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTFOREVER |
++			   AIROHA_PCS_PMA_CNTLEN,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
++			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0x80));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
++			   AIROHA_PCS_PMA_DATA_SHIFT | AIROHA_PCS_PMA_EYECNT_FAST,
++			   AIROHA_PCS_PMA_EYECNT_FAST);
++
++	seq_printf(s, "# AN7581 PMA 2D BER Eye Diagram (lane%d, step=%d, legend: ' '=0 '.'<16 ':'<256 '+'<4096 '#'>=4096)\n",
++		   port->index, step);
++
++	for (y = 63; y >= -64; y -= step) {
++		u32 dac = (u32)(y & 0x7f);
++
++		regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
++				   AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE,
++				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
++				   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE, dac));
++
++		seq_printf(s, "%+3d |", y);
++
++		for (x = 0; x < 128; x += step) {
++			u32 dbg4 = 0, dbg7 = 0, err;
++			char ch;
++			int ret;
++
++			regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL,
++					   AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
++					   AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE,
++					   AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
++					   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE, x));
++
++			regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8,
++					  AIROHA_PCS_PMA_FORCE_EYECNT_RX_RST_B);
++			udelay(10);
++			regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8,
++					AIROHA_PCS_PMA_FORCE_EYECNT_RX_RST_B);
++
++			ret = regmap_read_poll_timeout(pcs_pma,
++						       AIROHA_PCS_PMA_RX_TORGS_DEBUG_4,
++						       dbg4,
++						       dbg4 & AIROHA_PCS_PMA_EYECNT_RDY,
++						       20, 1000);
++			total_pts++;
++			if (ret) {
++				ch = '?';
++			} else {
++				an7581_pcs_ro_latch(pcs_pma);
++				regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_7, &dbg7);
++				err = FIELD_GET(AIROHA_PCS_PMA_EYECNT, dbg7);
++				if (err == 0) {
++					ch = ' ';
++					open_pts++;
++				} else if (err < 16) {
++					ch = '.';
++				} else if (err < 256) {
++					ch = ':';
++				} else if (err < 4096) {
++					ch = '+';
++				} else {
++					ch = '#';
++				}
++			}
++			seq_putc(s, ch);
++		}
++		seq_puts(s, "|\n");
++	}
++
++	seq_printf(s, "# open_points=%u/%u (%u%%)\n",
++		   open_pts, total_pts,
++		   total_pts ? (open_pts * 100U) / total_pts : 0U);
++
++	/* Always restore forced eye-monitor registers. */
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL, saved_rate);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR, saved_fll);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, saved_pwdb);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, saved_fm8);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, saved_dm7);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, saved_cnt0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, saved_cnt2);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(an7581_pcs_eye_2d);
++
++static const char *an7581_pcs_prbs_pat_name(u32 pat)
++{
++	switch (pat) {
++	case 0x1: return "prbs7";
++	case 0x2: return "prbs9";
++	case 0x3: return "prbs15";
++	case 0x4: return "prbs23";
++	case 0x5: return "prbs31";
++	case 0x13: return "prbs11";
++	case 0x11: return "all1";
++	case 0x12: return "all0";
++	default: return "other";
++	}
++}
++
++static int an7581_pcs_prbs_show(struct seq_file *s, void *unused)
++{
++	struct airoha_pcs_port *port = s->private;
++	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
++	u32 ctrl = 0, mode1 = 0, ev = 0, err = 0;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	guard(mutex)(&port->lock);
++
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_BISTCTL_CONTROL, &ctrl);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_ADD_XPON_MODE_1, &mode1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_BISTCTL_PRBS_EVENT, &ev);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_BISTCTL_PRBS_ERRCNT, &err);
++
++	seq_printf(s, "pattern: %s (0x%lx)\n",
++		   an7581_pcs_prbs_pat_name(FIELD_GET(AIROHA_PCS_PMA_BISTCTL_PAT_SEL, ctrl)),
++		   FIELD_GET(AIROHA_PCS_PMA_BISTCTL_PAT_SEL, ctrl));
++	seq_printf(s, "tx_en: %u (tx_bist_gen=%u) rx_check_en: %u\n",
++		   !!(ctrl & AIROHA_PCS_PMA_BISTCTL_PAT_TX_EN),
++		   !!(mode1 & AIROHA_PCS_PMA_TX_BIST_GEN_EN),
++		   !!(ctrl & AIROHA_PCS_PMA_BISTCTL_PAT_RX_CHECK_EN));
++	seq_printf(s, "compare: %u fail: %u done: %u err_cnt: %lu\n",
++		   !!(ev & AIROHA_PCS_PMA_BISTCTL_PRBS_COMPARE),
++		   !!(ev & AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL),
++		   !!(ev & AIROHA_PCS_PMA_BISTCTL_PRBS_DONE),
++		   FIELD_GET(AIROHA_PCS_PMA_BISTCTL_PRBS_ERR_CNT, err));
++	seq_puts(s, "# WARNING: Enabling TX PRBS interrupts live traffic!\n");
++	seq_puts(s, "# write: \"<prbs7|prbs9|prbs11|prbs15|prbs23|prbs31> [tx|rx|txrx]\" | \"inject\" | \"off\"\n");
++
++	return 0;
++}
++
++static ssize_t an7581_pcs_prbs_write(struct file *file,
++				     const char __user *user_buf,
++				     size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct airoha_pcs_port *port = s->private;
++	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
++	char buf[48], pat_str[16] = { 0 }, dir_str[16] = "txrx";
++	bool tx_en = false, rx_en = false;
++	u32 pat_val;
++	int n;
++
++	if (!pcs_pma)
++		return -ENODEV;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	guard(mutex)(&port->lock);
++
++	if (sysfs_streq(buf, "off")) {
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_BISTCTL_CONTROL,
++				  AIROHA_PCS_PMA_BISTCTL_PAT_TX_EN |
++				  AIROHA_PCS_PMA_BISTCTL_PAT_RX_CHECK_EN);
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_ADD_XPON_MODE_1,
++				  AIROHA_PCS_PMA_TX_BIST_GEN_EN);
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++				  AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N);
++		udelay(20);
++		regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++				AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N);
++		return count;
++	}
++
++	if (sysfs_streq(buf, "inject")) {
++		regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_BISTCTL_POLLUTION,
++				AIROHA_PCS_PMA_BIST_TX_DATA_POLLUTION_LATCH | 0x1);
++		udelay(10);
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_BISTCTL_POLLUTION,
++				  AIROHA_PCS_PMA_BIST_TX_DATA_POLLUTION_LATCH | 0x1);
++		return count;
++	}
++
++	n = sscanf(buf, "%15s %15s", pat_str, dir_str);
++	if (n < 1)
++		return -EINVAL;
++
++	if (!strcmp(pat_str, "prbs7"))
++		pat_val = AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS7;
++	else if (!strcmp(pat_str, "prbs9"))
++		pat_val = AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS9;
++	else if (!strcmp(pat_str, "prbs11"))
++		pat_val = AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS11;
++	else if (!strcmp(pat_str, "prbs15"))
++		pat_val = AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS15;
++	else if (!strcmp(pat_str, "prbs23"))
++		pat_val = AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS23;
++	else if (!strcmp(pat_str, "prbs31"))
++		pat_val = AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS31;
++	else
++		return -EINVAL;
++
++	if (!strcmp(dir_str, "tx")) {
++		tx_en = true;
++	} else if (!strcmp(dir_str, "rx")) {
++		rx_en = true;
++	} else if (!strcmp(dir_str, "txrx")) {
++		tx_en = true;
++		rx_en = true;
++	} else {
++		return -EINVAL;
++	}
++
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_BISTCTL_ALIGN_PAT, 0x8ff1fd53);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_BISTCTL_PRBS_INITIAL_SEED, 0xff1fd53);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL_THRESHOLD,
++			   AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL_THRESHOLD_MASK,
++			   FIELD_PREP(AIROHA_PCS_PMA_BISTCTL_PRBS_FAIL_THRESHOLD_MASK, 1));
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_SS_BIST_1,
++			  AIROHA_PCS_PMA_LNX_BISTCTL_BIT_ERROR_RST_SEL |
++			  AIROHA_PCS_PMA_ANLT_PX_LNX_LT_LOS);
++
++	if (tx_en)
++		regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_ADD_XPON_MODE_1,
++				AIROHA_PCS_PMA_TX_BIST_GEN_EN);
++	else
++		regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_ADD_XPON_MODE_1,
++				  AIROHA_PCS_PMA_TX_BIST_GEN_EN);
++
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_BISTCTL_CONTROL,
++			   AIROHA_PCS_PMA_BISTCTL_PAT_SEL |
++			   AIROHA_PCS_PMA_BISTCTL_PAT_TX_EN |
++			   AIROHA_PCS_PMA_BISTCTL_PAT_RX_CHECK_EN,
++			   pat_val |
++			   (tx_en ? AIROHA_PCS_PMA_BISTCTL_PAT_TX_EN : 0) |
++			   (rx_en ? AIROHA_PCS_PMA_BISTCTL_PAT_RX_CHECK_EN : 0));
++
++	/* Reset RX BIST checker counters to start cleanly. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++			  AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N);
++	udelay(20);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SW_RST_SET,
++			AIROHA_PCS_PMA_SW_XFI_RXPCS_BIST_RST_N);
++
++	return count;
++}
++
++static int an7581_pcs_prbs_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, an7581_pcs_prbs_show, inode->i_private);
++}
++
++static const struct file_operations an7581_pcs_prbs_fops = {
++	.owner = THIS_MODULE,
++	.open = an7581_pcs_prbs_open,
++	.read = seq_read,
++	.write = an7581_pcs_prbs_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static struct dentry *an7581_pcs_dbg_root;
++
++void an7581_pcs_debugfs_init(struct airoha_pcs_priv *priv)
++{
++	int i;
++
++	if (!an7581_pcs_dbg_root)
++		an7581_pcs_dbg_root = debugfs_create_dir("airoha-pcs", NULL);
++
++	priv->debugfs = debugfs_create_dir(dev_name(priv->dev), an7581_pcs_dbg_root);
++	if (IS_ERR_OR_NULL(priv->debugfs)) {
++		priv->debugfs = NULL;
++		return;
++	}
++
++	for (i = 0; i < priv->data->num_port; i++) {
++		struct airoha_pcs_port *port = &priv->ports[i];
++		struct dentry *lane_dir;
++		char name[16];
++
++		if (!priv->pcs_pma[i])
++			continue;
++
++		port->eye_step = 4;
++		snprintf(name, sizeof(name), "lane%d", i);
++		lane_dir = debugfs_create_dir(name, priv->debugfs);
++		debugfs_create_file("status", 0444, lane_dir, port,
++				    &an7581_pcs_status_fops);
++		debugfs_create_file("tx_fir", 0644, lane_dir, port,
++				    &an7581_pcs_tx_fir_fops);
++		debugfs_create_file("eo_scan", 0644, lane_dir, port,
++				    &an7581_pcs_eo_scan_fops);
++		debugfs_create_file("eye_2d", 0444, lane_dir, port,
++				    &an7581_pcs_eye_2d_fops);
++		debugfs_create_u8("eye_step", 0644, lane_dir, &port->eye_step);
++		debugfs_create_file("prbs", 0644, lane_dir, port,
++				    &an7581_pcs_prbs_fops);
++	}
++}
++
++void an7581_pcs_debugfs_remove(struct airoha_pcs_priv *priv)
++{
++	debugfs_remove_recursive(priv->debugfs);
++	priv->debugfs = NULL;
++}
++
++#else
++
++void an7581_pcs_debugfs_init(struct airoha_pcs_priv *priv)
++{
++}
++
++void an7581_pcs_debugfs_remove(struct airoha_pcs_priv *priv)
++{
++}
++
++#endif

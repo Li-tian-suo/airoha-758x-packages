@@ -13,6 +13,7 @@ define KernelPackage/airoha-eip93
   TITLE:=Airoha EIP-93 AES skcipher crypto engine driver
   DEPENDS:=@TARGET_airoha
   MAINTAINER:=Airoha Open SoC Clean-Room Project
+  CONFLICTS:=kmod-eip93 kmod-crypto-hw-eip93
   FILES:=$(PKG_BUILD_DIR)/airoha_eip93.ko
   AUTOLOAD:=$(call AutoProbe,airoha_eip93)
 endef

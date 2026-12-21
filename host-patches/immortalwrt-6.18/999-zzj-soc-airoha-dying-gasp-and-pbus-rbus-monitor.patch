@@ -1,0 +1,898 @@
+SPDX-License-Identifier: GPL-2.0-only
+soc: airoha: add clean-room hardware Dying Gasp and PBUS/RBUS bus monitor drivers
+
+Add AN7581/EN7581 hardware Dying Gasp driver (GIC SPI 34 + NP SCU 0x84[16])
+with atomic load-shedding notifier chain and emergency sync, plus PBUS/RBUS
+hardware latency/bandwidth monitor and SPI 47 bus-timeout fault trap.
+
+--- /dev/null
++++ b/include/linux/soc/airoha/dying-gasp.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SOC_AIROHA_DYING_GASP_H
++#define _LINUX_SOC_AIROHA_DYING_GASP_H
++
++#include <linux/notifier.h>
++
++#if IS_ENABLED(CONFIG_AIROHA_DYING_GASP)
++int airoha_dying_gasp_register_notifier(struct notifier_block *nb);
++int airoha_dying_gasp_unregister_notifier(struct notifier_block *nb);
++#else
++static inline int airoha_dying_gasp_register_notifier(struct notifier_block *nb)
++{
++	return 0;
++}
++
++static inline int airoha_dying_gasp_unregister_notifier(struct notifier_block *nb)
++{
++	return 0;
++}
++#endif
++
++#endif /* _LINUX_SOC_AIROHA_DYING_GASP_H */
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -90,3 +90,29 @@
+ 	  manufacturer name, marketing name and soc name.
+ 
+ endmenu
++
++menu "Airoha SoC drivers"
++	depends on ARCH_AIROHA || COMPILE_TEST
++
++config AIROHA_DYING_GASP
++	tristate "Airoha AN7581/EN7581 Hardware Dying Gasp Support"
++	depends on OF
++	select MFD_SYSCON
++	default y if ARCH_AIROHA
++	help
++	  Say yes here to enable hardware power-fail (Dying Gasp) interrupt
++	  handling on Airoha AN7581/EN7581 SoCs. Fires an atomic load-shedding
++	  notifier chain, emits a userspace uevent, and optionally triggers
++	  an emergency filesystem sync during the capacitor hold-up window.
++
++config AIROHA_BUS_MON
++	tristate "Airoha AN7581/EN7581 PBUS/RBUS Hardware Bus Monitor"
++	depends on OF && HAS_IOMEM
++	select MFD_SYSCON
++	default y if ARCH_AIROHA
++	help
++	  Say yes here to enable the Airoha AN7581/EN7581 PBUS/RBUS hardware
++	  bus latency, bandwidth monitor, and PBUS timeout fault-address trap
++	  exposed via debugfs (/sys/kernel/debug/airoha-bus-mon/).
++
++endmenu
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -9,3 +9,5 @@
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
+ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
+ obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
++obj-$(CONFIG_AIROHA_DYING_GASP) += airoha-dying-gasp.o
++obj-$(CONFIG_AIROHA_BUS_MON) += airoha-bus-mon.o
+--- /dev/null
++++ b/drivers/soc/mediatek/airoha-dying-gasp.c
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Clean-room Hardware Dying Gasp driver for Airoha AN7581 / EN7581.
++ *
++ * Monitors the board power-fail voltage comparator interrupt (GIC SPI 34)
++ * and NP SCU status register 0x1fb00084 BIT(16) (W1C), firing an atomic
++ * kernel notifier chain for immediate load-shedding during the hold-up
++ * capacitor window, emitting a userspace uevent, and optionally triggering
++ * an emergency filesystem sync.
++ */
++
++#include <linux/atomic.h>
++#include <linux/fs.h>
++#include <linux/interrupt.h>
++#include <linux/kobject.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/soc/airoha/dying-gasp.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
++
++#define AIROHA_NP_SCU_DMTC		0x0084
++#define   AIROHA_SCU_DYING_GASP_STS	BIT(16)
++
++static ATOMIC_NOTIFIER_HEAD(airoha_dying_gasp_chain);
++
++int airoha_dying_gasp_register_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_register(&airoha_dying_gasp_chain, nb);
++}
++EXPORT_SYMBOL_GPL(airoha_dying_gasp_register_notifier);
++
++int airoha_dying_gasp_unregister_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_unregister(&airoha_dying_gasp_chain, nb);
++}
++EXPORT_SYMBOL_GPL(airoha_dying_gasp_unregister_notifier);
++
++struct airoha_dying_gasp {
++	struct device *dev;
++	struct regmap *scu;
++	int irq;
++	atomic_t events;
++	bool emergency_sync;
++	struct work_struct notify_work;
++};
++
++static void airoha_dying_gasp_work(struct work_struct *work)
++{
++	struct airoha_dying_gasp *dg =
++		container_of(work, struct airoha_dying_gasp, notify_work);
++	char *envp[] = {
++		"EVENT=DYING_GASP",
++		"POWER_FAIL=1",
++		NULL,
++	};
++
++	kobject_uevent_env(&dg->dev->kobj, KOBJ_CHANGE, envp);
++
++	if (dg->emergency_sync)
++		emergency_sync();
++}
++
++static irqreturn_t airoha_dying_gasp_irq(int irq, void *data)
++{
++	struct airoha_dying_gasp *dg = data;
++	u32 val = 0;
++
++	if (dg->scu) {
++		regmap_read(dg->scu, AIROHA_NP_SCU_DMTC, &val);
++		if (!(val & AIROHA_SCU_DYING_GASP_STS))
++			return IRQ_NONE;
++		/* W1C clear dying-gasp status latch. */
++		regmap_write(dg->scu, AIROHA_NP_SCU_DMTC,
++			     val | AIROHA_SCU_DYING_GASP_STS);
++	}
++
++	atomic_inc(&dg->events);
++	pr_emerg("airoha-dying-gasp: power failure detected (count=%d)\n",
++		 atomic_read(&dg->events));
++
++	atomic_notifier_call_chain(&airoha_dying_gasp_chain, 0, dg);
++	queue_work(system_highpri_wq, &dg->notify_work);
++
++	return IRQ_HANDLED;
++}
++
++static ssize_t events_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct airoha_dying_gasp *dg = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", atomic_read(&dg->events));
++}
++static DEVICE_ATTR_RO(events);
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct airoha_dying_gasp *dg = dev_get_drvdata(dev);
++	u32 val = 0;
++
++	if (dg->scu)
++		regmap_read(dg->scu, AIROHA_NP_SCU_DMTC, &val);
++
++	return sysfs_emit(buf, "%u\n", !!(val & AIROHA_SCU_DYING_GASP_STS));
++}
++static DEVICE_ATTR_RO(status);
++
++static ssize_t emergency_sync_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct airoha_dying_gasp *dg = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", dg->emergency_sync ? 1 : 0);
++}
++
++static ssize_t emergency_sync_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct airoha_dying_gasp *dg = dev_get_drvdata(dev);
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	dg->emergency_sync = val;
++	return count;
++}
++static DEVICE_ATTR_RW(emergency_sync);
++
++static ssize_t test_trigger_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct airoha_dying_gasp *dg = dev_get_drvdata(dev);
++	bool trigger;
++	int ret;
++
++	ret = kstrtobool(buf, &trigger);
++	if (ret)
++		return ret;
++
++	if (trigger) {
++		atomic_inc(&dg->events);
++		atomic_notifier_call_chain(&airoha_dying_gasp_chain, 1, dg);
++		queue_work(system_highpri_wq, &dg->notify_work);
++	}
++
++	return count;
++}
++static DEVICE_ATTR_WO(test_trigger);
++
++static struct attribute *airoha_dying_gasp_attrs[] = {
++	&dev_attr_events.attr,
++	&dev_attr_status.attr,
++	&dev_attr_emergency_sync.attr,
++	&dev_attr_test_trigger.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(airoha_dying_gasp);
++
++static int airoha_dying_gasp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct airoha_dying_gasp *dg;
++	u32 val = 0;
++	int ret;
++
++	dg = devm_kzalloc(dev, sizeof(*dg), GFP_KERNEL);
++	if (!dg)
++		return -ENOMEM;
++
++	dg->dev = dev;
++	dg->emergency_sync = true;
++	INIT_WORK(&dg->notify_work, airoha_dying_gasp_work);
++
++	dg->scu = syscon_regmap_lookup_by_phandle(dev->of_node, "airoha,scu");
++	if (IS_ERR(dg->scu))
++		return dev_err_probe(dev, PTR_ERR(dg->scu),
++				     "failed to lookup airoha,scu\n");
++
++	dg->irq = platform_get_irq(pdev, 0);
++	if (dg->irq < 0)
++		return dg->irq;
++
++	/* Clear any stale boot-time latch before enabling IRQ. */
++	regmap_read(dg->scu, AIROHA_NP_SCU_DMTC, &val);
++	if (val & AIROHA_SCU_DYING_GASP_STS)
++		regmap_write(dg->scu, AIROHA_NP_SCU_DMTC,
++			     val | AIROHA_SCU_DYING_GASP_STS);
++
++	platform_set_drvdata(pdev, dg);
++
++	ret = devm_request_irq(dev, dg->irq, airoha_dying_gasp_irq,
++			       IRQF_SHARED, dev_name(dev), dg);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request dying-gasp IRQ\n");
++
++	dev_info(dev, "Airoha hardware Dying Gasp armed (irq=%d, emergency_sync=1)\n",
++		 dg->irq);
++	return 0;
++}
++
++static void airoha_dying_gasp_remove(struct platform_device *pdev)
++{
++	struct airoha_dying_gasp *dg = platform_get_drvdata(pdev);
++
++	cancel_work_sync(&dg->notify_work);
++}
++
++static const struct of_device_id airoha_dying_gasp_of_match[] = {
++	{ .compatible = "airoha,an7581-dying-gasp" },
++	{ .compatible = "airoha,en7581-dying-gasp" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, airoha_dying_gasp_of_match);
++
++static struct platform_driver airoha_dying_gasp_driver = {
++	.driver = {
++		.name = "airoha-dying-gasp",
++		.of_match_table = airoha_dying_gasp_of_match,
++		.dev_groups = airoha_dying_gasp_groups,
++	},
++	.probe = airoha_dying_gasp_probe,
++	.remove = airoha_dying_gasp_remove,
++};
++module_platform_driver(airoha_dying_gasp_driver);
++
++MODULE_AUTHOR("Clean-Room AN7581 Contributors");
++MODULE_DESCRIPTION("Airoha AN7581/EN7581 Hardware Dying Gasp Driver");
++MODULE_LICENSE("GPL");
+--- /dev/null
++++ b/drivers/soc/mediatek/airoha-bus-mon.c
+@@ -0,0 +1,580 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Clean-room PBUS/RBUS Hardware Bus Latency, Bandwidth Monitor & Fault-Trap
++ * driver for Airoha AN7581 / EN7581.
++ *
++ * Hardware blocks:
++ *  - PBUS CSR & Monitor: syscon 0x1fbe3400 (21 debug counters + 3 address-window
++ *    latency monitors) + NP SCU 0x1fb0003c/58/60 & GIC SPI 47 bus-timeout trap.
++ *  - RBUS Core Monitor: 0x1fa00000 (size 0x200) — 3 per-master bandwidth
++ *    monitors across 23 SoC masters, global bus utilization, timeout status,
++ *    and 6 DMA write-buffer coherence block counters.
++ */
++
++#include <linux/atomic.h>
++#include <linux/debugfs.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++/* NP SCU PBUS fault-trap registers (0x1fb00000) */
++#define AIROHA_SCU_PBUS_FAULT_ADDR	0x003c
++#define AIROHA_SCU_PBUS_PRATIR		0x0058
++#define   AIROHA_SCU_PBUS_PRATIR_CLR	BIT(0)
++#define AIROHA_SCU_PBUS_MON_TMR		0x0060
++
++/* PBUS CSR / Monitor registers (0x1fbe3400) */
++#define AIROHA_PBUS_DBG_CNT_CLR		0x0020
++#define AIROHA_PBUS_DBG_CNT_BASE0	0x0024 /* 0..17 -> 0x24..0x68 */
++#define AIROHA_PBUS_DBG_CNT_BASE1	0x0084 /* 18..20 -> 0x84..0x8c */
++
++#define AIROHA_PBUS_MON_GLO_CFG		0x0090
++#define AIROHA_PBUS_MON_BASE(i)		(0x0094 + 0x24 * (i))
++#define AIROHA_PBUS_MON_ADDR_MAX	0x00
++#define AIROHA_PBUS_MON_ADDR_MIN	0x04
++#define AIROHA_PBUS_MON_ACC_CNT_L	0x08
++#define AIROHA_PBUS_MON_ACC_CNT_H	0x0c
++#define AIROHA_PBUS_MON_ACC_PRD_L	0x10
++#define AIROHA_PBUS_MON_ACC_PRD_H	0x14
++#define AIROHA_PBUS_MON_ACC_MAX		0x18
++#define AIROHA_PBUS_MON_ACC_TOTAL_L	0x1c
++#define AIROHA_PBUS_MON_ACC_TOTAL_H	0x20
++
++#define AIROHA_PMON_MAX			3
++#define AIROHA_PMON_ENTRY_BITS		8
++#define AIROHA_PMON_EN_OFF		0
++#define AIROHA_PMON_WR_OFF		1
++#define AIROHA_PMON_CLR_OFF		2
++#define AIROHA_PMON_MID_OFF		4
++
++/* RBUS Core Monitor registers (0x1fa00000) */
++#define AIROHA_RBUS_UTI_CTL		0x00a0
++#define AIROHA_RBUS_UTI_STS		0x00a4
++#define AIROHA_RBUS_UTI_VLD_L		0x00a8
++#define AIROHA_RBUS_UTI_IDLE_L		0x00b0
++#define AIROHA_RBUS_TIMEOUT_STS0	0x00d0
++#define AIROHA_RBUS_TIMEOUT_STS1	0x00d4
++#define AIROHA_RBUS_BLOCK_EN		0x00ec
++#define AIROHA_RBUS_BLOCK_MASK		0x00f0
++#define AIROHA_RBUS_BLOCK_CNT(n)	(0x00f4 + 4 * (n))
++#define AIROHA_RBUS_UTI_VLD_H		0x0178
++#define AIROHA_RBUS_UTI_IDLE_H		0x017c
++#define AIROHA_RBUS_MON_VLD_L(i)	(0x0180 + 8 * (i))
++#define AIROHA_RBUS_MON_VLD_H(i)	(0x0184 + 8 * (i))
++
++#define AIROHA_RMON_MAX			3
++#define AIROHA_RMON_ENTRY_BITS		8
++#define AIROHA_RMON_EN_OFF		4
++#define AIROHA_RMON_CLR_OFF		5
++#define AIROHA_RMON_MID_OFF		6
++#define AIROHA_RMON_TOTAL_EN_BIT	0
++#define AIROHA_RMON_TOTAL_CLR_BIT	1
++
++struct airoha_bus_mon {
++	struct device *dev;
++	struct regmap *pbus;
++	struct regmap *scu;
++	void __iomem *rbus;
++	int irq;
++	struct mutex lock;
++	struct dentry *debugfs;
++	atomic_t fault_count;
++	u32 last_fault_addr;
++	u32 last_pratir;
++};
++
++static irqreturn_t airoha_bus_mon_irq(int irq, void *data)
++{
++	struct airoha_bus_mon *bm = data;
++	u32 pratir = 0, addr = 0;
++
++	if (!bm->scu)
++		return IRQ_NONE;
++
++	regmap_read(bm->scu, AIROHA_SCU_PBUS_PRATIR, &pratir);
++	regmap_read(bm->scu, AIROHA_SCU_PBUS_FAULT_ADDR, &addr);
++
++	bm->last_pratir = pratir;
++	bm->last_fault_addr = addr;
++	atomic_inc(&bm->fault_count);
++
++	/* W1C acknowledge PBUS timeout interrupt. */
++	regmap_write(bm->scu, AIROHA_SCU_PBUS_PRATIR,
++		     pratir | AIROHA_SCU_PBUS_PRATIR_CLR);
++
++	dev_warn_ratelimited(bm->dev,
++			     "PBUS timeout fault #%d at addr=0x%08x (pratir=0x%08x)\n",
++			     atomic_read(&bm->fault_count), addr, pratir);
++	return IRQ_HANDLED;
++}
++
++#ifdef CONFIG_DEBUG_FS
++
++static int airoha_bm_fault_show(struct seq_file *s, void *unused)
++{
++	struct airoha_bus_mon *bm = s->private;
++	u32 tmr = 0, addr = 0, pratir = 0;
++
++	if (bm->scu) {
++		regmap_read(bm->scu, AIROHA_SCU_PBUS_MON_TMR, &tmr);
++		regmap_read(bm->scu, AIROHA_SCU_PBUS_FAULT_ADDR, &addr);
++		regmap_read(bm->scu, AIROHA_SCU_PBUS_PRATIR, &pratir);
++	}
++
++	seq_printf(s, "fault_count: %d\n", atomic_read(&bm->fault_count));
++	seq_printf(s, "last_fault_addr: 0x%08x\n", bm->last_fault_addr);
++	seq_printf(s, "last_pratir: 0x%08x\n", bm->last_pratir);
++	seq_printf(s, "cur_fault_addr: 0x%08x\n", addr);
++	seq_printf(s, "cur_pratir: 0x%08x\n", pratir);
++	seq_printf(s, "pbus_mon_tmr: 0x%08x\n", tmr);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_bm_fault);
++
++static int airoha_bm_pbus_cnt_show(struct seq_file *s, void *unused)
++{
++	struct airoha_bus_mon *bm = s->private;
++	static const char * const labels[21] = {
++		"cpu_pre_multi_issue", "cpu_post_multi_issue", "arb16p_pre_multi_issue",
++		"pcie0_rbus_bypass", "pcie0_rbus_block", "pcie0_post_multi_issue",
++		"pcie0_pre_burst", "pcie0_post_burst", "pcie1_post_multi_issue",
++		"pcie1_pre_burst", "pcie1_post_burst", "pcie2_post_multi_issue",
++		"pcie2_pre_burst", "pcie2_post_burst", "pcie1_rbus_bypass",
++		"pcie1_rbus_block", "pcie2_rbus_bypass", "pcie2_rbus_block",
++		"pcie0_pre_multi_issue", "pcie1_pre_multi_issue", "pcie2_pre_multi_issue",
++	};
++	int i;
++
++	if (!bm->pbus)
++		return -ENODEV;
++
++	for (i = 0; i < 21; i++) {
++		u32 reg = (i < 18) ? (AIROHA_PBUS_DBG_CNT_BASE0 + 4 * i) :
++				     (AIROHA_PBUS_DBG_CNT_BASE1 + 4 * (i - 18));
++		u32 val = 0;
++
++		regmap_read(bm->pbus, reg, &val);
++		seq_printf(s, "%02d %-24s: %u\n", i, labels[i], val);
++	}
++	seq_puts(s, "# write \"clear\" to reset PBUS debug counters\n");
++	return 0;
++}
++
++static ssize_t airoha_bm_pbus_cnt_write(struct file *file,
++					const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct airoha_bus_mon *bm = s->private;
++	char buf[32];
++
++	if (!bm->pbus)
++		return -ENODEV;
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (!sysfs_streq(buf, "clear"))
++		return -EINVAL;
++
++	regmap_write(bm->pbus, AIROHA_PBUS_DBG_CNT_CLR, 0xffffffffU);
++	regmap_write(bm->pbus, AIROHA_PBUS_DBG_CNT_CLR, 0);
++	return count;
++}
++
++static int airoha_bm_pbus_cnt_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_bm_pbus_cnt_show, inode->i_private);
++}
++
++static const struct file_operations airoha_bm_pbus_cnt_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_bm_pbus_cnt_open,
++	.read = seq_read,
++	.write = airoha_bm_pbus_cnt_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int airoha_bm_pbus_mon_show(struct seq_file *s, void *unused)
++{
++	struct airoha_bus_mon *bm = s->private;
++	u32 cfg = 0;
++	int i;
++
++	if (!bm->pbus)
++		return -ENODEV;
++
++	guard(mutex)(&bm->lock);
++	regmap_read(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, &cfg);
++	seq_printf(s, "glo_cfg: 0x%08x\n", cfg);
++
++	for (i = 0; i < AIROHA_PMON_MAX; i++) {
++		u32 base = AIROHA_PBUS_MON_BASE(i);
++		u32 amax = 0, amin = 0, cl = 0, ch = 0, pl = 0, ph = 0;
++		u32 max_lat = 0, tl = 0, th = 0;
++		u32 shift = i * AIROHA_PMON_ENTRY_BITS;
++
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ADDR_MAX, &amax);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ADDR_MIN, &amin);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_CNT_L, &cl);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_CNT_H, &ch);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_PRD_L, &pl);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_PRD_H, &ph);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_MAX, &max_lat);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_TOTAL_L, &tl);
++		regmap_read(bm->pbus, base + AIROHA_PBUS_MON_ACC_TOTAL_H, &th);
++
++		seq_printf(s, "mon%d: en=%u wr=%u master=%u range=0x%08x..0x%08x cnt=%llu prd=%llu max_lat=%u total=%llu\n",
++			   i,
++			   !!(cfg & BIT(shift + AIROHA_PMON_EN_OFF)),
++			   !!(cfg & BIT(shift + AIROHA_PMON_WR_OFF)),
++			   (cfg >> (shift + AIROHA_PMON_MID_OFF)) & 0xf,
++			   amin, amax,
++			   ((u64)ch << 32) | cl,
++			   ((u64)ph << 32) | pl,
++			   max_lat,
++			   ((u64)th << 32) | tl);
++	}
++	seq_puts(s, "# write: \"set <idx 0..2> <master 0..15> <wr 0|1> <min_hex> <max_hex>\" | \"enable <mask 1..7>\" | \"disable <mask 1..7>\" | \"clear <mask 1..7>\"\n");
++	return 0;
++}
++
++static ssize_t airoha_bm_pbus_mon_write(struct file *file,
++					const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct airoha_bus_mon *bm = s->private;
++	u32 cfg = 0, idx, mid, wr, amin, amax, mask;
++	char buf[96];
++	int i;
++
++	if (!bm->pbus)
++		return -ENODEV;
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	guard(mutex)(&bm->lock);
++	regmap_read(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, &cfg);
++
++	if (sscanf(buf, "set %u %u %u %x %x", &idx, &mid, &wr, &amin, &amax) == 5) {
++		u32 shift;
++
++		if (idx >= AIROHA_PMON_MAX || mid > 15 || wr > 1 || amin > amax)
++			return -EINVAL;
++
++		shift = idx * AIROHA_PMON_ENTRY_BITS;
++		cfg &= ~(0xfU << (shift + AIROHA_PMON_MID_OFF));
++		cfg |= (mid & 0xfU) << (shift + AIROHA_PMON_MID_OFF);
++		cfg &= ~BIT(shift + AIROHA_PMON_WR_OFF);
++		if (wr)
++			cfg |= BIT(shift + AIROHA_PMON_WR_OFF);
++
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_BASE(idx) + AIROHA_PBUS_MON_ADDR_MAX, amax);
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_BASE(idx) + AIROHA_PBUS_MON_ADDR_MIN, amin);
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, cfg);
++		return count;
++	}
++
++	if (sscanf(buf, "enable %u", &mask) == 1 && mask <= 7) {
++		for (i = 0; i < AIROHA_PMON_MAX; i++)
++			if (mask & BIT(i))
++				cfg |= BIT(i * AIROHA_PMON_ENTRY_BITS + AIROHA_PMON_EN_OFF);
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, cfg);
++		return count;
++	}
++
++	if (sscanf(buf, "disable %u", &mask) == 1 && mask <= 7) {
++		for (i = 0; i < AIROHA_PMON_MAX; i++)
++			if (mask & BIT(i))
++				cfg &= ~BIT(i * AIROHA_PMON_ENTRY_BITS + AIROHA_PMON_EN_OFF);
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, cfg);
++		return count;
++	}
++
++	if (sscanf(buf, "clear %u", &mask) == 1 && mask <= 7) {
++		u32 clr = cfg;
++
++		for (i = 0; i < AIROHA_PMON_MAX; i++)
++			if (mask & BIT(i))
++				clr |= BIT(i * AIROHA_PMON_ENTRY_BITS + AIROHA_PMON_CLR_OFF);
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, clr);
++		regmap_write(bm->pbus, AIROHA_PBUS_MON_GLO_CFG, cfg);
++		return count;
++	}
++
++	return -EINVAL;
++}
++
++static int airoha_bm_pbus_mon_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_bm_pbus_mon_show, inode->i_private);
++}
++
++static const struct file_operations airoha_bm_pbus_mon_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_bm_pbus_mon_open,
++	.read = seq_read,
++	.write = airoha_bm_pbus_mon_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int airoha_bm_rbus_mon_show(struct seq_file *s, void *unused)
++{
++	struct airoha_bus_mon *bm = s->private;
++	static const char * const blk_names[6] = {
++		"misc_dma_crypto", "ppe", "qdma_lan", "qdma_wan", "tdma", "npu",
++	};
++	u32 ctl, sts, ts0, ts1;
++	u64 vld, idle;
++	int i;
++
++	if (!bm->rbus)
++		return -ENODEV;
++
++	guard(mutex)(&bm->lock);
++	ctl = readl(bm->rbus + AIROHA_RBUS_UTI_CTL);
++	sts = readl(bm->rbus + AIROHA_RBUS_UTI_STS);
++	vld = ((u64)readl(bm->rbus + AIROHA_RBUS_UTI_VLD_H) << 32) |
++	      readl(bm->rbus + AIROHA_RBUS_UTI_VLD_L);
++	idle = ((u64)readl(bm->rbus + AIROHA_RBUS_UTI_IDLE_H) << 32) |
++	       readl(bm->rbus + AIROHA_RBUS_UTI_IDLE_L);
++	ts0 = readl(bm->rbus + AIROHA_RBUS_TIMEOUT_STS0);
++	ts1 = readl(bm->rbus + AIROHA_RBUS_TIMEOUT_STS1);
++
++	seq_printf(s, "uti_ctl: 0x%08x uti_sts: 0x%08x\n", ctl, sts);
++	seq_printf(s, "total: valid=%llu idle=%llu\n", vld, idle);
++	seq_printf(s, "timeout_sts: sts0=0x%08x sts1=0x%08x\n", ts0, ts1);
++
++	for (i = 0; i < AIROHA_RMON_MAX; i++) {
++		u32 shift = i * AIROHA_RMON_ENTRY_BITS;
++		u64 mv = ((u64)readl(bm->rbus + AIROHA_RBUS_MON_VLD_H(i)) << 32) |
++			 readl(bm->rbus + AIROHA_RBUS_MON_VLD_L(i));
++
++		seq_printf(s, "rmon%d: en=%u master=%u valid=%llu\n",
++			   i,
++			   !!(ctl & BIT(shift + AIROHA_RMON_EN_OFF)),
++			   (ctl >> (shift + AIROHA_RMON_MID_OFF)) & 0xf,
++			   mv);
++	}
++
++	seq_printf(s, "block_en: 0x%08x block_mask: 0x%08x\n",
++		   readl(bm->rbus + AIROHA_RBUS_BLOCK_EN),
++		   readl(bm->rbus + AIROHA_RBUS_BLOCK_MASK));
++	for (i = 0; i < 6; i++)
++		seq_printf(s, "block_cnt[%s]: %u\n",
++			   blk_names[i], readl(bm->rbus + AIROHA_RBUS_BLOCK_CNT(i)));
++
++	seq_puts(s, "# write: \"set <idx 0..2> <master 0..15>\" | \"enable <mask 1..15>\" | \"disable <mask 1..15>\" | \"clear <mask 1..15>\"\n");
++	return 0;
++}
++
++static ssize_t airoha_bm_rbus_mon_write(struct file *file,
++					const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	struct airoha_bus_mon *bm = s->private;
++	u32 ctl, idx, mid, mask;
++	char buf[64];
++	int i;
++
++	if (!bm->rbus)
++		return -ENODEV;
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, user_buf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	guard(mutex)(&bm->lock);
++	ctl = readl(bm->rbus + AIROHA_RBUS_UTI_CTL);
++
++	if (sscanf(buf, "set %u %u", &idx, &mid) == 2) {
++		u32 shift;
++
++		if (idx >= AIROHA_RMON_MAX || mid > 15)
++			return -EINVAL;
++		shift = idx * AIROHA_RMON_ENTRY_BITS + AIROHA_RMON_MID_OFF;
++		ctl &= ~(0xfU << shift);
++		ctl |= (mid & 0xfU) << shift;
++		writel(ctl, bm->rbus + AIROHA_RBUS_UTI_CTL);
++		return count;
++	}
++
++	if (sscanf(buf, "enable %u", &mask) == 1 && mask <= 0xf) {
++		for (i = 0; i < 4; i++) {
++			if (!(mask & BIT(i)))
++				continue;
++			if (i == 3)
++				ctl |= BIT(AIROHA_RMON_TOTAL_EN_BIT);
++			else
++				ctl |= BIT(i * AIROHA_RMON_ENTRY_BITS + AIROHA_RMON_EN_OFF);
++		}
++		writel(ctl, bm->rbus + AIROHA_RBUS_UTI_CTL);
++		return count;
++	}
++
++	if (sscanf(buf, "disable %u", &mask) == 1 && mask <= 0xf) {
++		for (i = 0; i < 4; i++) {
++			if (!(mask & BIT(i)))
++				continue;
++			if (i == 3)
++				ctl &= ~BIT(AIROHA_RMON_TOTAL_EN_BIT);
++			else
++				ctl &= ~BIT(i * AIROHA_RMON_ENTRY_BITS + AIROHA_RMON_EN_OFF);
++		}
++		writel(ctl, bm->rbus + AIROHA_RBUS_UTI_CTL);
++		return count;
++	}
++
++	if (sscanf(buf, "clear %u", &mask) == 1 && mask <= 0xf) {
++		u32 clr = ctl;
++
++		for (i = 0; i < 4; i++) {
++			if (!(mask & BIT(i)))
++				continue;
++			if (i == 3)
++				clr |= BIT(AIROHA_RMON_TOTAL_CLR_BIT);
++			else
++				clr |= BIT(i * AIROHA_RMON_ENTRY_BITS + AIROHA_RMON_CLR_OFF);
++		}
++		writel(clr, bm->rbus + AIROHA_RBUS_UTI_CTL);
++		writel(ctl, bm->rbus + AIROHA_RBUS_UTI_CTL);
++		return count;
++	}
++
++	return -EINVAL;
++}
++
++static int airoha_bm_rbus_mon_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_bm_rbus_mon_show, inode->i_private);
++}
++
++static const struct file_operations airoha_bm_rbus_mon_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_bm_rbus_mon_open,
++	.read = seq_read,
++	.write = airoha_bm_rbus_mon_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static void airoha_bus_mon_debugfs_init(struct airoha_bus_mon *bm)
++{
++	bm->debugfs = debugfs_create_dir("airoha-bus-mon", NULL);
++	if (IS_ERR_OR_NULL(bm->debugfs)) {
++		bm->debugfs = NULL;
++		return;
++	}
++
++	debugfs_create_file("pbus_fault", 0444, bm->debugfs, bm,
++			    &airoha_bm_fault_fops);
++	debugfs_create_file("pbus_counters", 0644, bm->debugfs, bm,
++			    &airoha_bm_pbus_cnt_fops);
++	debugfs_create_file("pbus_mon", 0644, bm->debugfs, bm,
++			    &airoha_bm_pbus_mon_fops);
++	if (bm->rbus)
++		debugfs_create_file("rbus_mon", 0644, bm->debugfs, bm,
++				    &airoha_bm_rbus_mon_fops);
++}
++
++#else
++
++static void airoha_bus_mon_debugfs_init(struct airoha_bus_mon *bm)
++{
++}
++
++#endif
++
++static int airoha_bus_mon_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct airoha_bus_mon *bm;
++	struct resource *res;
++	int ret;
++
++	bm = devm_kzalloc(dev, sizeof(*bm), GFP_KERNEL);
++	if (!bm)
++		return -ENOMEM;
++
++	bm->dev = dev;
++	mutex_init(&bm->lock);
++
++	bm->pbus = syscon_regmap_lookup_by_phandle(dev->of_node, "airoha,pbus-csr");
++	if (IS_ERR(bm->pbus))
++		return dev_err_probe(dev, PTR_ERR(bm->pbus),
++				     "failed to lookup airoha,pbus-csr\n");
++
++	bm->scu = syscon_regmap_lookup_by_phandle_optional(dev->of_node, "airoha,scu");
++	if (IS_ERR(bm->scu))
++		return dev_err_probe(dev, PTR_ERR(bm->scu),
++				     "failed to lookup airoha,scu\n");
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (res) {
++		bm->rbus = devm_ioremap_resource(dev, res);
++		if (IS_ERR(bm->rbus))
++			return PTR_ERR(bm->rbus);
++	}
++
++	bm->irq = platform_get_irq_optional(pdev, 0);
++	if (bm->irq > 0 && bm->scu) {
++		ret = devm_request_irq(dev, bm->irq, airoha_bus_mon_irq,
++				       IRQF_SHARED, dev_name(dev), bm);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request PBUS fault IRQ\n");
++	}
++
++	platform_set_drvdata(pdev, bm);
++	airoha_bus_mon_debugfs_init(bm);
++
++	dev_info(dev, "Airoha PBUS/RBUS hardware bus monitor registered (irq=%d, rbus=%s)\n",
++		 bm->irq, bm->rbus ? "yes" : "no");
++	return 0;
++}
++
++static void airoha_bus_mon_remove(struct platform_device *pdev)
++{
++	struct airoha_bus_mon *bm = platform_get_drvdata(pdev);
++
++	debugfs_remove_recursive(bm->debugfs);
++}
++
++static const struct of_device_id airoha_bus_mon_of_match[] = {
++	{ .compatible = "airoha,an7581-bus-mon" },
++	{ .compatible = "airoha,en7581-bus-mon" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, airoha_bus_mon_of_match);
++
++static struct platform_driver airoha_bus_mon_driver = {
++	.driver = {
++		.name = "airoha-bus-mon",
++		.of_match_table = airoha_bus_mon_of_match,
++	},
++	.probe = airoha_bus_mon_probe,
++	.remove = airoha_bus_mon_remove,
++};
++module_platform_driver(airoha_bus_mon_driver);
++
++MODULE_AUTHOR("Clean-Room AN7581 Contributors");
++MODULE_DESCRIPTION("Airoha AN7581/EN7581 PBUS/RBUS Bus Monitor & Fault Trap Driver");
++MODULE_LICENSE("GPL");

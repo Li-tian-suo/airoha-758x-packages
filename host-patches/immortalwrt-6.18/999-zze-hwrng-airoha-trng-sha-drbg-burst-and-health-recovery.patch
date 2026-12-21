@@ -1,0 +1,248 @@
+SPDX-License-Identifier: GPL-2.0-only
+hwrng: airoha - enable SHA-DRBG burst output and NIST 800-90B health recovery
+
+Unlock the hardware SHA-DRBG burst FIFO, full multi-word read loop, and
+continuous health-test interrupt with automatic TRNG reset recovery on AN7581.
+
+--- a/drivers/char/hw_random/airoha-trng.c
++++ b/drivers/char/hw_random/airoha-trng.c
+@@ -11,6 +11,12 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/platform_device.h>
++#include <linux/reset.h>
++
++static bool drbg_mode = true;
++module_param(drbg_mode, bool, 0444);
++MODULE_PARM_DESC(drbg_mode,
++		 "Use hardware SHA-DRBG burst output instead of RAW mode (default: true)");
+ 
+ #define TRNG_IP_RDY			0x800
+ #define   CNT_TRANS			GENMASK(15, 8)
+@@ -18,6 +24,8 @@
+ #define TRNG_NS_SEK_AND_DAT_EN		0x804
+ #define	  RNG_EN			BIT(31) /* referenced as ring_en */
+ #define	  RAW_DATA_EN			BIT(16)
++#define	  NS_SEL_MASK			GENMASK(1, 0)
++#define	  NS_SEL_DEFAULT		0x2
+ #define TRNG_HEALTH_TEST_SW_RST		0x808
+ #define   SW_RST			BIT(0) /* Active High */
+ #define TRNG_INTR_EN			0x818
+@@ -25,6 +33,8 @@
+ #define   CONTINUOUS_HEALTH_INITR_EN	BIT(2)
+ #define   SW_STARTUP_INITR_EN		BIT(1)
+ #define   RST_STARTUP_INITR_EN		BIT(0)
++#define TRNG_CONTINUE_FAIL_CLR		0x81c
++#define   CONTINUE_FAIL_CLR		BIT(0)
+ /* Notice that Health Test are done only out of Reset and with RNG_EN */
+ #define TRNG_HEALTH_TEST_STATUS		0x824
+ #define   CONTINUOUS_HEALTH_AP_TEST_FAIL BIT(23)
+@@ -38,6 +48,9 @@
+ #define   RAW_DATA_VALID		BIT(7)
+ 
+ #define TRNG_RAW_DATA_OUT		0x828
++#define TRNG_TEST_MODE_SHA_DONE		0x838
++#define   DRBG_DATA_VALID		BIT(31)
++#define TRNG_DRBG_DATA_OUT		0x83c
+ 
+ #define TRNG_CNT_TRANS_VALID		0x80
+ #define BUSY_LOOP_SLEEP			10
+@@ -47,8 +60,11 @@
+ 	void __iomem *base;
+ 	struct hwrng rng;
+ 	struct device *dev;
++	struct reset_control *rst;
+ 
+ 	struct completion rng_op_done;
++	atomic_t health_fail;
++	bool use_drbg;
+ };
+ 
+ static int airoha_trng_irq_mask(struct airoha_trng *trng)
+@@ -79,10 +95,22 @@
+ 	int ret;
+ 	u32 val;
+ 
++	atomic_set(&trng->health_fail, 0);
++	reinit_completion(&trng->rng_op_done);
++
+ 	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
+-	val |= RNG_EN;
++	val &= ~(RAW_DATA_EN | NS_SEL_MASK);
++	val |= RNG_EN | FIELD_PREP(NS_SEL_MASK, NS_SEL_DEFAULT);
++	if (!trng->use_drbg)
++		val |= RAW_DATA_EN;
+ 	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
+ 
++	/* Enable startup health test interrupt before releasing SW reset */
++	val = readl(trng->base + TRNG_INTR_EN);
++	val &= ~CONTINUOUS_HEALTH_INITR_EN;
++	val |= RST_STARTUP_INITR_EN;
++	writel(val, trng->base + TRNG_INTR_EN);
++
+ 	/* Set out of SW Reset */
+ 	airoha_trng_irq_unmask(trng);
+ 	writel(0, trng->base + TRNG_HEALTH_TEST_SW_RST);
+@@ -106,7 +134,7 @@
+ 	ret = readl_poll_timeout(trng->base + TRNG_IP_RDY, val,
+ 				 val & SAMPLE_RDY, 10, 1000);
+ 	if (ret < 0) {
+-		dev_err(trng->dev, "Timeout waiting for IP ready");
++		dev_err(trng->dev, "Timeout waiting for IP ready\n");
+ 		return -ENODEV;
+ 	}
+ 
+@@ -115,10 +143,16 @@
+ 				 FIELD_GET(CNT_TRANS, val) == TRNG_CNT_TRANS_VALID,
+ 				 10, 1000);
+ 	if (ret < 0) {
+-		dev_err(trng->dev, "Timeout waiting for IP ready");
++		dev_err(trng->dev, "Timeout waiting for IP ready\n");
+ 		return -ENODEV;
+ 	}
+ 
++	/* Arm continuous NIST SP 800-90B health-test failure interrupt */
++	val = readl(trng->base + TRNG_INTR_EN);
++	val |= CONTINUOUS_HEALTH_INITR_EN;
++	writel(val, trng->base + TRNG_INTR_EN);
++	airoha_trng_irq_unmask(trng);
++
+ 	return 0;
+ }
+ 
+@@ -127,6 +161,8 @@
+ 	struct airoha_trng *trng = container_of(rng, struct airoha_trng, rng);
+ 	u32 val;
+ 
++	airoha_trng_irq_mask(trng);
++
+ 	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
+ 	val &= ~RNG_EN;
+ 	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
+@@ -135,30 +171,85 @@
+ 	writel(SW_RST, trng->base + TRNG_HEALTH_TEST_SW_RST);
+ }
+ 
++static int airoha_trng_recover(struct airoha_trng *trng)
++{
++	dev_warn_ratelimited(trng->dev,
++			     "Continuous health test failed, resetting TRNG\n");
++	airoha_trng_cleanup(&trng->rng);
++	if (trng->rst) {
++		reset_control_assert(trng->rst);
++		udelay(10);
++		reset_control_deassert(trng->rst);
++	}
++	writel(SW_RST, trng->base + TRNG_HEALTH_TEST_SW_RST);
++
++	return airoha_trng_init(&trng->rng);
++}
++
+ static int airoha_trng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
+ {
+ 	struct airoha_trng *trng = container_of(rng, struct airoha_trng, rng);
+ 	u32 *data = buf;
++	size_t filled = 0;
+ 	u32 status;
+ 	int ret;
+ 
+-	ret = readl_poll_timeout(trng->base + TRNG_HEALTH_TEST_STATUS, status,
+-				 status & RAW_DATA_VALID, 10, 1000);
+-	if (ret < 0) {
+-		dev_err(trng->dev, "Timeout waiting for TRNG RAW Data valid\n");
+-		return ret;
++	if (unlikely(atomic_xchg(&trng->health_fail, 0))) {
++		ret = airoha_trng_recover(trng);
++		if (ret)
++			return ret;
+ 	}
+ 
+-	*data = readl(trng->base + TRNG_RAW_DATA_OUT);
++	while (filled + sizeof(u32) <= max) {
++		if (trng->use_drbg) {
++			ret = readl_poll_timeout_atomic(trng->base + TRNG_TEST_MODE_SHA_DONE,
++							status,
++							status & DRBG_DATA_VALID,
++							2, 1000);
++			if (ret < 0) {
++				if (filled)
++					break;
++				dev_err_ratelimited(trng->dev,
++						    "Timeout waiting for TRNG DRBG valid\n");
++				return ret;
++			}
++			*data++ = readl(trng->base + TRNG_DRBG_DATA_OUT);
++		} else {
++			ret = readl_poll_timeout(trng->base + TRNG_HEALTH_TEST_STATUS,
++						 status,
++						 status & RAW_DATA_VALID,
++						 10, 1000);
++			if (ret < 0) {
++				if (filled)
++					break;
++				dev_err_ratelimited(trng->dev,
++						    "Timeout waiting for TRNG RAW valid\n");
++				return ret;
++			}
++			*data++ = readl(trng->base + TRNG_RAW_DATA_OUT);
++		}
++
++		filled += sizeof(u32);
++		if (!wait)
++			break;
++	}
+ 
+-	return 4;
++	return filled;
+ }
+ 
+ static irqreturn_t airoha_trng_irq(int irq, void *priv)
+ {
+ 	struct airoha_trng *trng = (struct airoha_trng *)priv;
++	u32 status = readl(trng->base + TRNG_HEALTH_TEST_STATUS);
+ 
+ 	airoha_trng_irq_mask(trng);
++	if (status & (CONTINUOUS_HEALTH_AP_TEST_FAIL |
++		      CONTINUOUS_HEALTH_RC_TEST_FAIL)) {
++		atomic_set(&trng->health_fail, 1);
++		writel(CONTINUE_FAIL_CLR, trng->base + TRNG_CONTINUE_FAIL_CLR);
++		return IRQ_HANDLED;
++	}
++
+ 	/* Just complete the task, we will read the value later */
+ 	complete(&trng->rng_op_done);
+ 
+@@ -180,6 +271,11 @@
+ 	if (IS_ERR(trng->base))
+ 		return PTR_ERR(trng->base);
+ 
++	trng->rst = devm_reset_control_get_optional_exclusive(dev, NULL);
++	if (IS_ERR(trng->rst))
++		return dev_err_probe(dev, PTR_ERR(trng->rst),
++				     "failed to get TRNG reset\n");
++
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
+@@ -193,15 +289,19 @@
+ 	}
+ 
+ 	init_completion(&trng->rng_op_done);
++	trng->use_drbg = drbg_mode;
+ 
+ 	/* Enable interrupt for SW reset Health Check */
+ 	val = readl(trng->base + TRNG_INTR_EN);
+ 	val |= RST_STARTUP_INITR_EN;
+ 	writel(val, trng->base + TRNG_INTR_EN);
+ 
+-	/* Set output to raw data */
++	/* Configure SHA-DRBG or RAW output mode */
+ 	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
+-	val |= RAW_DATA_EN;
++	val &= ~(RAW_DATA_EN | NS_SEL_MASK);
++	val |= FIELD_PREP(NS_SEL_MASK, NS_SEL_DEFAULT);
++	if (!trng->use_drbg)
++		val |= RAW_DATA_EN;
+ 	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
+ 
+ 	/* Put it in SW Reset */

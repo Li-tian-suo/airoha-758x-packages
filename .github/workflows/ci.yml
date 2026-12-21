@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Clean-Room & Unit Test CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run 5-Gate Clean-Room & Zero-Binary Check
+        run: bash --noprofile --norc scripts/check_cleanroom.sh .
+
+      - name: Run OpenNPU Algorithm Unit Tests (934 checks)
+        run: |
+          make -C airoha-npu-firmware/tests run
+          make -C airoha-npu-firmware/tests clean
+
+      - name: Run FXS DSP / H.248 / SIP / V90D Unit Tests
+        run: |
+          make -C airoha-fxs/airoha-en7581-fxs/tests test
+          make -C airoha-fxs/airoha-fxs-h248/tests
+          make -C airoha-fxs/airoha-fxs-sip/tests
+          make -C airoha-fxs/airoha-fxs-v90d/tests
+
+      - name: Compile-Check airoha-toys (-Wall -Wextra -Werror)
+        run: |
+          for src in airoha-toys/src/*.c; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror "$src" -lm -o /tmp/toy_chk
+            rm -f /tmp/toy_chk
+          done
+
+      - name: Verify LuCI JS & Shell Script Syntax
+        run: |
+          for f in $(find . -name "*.js"); do node --check "$f"; done
+          for f in $(find . -name "*.sh"); do bash -n "$f"; done
