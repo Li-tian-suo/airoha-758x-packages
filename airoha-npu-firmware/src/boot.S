@@ -13,7 +13,7 @@
     .global _npu_boot_entry
     .type   _npu_boot_entry, @function
 
-    .equ    NPU_SHMEM_BOOT_SYNC, 0x1e90006c
+    .equ    NPU_SHMEM_BOOT_SYNC, 0x3e90006c
     .equ    NPU_BOOT_MAGIC,      0x424f4f54
 
 _npu_boot_entry:
@@ -49,12 +49,12 @@ _npu_boot_entry:
 .Lbss_done:
     fence   rw, rw
     la      t0, __bss_start
-    andi    t0, t0, -32
+    andi    t0, t0, -64
     la      t2, __bss_end
 .Lbss_flush_loop:
     bgeu    t0, t2, .Lbss_flush_done
-    .word   0xFC028073                  /* dcache clean+inv line (rs1 = t0) */
-    addi    t0, t0, 32
+    .word   0xFC028073                  /* dcache clean+inv line (64B stride, rs1 = t0) */
+    addi    t0, t0, 64
     j       .Lbss_flush_loop
 .Lbss_flush_done:
     fence   rw, rw

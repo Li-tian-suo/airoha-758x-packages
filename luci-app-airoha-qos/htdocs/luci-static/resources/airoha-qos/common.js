@@ -56,6 +56,7 @@ var callHostToggleRpc = decl('host_toggle', ['id', 'enabled']);
 var callHostDeleteRpc = decl('host_delete', ['id']);
 var callHostClearCountersRpc = decl('host_clear_counters', ['mac']);
 var callSetQosEnabledRpc = decl('set_qos_enabled', ['enabled']);
+var callSetSiliconTuningRpc = decl('set_silicon_tuning', ['action', 'qdma', 'enabled', 'time_us', 'fast_replace', 'cc']);
 
 var callHostHintsRpc = rpc.declare({
 	object: 'luci-rpc',
@@ -583,6 +584,7 @@ return baseclass.extend({
 	callHostDelete: callHostDeleteRpc,
 	callHostClearCounters: callHostClearCountersRpc,
 	callSetQosEnabled: callSetQosEnabledRpc,
+	callSetSiliconTuning: callSetSiliconTuningRpc,
 	callHostHints: callHostHintsRpc,
 	ensureCss: ensureCss,
 	icon: icon,

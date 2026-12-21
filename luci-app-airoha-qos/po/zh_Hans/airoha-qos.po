@@ -6462,3 +6462,99 @@ msgstr "QDMA 硬件"
 
 msgid "Aggregates recent accessed apps and domains per LAN client MAC/IP, paired with automatic 63-device AN7581 QDMA 64-bit hardware ACNT_G2 byte counters (falling back to host limiter counters when HW accounting is unavailable). Names resolve automatically via custom alias → DHCP hostname → domain fingerprint → MAC vendor, and can be renamed with one click."
 msgstr "按局域网终端 MAC/IP 汇总近期访问的应用与域名，自动联动 63 台设备的 AN7581 QDMA 64 位硬件 ACNT_G2 字节计数（硬件统计不可用时回退至终端限速计数）。设备名按自定义别名 → DHCP 主机名 → 域名指纹 → MAC 厂商自动解析，支持一键重命名。"
+
+msgid "32 KiB Multi-GDM Hardware LRO & Live Egress Rates"
+msgstr "32 KiB 多 GDM 硬件 LRO 与实时出口速率"
+
+msgid "HW LRO Active"
+msgstr "硬件 LRO 已激活"
+
+msgid "QDMA"
+msgstr "QDMA"
+
+msgid "Agg Size / Num"
+msgstr "聚合大小 / 段数"
+
+msgid "Coalesced / Avg Segs"
+msgstr "已聚合包 / 平均段数"
+
+msgid "Control"
+msgstr "控制"
+
+msgid "Disable Force"
+msgstr "关闭强制"
+
+msgid "Force 32K On"
+msgstr "强制开启 32K"
+
+msgid "32K Preset"
+msgstr "32K 预设"
+
+msgid "QDMA0 (LAN)"
+msgstr "QDMA0（LAN）"
+
+msgid "QDMA1 (WAN)"
+msgstr "QDMA1（WAN）"
+
+msgid "%s B / %d segs"
+msgstr "%s B / %d 段"
+
+msgid "%s pkts · %s avg"
+msgstr "%s 包 · 均 %s 段"
+
+msgid "Hardware LRO debugfs (/sys/kernel/debug/ppe/lro) unavailable."
+msgstr "硬件 LRO debugfs（/sys/kernel/debug/ppe/lro）不可用。"
+
+msgid "Reset LRO Counters"
+msgstr "清零 LRO 计数"
+
+msgid "Active HW Egress Meters: %s"
+msgstr "活跃硬件出口速率计：%s"
+
+msgid "Hardware egress rate meters idle"
+msgstr "硬件出口速率计空闲"
+
+msgid "QDMA Hardware Packet-Aging AQM & TCP Congestion (BBR)"
+msgstr "QDMA 硬件包老化 AQM 与 TCP 拥塞控制（BBR）"
+
+msgid "Aging AQM On"
+msgstr "老化 AQM 已开启"
+
+msgid "WRED Only"
+msgstr "仅 WRED 生效"
+
+msgid "WRED"
+msgstr "WRED"
+
+msgid "Aging AQM"
+msgstr "老化 AQM"
+
+msgid "Threshold / Drops"
+msgstr "超时阈值 / 丢包"
+
+msgid "Quick Policy"
+msgstr "快捷策略"
+
+msgid "%d ms · %s drops"
+msgstr "%d ms · %s 丢包"
+
+msgid "QDMA hardware AQM node unavailable."
+msgstr "QDMA 硬件 AQM 接口不可用。"
+
+msgid "TCP Congestion Control:"
+msgstr "TCP 拥塞控制："
+
+msgid "Default qdisc: %s"
+msgstr "默认队列规则：%s"
+
+msgid "3. Hardware LRO, QDMA packet-aging AQM, WRED, and TCP BBR controls talk directly to the AN7581 kernel dataplane without CPU qdisc overhead."
+msgstr "3. 硬件 LRO、QDMA 包老化 AQM、WRED 与 TCP BBR 直接下发至 AN7581 内核数据面，无需额外软件 qdisc CPU 开销。"
+
+msgid "Live Airoha AN7581 PPE1/PPE2 flow table, ethtool NIC offload features, 32 KiB HW LRO, QDMA aging AQM, BBR, 10G/2.5G PCS link, and RX IRQ steering."
+msgstr "实时展示 Airoha AN7581 PPE1/PPE2 流表、NIC 卸载特性、32 KiB 硬件 LRO、QDMA 包老化 AQM、BBR、10G/2.5G PCS 链路及 RX 中断亲和。"
+
+msgid "Operation failed"
+msgstr "操作失败"
+
+msgid "RPC failed"
+msgstr "RPC 调用失败"

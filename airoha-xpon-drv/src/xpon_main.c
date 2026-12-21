@@ -51,18 +51,60 @@ MODULE_PARM_DESC(epon_recovery,
 static bool xgpon_mbi_recovery = true;
 module_param(xgpon_mbi_recovery, bool, 0644);
 MODULE_PARM_DESC(xgpon_mbi_recovery,
-		 "Enable XG(S)-PON O5 RX MBI overrun soft-reset recovery (default: 1)");
+		 "Enable XG(S)-PON O5 RX MBI overrun recovery (default: 1)");
 
-static uint xgpon_mbi_err_mask;
+static uint xgpon_mbi_err_mask = XPON_XG_INT_FIFO_ERR;
 module_param(xgpon_mbi_err_mask, uint, 0644);
 MODULE_PARM_DESC(xgpon_mbi_err_mask,
-		 "XG(S)-PON INT_STATUS bitmask for RX MBI overrun events (0 = disabled)");
+		 "XG(S)-PON INT_STATUS bitmask for RX MBI overrun events (default: 0x8000 FIFO_ERR, 0 = disabled)");
+
+static uint xgpon_mbi_wedge_sec = 10;
+module_param(xgpon_mbi_wedge_sec, uint, 0644);
+MODULE_PARM_DESC(xgpon_mbi_wedge_sec,
+		 "Seconds of stalled RX with recurring MBI overruns before O5 wedge recovery (default: 10)");
+
+static bool xgpon_tx_late_resync = true;
+module_param(xgpon_tx_late_resync, bool, 0644);
+MODULE_PARM_DESC(xgpon_tx_late_resync,
+		 "Enable non-disruptive DBG_RESYNC on XG(S)-PON TX late-start errors in O5 (default: 1)");
+
+static bool xgpon_rx_mbi_drop;
+module_param(xgpon_rx_mbi_drop, bool, 0644);
+MODULE_PARM_DESC(xgpon_rx_mbi_drop,
+		 "Enable XG(S)-PON hardware RX MBI FIFO watermark early-drop (default: 0)");
+
+static uint epon_mac_err_mask = XPON_EPON_INT2_ERR_MASK;
+module_param(epon_mac_err_mask, uint, 0644);
+MODULE_PARM_DESC(epon_mac_err_mask,
+		 "EPON/10G-EPON INT_EN2 error bitmask (default: 0x14f0, 0 = disabled)");
+
+static uint epon_wedge_sec = 10;
+module_param(epon_wedge_sec, uint, 0644);
+MODULE_PARM_DESC(epon_wedge_sec,
+		 "Seconds of stalled RX with recurring EPON/10G-EPON MAC FIFO errors before recovery (default: 10)");
 
 #define XPON_EPON_REOPEN_STRIKE1_JIFFIES	(5UL * HZ)
 #define XPON_EPON_REOPEN_RETRY_JIFFIES		(30UL * HZ)
+#define XPON_EPON_ERR_WINDOW_JIFFIES		(5UL * HZ)
+#define XPON_EPON_ERR_STORM_THRESHOLD		10ULL
+#define XPON_EPON_WEDGE_MIN_ERRS		2ULL
+#define XPON_EPON_WEDGE_COOLDOWN_JIFFIES	(60UL * HZ)
+#define XPON_EPON_HEALTHY_CLEAR_JIFFIES		(30UL * HZ)
 #define XPON_XG_MBI_WINDOW_JIFFIES		(5UL * HZ)
 #define XPON_XG_MBI_OVERRUN_THRESHOLD		10ULL
+#define XPON_XG_MBI_WEDGE_MIN_OVERRUNS		2ULL
 #define XPON_XG_MBI_COOLDOWN_JIFFIES		(60UL * HZ)
+#define XPON_XG_MBI_HEALTHY_CLEAR_JIFFIES	(30UL * HZ)
+#define XPON_XG_TX_RESYNC_COOLDOWN_JIFFIES	(1UL * HZ)
+
+static bool xpon_bus_has_gdm2_recovery(const struct airoha_xpon_dev *p)
+{
+	return p && p->bus &&
+	       p->bus->sizeof_bus >=
+	       offsetofend(struct airoha_soc_bus_export,
+			   gdm2_get_recovery_stats) &&
+	       p->bus->gdm2_mbi_quiesce && p->bus->gdm2_mbi_resume;
+}
 
 static bool xpon_mode_is_epon(u32 mode)
 {
@@ -734,20 +776,45 @@ static void xpon_irq_program(struct airoha_xpon_dev *p,
 		writel(enable ? en : 0, p->gpon + XPON_GPON_INT_ENABLE);
 		break;
 	case AIROHA_PON_XGPON:
-	case AIROHA_PON_XGSPON:
+	case AIROHA_PON_XGSPON: {
+		u32 err_mask = READ_ONCE(xgpon_mbi_recovery) ?
+			       READ_ONCE(xgpon_mbi_err_mask) : 0U;
+
 		en = XPON_INT_PLOAMD_RECV | XPON_INT_PLOAMU_SEND |
-		     XPON_INT_AES_KEY_SWITCH_DONE;
+		     XPON_INT_AES_KEY_SWITCH_DONE | err_mask;
+		if (READ_ONCE(xgpon_tx_late_resync))
+			en |= XPON_XG_INT_TX_ERR;
+		if (enable) {
+			writel(READ_ONCE(xgpon_rx_mbi_drop) ?
+			       XPON_XG_RX_MBI_FIFO_DROP_BIT : 0U,
+			       p->xgpon + XPON_XG_RX_MBI_FIFO_DROP_EN);
+			writel(0xffffffffU, p->xgpon + XPON_XG_FIFO_ERR_STS);
+			writel(0xffffffffU, p->xgpon + XPON_XG_TX_ERR_STS);
+			writel(0xffffffffU, p->xgpon + XPON_XG_RX_ERR_STS);
+		}
 		writel(enable ? 0xffffffffU : 0, p->xgpon + XPON_XG_INT_STATUS);
 		writel(enable ? en : 0, p->xgpon + XPON_XG_INT_ENABLE);
 		break;
+	}
 	case AIROHA_PON_EPON_1G:
 	case AIROHA_PON_10GEPON_ASY:
-	case AIROHA_PON_10GEPON_SYM:
+	case AIROHA_PON_10GEPON_SYM: {
+		u32 en2 = READ_ONCE(epon_recovery) ?
+			  (READ_ONCE(epon_mac_err_mask) & XPON_EPON_INT2_ERR_MASK) : 0U;
+
 		en = XPON_EPON_INT_DISCOVERY_GATE | XPON_EPON_INT_LLID_MASK |
 		     XPON_EPON_INT_MPCP_TIMEOUT;
+		if (READ_ONCE(epon_recovery))
+			en |= XPON_EPON_INT_ERR_MASK;
+		if (enable) {
+			writel(0xffffffffU, p->epon + XPON_EPON_EXC_STS);
+			writel(0xffffffffU, p->epon + XPON_EPON_INT_STS2);
+		}
 		writel(enable ? 0xffffffffU : 0, p->epon + XPON_EPON_INT_STATUS);
+		writel(enable ? en2 : 0, p->epon + XPON_EPON_INT_EN2);
 		writel(enable ? en : 0, p->epon + XPON_EPON_INT_EN);
 		break;
+	}
 	default:
 		break;
 	}
@@ -1144,8 +1211,12 @@ static void xpon_handle_ploam(struct airoha_xpon_dev *p, bool is_xg)
 	}
 }
 
-static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status)
+static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status, u32 status2,
+			     u32 exc_sts)
 {
+	u32 err1 = status & XPON_EPON_INT_ERR_MASK;
+	u32 err2 = status2 & XPON_EPON_INT2_ERR_MASK;
+
 	if (status & XPON_EPON_INT_DISCOVERY_GATE) {
 		if (p->line_state == 0) {
 			p->line_state = 1;
@@ -1160,6 +1231,7 @@ static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status)
 		p->ploam_state = AIROHA_EPON_LINK_OPERATIONAL;
 		p->epon_reopen_strikes = 0;
 		p->epon_reopen_armed = false;
+		p->epon_force_reinit = false;
 		p->epon_stall_since = 0;
 		for (i = 0; i < 32; i++) {
 			if (READ_ONCE(p->tconts[i].valid)) {
@@ -1182,14 +1254,88 @@ static void xpon_handle_epon(struct airoha_xpon_dev *p, u32 status)
 					   llid);
 		}
 	}
-	if (status & XPON_EPON_INT_MPCP_TIMEOUT) {
+	if ((status & XPON_EPON_INT_MPCP_TIMEOUT) ||
+	    ((status2 & XPON_EPON_INT2_RX_RGST_EXC) &&
+	     (exc_sts & (XPON_EPON_EXC_DEREGISTER | XPON_EPON_EXC_REG_NACK)))) {
+		u32 reason = (status & XPON_EPON_INT_MPCP_TIMEOUT) ?
+			     XPON_EPON_INT_MPCP_TIMEOUT :
+			     (exc_sts & (XPON_EPON_EXC_DEREGISTER |
+					 XPON_EPON_EXC_REG_NACK));
+
 		if (p->line_state == 2)
 			xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
-					   XPON_EPON_INT_MPCP_TIMEOUT, 0);
+					   reason, 0);
 		p->onu_id = 0;
 		p->line_state = 1;
 		p->ploam_state = AIROHA_EPON_LINK_REGISTERING;
 	}
+	if (err1 || err2) {
+		u32 rxfifo_depth = readl(p->epon + XPON_EPON_RXFIFO_DEPTH_STAT);
+
+		p->epon_mac_errs++;
+		p->epon_int_err_latched |= err1;
+		p->epon_int2_err_latched |= err2;
+		p->epon_exc_latched |= exc_sts;
+		p->epon_last_int2_err = err2;
+		if ((err1 & (XPON_EPON_INT_GNT_BUF_OVRN | XPON_EPON_INT_TXFIFO_UDRN)) ||
+		    (err2 & XPON_EPON_INT2_WEDGE_MASK)) {
+			p->epon_fifo_overruns++;
+			p->epon_err_seen = true;
+			p->epon_healthy_since = 0;
+		}
+		dev_warn_ratelimited(p->dev,
+			"EPON/10G-EPON MAC error: int=0x%08x int2=0x%08x exc=0x%08x rxfifo=0x%08x mac_errs=%llu fifo_ovrn=%llu\n",
+			status, status2, exc_sts, rxfifo_depth,
+			p->epon_mac_errs, p->epon_fifo_overruns);
+	}
+}
+
+static void xpon_xg_tx_resync_unlocked(struct airoha_xpon_dev *p)
+{
+	void __iomem *stop_reg = p->xgpon + XPON_XG_MBI_MPI_STOP_V2;
+	unsigned long now = jiffies;
+	u32 prof_vld, val;
+
+	if (p->xg_last_tx_resync &&
+	    time_before(now, p->xg_last_tx_resync +
+			     XPON_XG_TX_RESYNC_COOLDOWN_JIFFIES))
+		return;
+
+	prof_vld = readl(p->xgpon + XPON_XG_US_PROF_VLD);
+	writel(prof_vld & ~XPON_XG_US_PROF_VLD_MASK,
+	       p->xgpon + XPON_XG_US_PROF_VLD);
+
+	val = readl(stop_reg);
+	writel(val | XPON_MBI_TX_STOP, stop_reg);
+	readl_poll_timeout(stop_reg, val, val & XPON_XG_MBI_TX_STOP_DONE,
+			   10, 2000);
+
+	val = readl(stop_reg);
+	writel(val | XPON_MPI_TX_STOP, stop_reg);
+	readl_poll_timeout(stop_reg, val, val & XPON_MPI_TX_STOP_DONE,
+			   10, 2000);
+
+	val = readl(p->xgpon + XPON_XG_DBG_RESYNC);
+	writel(val | XPON_XG_DBG_RESYNC_EN | XPON_XG_DBG_RESYNC_START,
+	       p->xgpon + XPON_XG_DBG_RESYNC);
+	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
+			   val & XPON_XG_DBG_TX_SYNC_RDY, 10, 2000);
+
+	val = readl(stop_reg);
+	writel(val & ~XPON_MPI_TX_STOP, stop_reg);
+	readl_poll_timeout(p->xgpon + XPON_XG_DBG_RESYNC, val,
+			   val & XPON_XG_DBG_TX_SYNC_RDY, 5, 200);
+
+	val = readl(stop_reg);
+	writel(val & ~XPON_MBI_TX_STOP, stop_reg);
+	writel(prof_vld, p->xgpon + XPON_XG_US_PROF_VLD);
+	wmb();
+
+	p->xg_tx_resyncs++;
+	p->xg_last_tx_resync = now;
+	dev_warn_ratelimited(p->dev,
+		"XG(S)-PON TX late-start detected; executed non-disruptive TX resync (count=%u)\n",
+		p->xg_tx_resyncs);
 }
 
 static irqreturn_t xpon_irq_thread_fn(int irq, void *data)
@@ -1214,25 +1360,75 @@ static irqreturn_t xpon_irq_thread_fn(int irq, void *data)
 		st = readl(p->xgpon + XPON_XG_INT_STATUS);
 		if (st) {
 			u32 err_mask = READ_ONCE(xgpon_mbi_err_mask);
+			u32 fifo_sts = 0, tx_err = 0, rx_err = 0;
+			bool mbi_overrun = false;
 
 			handled = true;
+			if (st & (XPON_XG_INT_FIFO_ERR | XPON_XG_INT_TX_ERR |
+				  XPON_XG_INT_RX_ERR)) {
+				fifo_sts = readl(p->xgpon + XPON_XG_FIFO_ERR_STS);
+				tx_err = readl(p->xgpon + XPON_XG_TX_ERR_STS);
+				rx_err = readl(p->xgpon + XPON_XG_RX_ERR_STS);
+				/* Clear sub-status W1C bits before clearing top INT_STATUS. */
+				if (fifo_sts)
+					writel(fifo_sts, p->xgpon + XPON_XG_FIFO_ERR_STS);
+				if (tx_err)
+					writel(tx_err, p->xgpon + XPON_XG_TX_ERR_STS);
+				if (rx_err)
+					writel(rx_err, p->xgpon + XPON_XG_RX_ERR_STS);
+				p->xg_mac_err_count++;
+				p->xg_fifo_err_latched |= fifo_sts;
+				p->xg_last_fifo_err = fifo_sts;
+				if (fifo_sts & XPON_XG_FIFO_ERR_RX_MBI_MASK)
+					mbi_overrun = true;
+			}
 			writel(st, p->xgpon + XPON_XG_INT_STATUS);
-			if (err_mask && (st & err_mask))
+			if (!mbi_overrun && err_mask &&
+			    (st & (err_mask & ~XPON_XG_INT_FIFO_ERR)))
+				mbi_overrun = true;
+			if (mbi_overrun) {
 				p->xg_mbi_overruns++;
+				p->xg_mbi_overrun_seen = true;
+				p->xg_mbi_healthy_since = 0;
+			}
+			if (st & (XPON_XG_INT_FIFO_ERR | XPON_XG_INT_TX_ERR |
+				  XPON_XG_INT_RX_ERR)) {
+				dev_warn_ratelimited(p->dev,
+					"XG(S)-PON MAC error: int=0x%08x fifo=0x%08x tx=0x%08x rx=0x%08x mbi_overruns=%llu\n",
+					st, fifo_sts, tx_err, rx_err,
+					p->xg_mbi_overruns);
+			}
+			if (READ_ONCE(xgpon_tx_late_resync) &&
+			    p->ploam_state == AIROHA_PLOAM_O5_OPERATION &&
+			    (tx_err & XPON_XG_TX_ERR_LATE_START))
+				xpon_xg_tx_resync_unlocked(p);
 			if (st & XPON_INT_PLOAMD_RECV)
 				xpon_handle_ploam(p, true);
 		}
 		break;
 	case AIROHA_PON_EPON_1G:
 	case AIROHA_PON_10GEPON_ASY:
-	case AIROHA_PON_10GEPON_SYM:
+	case AIROHA_PON_10GEPON_SYM: {
+		u32 st2 = readl(p->epon + XPON_EPON_INT_STS2);
+		u32 exc = 0;
+
 		st = readl(p->epon + XPON_EPON_INT_STATUS);
-		if (st) {
+		if (st || st2) {
 			handled = true;
-			writel(0xffffffffU, p->epon + XPON_EPON_INT_STATUS);
-			xpon_handle_epon(p, st);
+			if ((st & XPON_EPON_INT_ERR_MASK) ||
+			    (st2 & XPON_EPON_INT2_ERR_MASK)) {
+				exc = readl(p->epon + XPON_EPON_EXC_STS);
+				if (exc)
+					writel(exc, p->epon + XPON_EPON_EXC_STS);
+			}
+			if (st2)
+				writel(st2, p->epon + XPON_EPON_INT_STS2);
+			if (st)
+				writel(st, p->epon + XPON_EPON_INT_STATUS);
+			xpon_handle_epon(p, st, st2, exc);
 		}
 		break;
+	}
 	default:
 		break;
 	}
@@ -1348,9 +1544,20 @@ int xpon_set_mode(struct airoha_xpon_dev *p, u32 mode)
 			 AIROHA_PLOAM_OFF : AIROHA_PLOAM_O1_INITIAL;
 	p->epon_reopen_strikes = 0;
 	p->epon_reopen_armed = false;
+	p->epon_force_reinit = false;
 	p->epon_stall_since = 0;
+	p->epon_window_start = 0;
+	p->epon_window_base = p->epon_fifo_overruns;
+	p->epon_err_seen = false;
+	p->epon_wedge_since = 0;
+	p->epon_healthy_since = 0;
+	p->epon_wedge_consec_fails = 0;
 	p->xg_mbi_window_start = 0;
 	p->xg_mbi_window_base = p->xg_mbi_overruns;
+	p->xg_mbi_overrun_seen = false;
+	p->xg_mbi_stall_since = 0;
+	p->xg_mbi_healthy_since = 0;
+	p->xg_mbi_consec_fails = 0;
 	cancel_delayed_work(&p->reopen_work);
 	if (mode != AIROHA_PON_OFF) {
 		ret = xpon_frontend_prepare(p, mode);
@@ -1934,7 +2141,7 @@ static void xpon_reopen_work(struct work_struct *work)
 						 reopen_work);
 	struct net_device *ndev;
 	u32 mode, strikes;
-	bool proceed;
+	bool proceed, force_reinit;
 
 	/* Never hold p->lock across rtnl_lock()/dev_close()/dev_open()/msleep()
 	 * to avoid ABBA deadlock with threaded IRQ / synchronize_irq(). */
@@ -1942,6 +2149,8 @@ static void xpon_reopen_work(struct work_struct *work)
 
 	mutex_lock(&p->lock);
 	p->epon_reopen_armed = false;
+	force_reinit = p->epon_force_reinit;
+	p->epon_force_reinit = false;
 	proceed = xpon_epon_recovery_allowed_locked(p);
 	ndev = p->netdev;
 	mode = p->mode;
@@ -1960,8 +2169,8 @@ static void xpon_reopen_work(struct work_struct *work)
 	}
 
 	dev_warn(p->dev,
-		 "EPON recovery reopen strike %u (mode=%u netdev=%s)\n",
-		 strikes, mode, ndev->name);
+		 "EPON/10G-EPON recovery reopen strike %u (mode=%u netdev=%s force_reinit=%d)\n",
+		 strikes, mode, ndev->name, force_reinit ? 1 : 0);
 
 	atomic_set(&p->reopen_holding, 1);
 
@@ -1982,8 +2191,38 @@ static void xpon_reopen_work(struct work_struct *work)
 		return;
 	}
 
-	if (strikes >= 3U && (strikes % 3U) == 0U)
+	if (force_reinit || (strikes >= 3U && (strikes % 3U) == 0U)) {
+		bool phy_pinned = false;
+		const struct airoha_pon_phy_ops *phy_ops = NULL;
+
+		if (force_reinit) {
+			phy_ops = xpon_phy_get_ops_pinned(p->dev, &phy_pinned);
+			if (phy_ops && phy_ops->set_mode) {
+				mutex_lock(&p->lock);
+				if (p->mode == mode) {
+					bool gdm2_held = false;
+
+					xpon_irq_program(p, mode, false);
+					if (xpon_bus_has_gdm2_recovery(p)) {
+						p->bus->gdm2_mbi_quiesce(true);
+						gdm2_held = true;
+					}
+					phy_ops->set_mode(mode);
+					if (xpon_mode_is_epon(mode) &&
+					    !readl(p->epon + XPON_EPON_TXFETCH_CFG))
+						writel(XPON_EPON_TXFETCH_CFG_DEFAULT,
+						       p->epon + XPON_EPON_TXFETCH_CFG);
+					if (gdm2_held)
+						p->bus->gdm2_mbi_resume();
+					xpon_irq_program(p, mode, true);
+				}
+				mutex_unlock(&p->lock);
+			}
+			if (phy_pinned)
+				xpon_phy_put_ops_pinned();
+		}
 		xpon_epon_cycle_frontend(p, mode);
+	}
 
 	mutex_lock(&p->lock);
 	proceed = xpon_epon_recovery_allowed_locked(p) && p->mode == mode;
@@ -1999,20 +2238,46 @@ static void xpon_reopen_work(struct work_struct *work)
 	mutex_unlock(&p->reopen_lock);
 }
 
-static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p)
+static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p,
+					   bool force_rerange)
 {
+	void __iomem *stop_reg = p->xgpon + XPON_XG_MBI_MPI_STOP_V2;
 	u32 active = 0, val;
+	bool drained, gdm2_held = false;
 	int ch, ret;
 
 	ret = xpon_drain_begin_unlocked(p, &active);
 	if (ret && ret != -ETIMEDOUT) {
 		dev_warn(p->dev,
-			 "XG MBI soft-reset drain failed (%d); aborting\n", ret);
+			 "XG MBI recovery drain failed (%d); aborting\n", ret);
 		return ret;
+	}
+	drained = (ret == 0);
+	if (!drained) {
+		/* TX stop timed out on a wedged MAC; drain already rolled back
+		 * queues, so fence software T-CONT TX across the SW_RST pulse. */
+		for (ch = 0; ch < 32; ch++) {
+			if (active & BIT(ch))
+				WRITE_ONCE(p->tconts[ch].valid, 0);
+		}
+		smp_wmb();
+	}
+
+	/* Also stop RX MBI/MPI and quiesce+retire FE GDM2/CDM2 channels so any
+	 * wedged MBI handshake or PSE/GDM2 packet is cleared before MAC reset. */
+	xpon_irq_program(p, p->mode, false);
+	val = readl(stop_reg);
+	writel(val | XPON_MBI_RX_STOP | XPON_MPI_RX_STOP, stop_reg);
+	readl_poll_timeout(stop_reg, val,
+			   (val & (XPON_MBI_RX_STOP_DONE | XPON_MPI_RX_STOP_DONE)) ==
+			   (XPON_MBI_RX_STOP_DONE | XPON_MPI_RX_STOP_DONE),
+			   10, 5000);
+	if (xpon_bus_has_gdm2_recovery(p)) {
+		p->bus->gdm2_mbi_quiesce(true);
+		gdm2_held = true;
 	}
 
 	/* Pulse XG MAC soft-reset (active-low) without touching SCU or PHY RX. */
-	xpon_irq_program(p, p->mode, false);
 	val = readl(p->xgpon + XPON_XG_SW_RST);
 	writel(val & ~XPON_XG_SW_RST_N, p->xgpon + XPON_XG_SW_RST);
 	wmb();
@@ -2023,34 +2288,98 @@ static int xpon_xg_mbi_soft_reset_unlocked(struct airoha_xpon_dev *p)
 
 	ret = xpon_gem_tbl_init_unlocked(p);
 	if (ret)
-		dev_warn(p->dev, "XG MBI soft-reset GEM init failed (%d)\n", ret);
+		dev_warn(p->dev, "XG MBI recovery GEM init failed (%d)\n", ret);
 
 	xpon_program_sn_unlocked(p);
-	if (p->onu_id)
-		writel((p->onu_id & 0x03ffU) | XPON_XG_ONU_ID_VLD,
-		       p->xgpon + XPON_XG_ONU_ID);
 
-	for (ch = 0; ch < 32; ch++) {
-		u16 alloc, gem;
+	if (force_rerange) {
+		/* Stage 2 escalation: clear ONU_ID so OLT forces a clean
+		 * O1->O5 re-ranging and OMCI re-provisions the datapath. */
+		writel(0, p->xgpon + XPON_XG_ONU_ID);
+		if (p->line_state == 2)
+			xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
+					   XPON_XG_INT_FIFO_ERR, 0);
+		p->onu_id = 0;
+		p->line_state = 0;
+		p->ploam_state = AIROHA_PLOAM_O1_INITIAL;
+		for (ch = 0; ch < 32; ch++) {
+			if (!(active & BIT(ch)))
+				continue;
+			if (READ_ONCE(p->tconts[ch].from_dt)) {
+				u16 gem = READ_ONCE(p->tconts[ch].gem_or_llid);
+				u16 alloc = READ_ONCE(p->tconts[ch].alloc_id) ?: gem;
 
-		if (!(active & BIT(ch)))
-			continue;
-		gem = READ_ONCE(p->tconts[ch].gem_or_llid);
-		alloc = READ_ONCE(p->tconts[ch].alloc_id) ?: gem;
-		xpon_tcont_hw_write_unlocked(p, ch, alloc, gem, true);
+				xpon_tcont_hw_write_unlocked(p, ch, alloc, gem,
+							     true);
+			}
+		}
+		if (gdm2_held)
+			p->bus->gdm2_mbi_resume();
+		writel(readl(stop_reg) & ~(XPON_MBI_RX_STOP | XPON_MPI_RX_STOP),
+		       stop_reg);
+		xpon_irq_program(p, p->mode, true);
+		if (drained)
+			xpon_drain_finish_unlocked(p, active);
+		/* Retire non-DT dynamic T-CONTs after queue reopen so OLT/OMCI
+		 * can cleanly re-allocate them after re-ranging. */
+		for (ch = 0; ch < 32; ch++) {
+			if (!(active & BIT(ch)))
+				continue;
+			if (!READ_ONCE(p->tconts[ch].from_dt))
+				memset(&p->tconts[ch], 0, sizeof(p->tconts[ch]));
+			else if (!drained)
+				WRITE_ONCE(p->tconts[ch].valid, 1);
+		}
+		smp_wmb();
+		p->xg_mbi_reranges++;
+	} else {
+		/* Stage 1: bounded MAC epoch soft-reset preserving O5 state. */
+		if (p->onu_id)
+			writel((p->onu_id & 0x03ffU) | XPON_XG_ONU_ID_VLD,
+			       p->xgpon + XPON_XG_ONU_ID);
+		for (ch = 0; ch < 32; ch++) {
+			u16 alloc, gem;
+
+			if (!(active & BIT(ch)))
+				continue;
+			gem = READ_ONCE(p->tconts[ch].gem_or_llid);
+			alloc = READ_ONCE(p->tconts[ch].alloc_id) ?: gem;
+			xpon_tcont_hw_write_unlocked(p, ch, alloc, gem, true);
+		}
+		if (gdm2_held)
+			p->bus->gdm2_mbi_resume();
+		writel(readl(stop_reg) & ~(XPON_MBI_RX_STOP | XPON_MPI_RX_STOP),
+		       stop_reg);
+		xpon_irq_program(p, p->mode, true);
+		if (drained) {
+			xpon_drain_finish_unlocked(p, active);
+		} else {
+			for (ch = 0; ch < 32; ch++) {
+				if (active & BIT(ch))
+					WRITE_ONCE(p->tconts[ch].valid, 1);
+			}
+			smp_wmb();
+		}
+		p->xg_mbi_resets++;
 	}
 
-	xpon_irq_program(p, p->mode, true);
-	xpon_drain_finish_unlocked(p, active);
-	p->xg_mbi_resets++;
 	p->xg_mbi_last_reset = jiffies;
+	p->xg_mbi_overrun_seen = false;
+	p->xg_mbi_stall_since = 0;
+	p->xg_mbi_window_start = jiffies;
+	p->xg_mbi_window_base = p->xg_mbi_overruns;
+	p->xg_mbi_healthy_since = 0;
 	return 0;
 }
 
 static void xpon_xg_mbi_monitor_locked(struct airoha_xpon_dev *p)
 {
 	unsigned long now = jiffies;
-	u64 delta;
+	unsigned long wedge_jiffies;
+	u64 rx_pkts, storm_delta = 0;
+	bool storm_trigger = false;
+	bool wedge_trigger = false;
+	bool escalate;
 
 	if (!READ_ONCE(xgpon_mbi_recovery) ||
 	    !xpon_mode_is_xg(p->mode) ||
@@ -2058,33 +2387,264 @@ static void xpon_xg_mbi_monitor_locked(struct airoha_xpon_dev *p)
 	    atomic_read(&p->tx_disable_state) != 0) {
 		p->xg_mbi_window_start = 0;
 		p->xg_mbi_window_base = p->xg_mbi_overruns;
+		p->xg_mbi_overrun_seen = false;
+		p->xg_mbi_stall_since = 0;
+		p->xg_mbi_healthy_since = 0;
 		return;
 	}
 
+	rx_pkts = p->netdev ? READ_ONCE(p->netdev->stats.rx_packets) : 0;
+
+	/* Track sustained healthy RX to clear prior escalation strikes. */
+	if (p->xg_mbi_consec_fails > 0 && !p->xg_mbi_overrun_seen) {
+		if (!p->xg_mbi_healthy_since) {
+			p->xg_mbi_healthy_since = now;
+			p->xg_mbi_stall_rx_base = rx_pkts;
+		} else if (rx_pkts != p->xg_mbi_stall_rx_base &&
+			   time_after_eq(now, p->xg_mbi_healthy_since +
+					      XPON_XG_MBI_HEALTHY_CLEAR_JIFFIES)) {
+			p->xg_mbi_consec_fails = 0;
+			p->xg_mbi_healthy_since = 0;
+		}
+	}
+
+	/* Trigger A: high-rate RX MBI overrun storm (>=10 over 5s). */
 	if (!p->xg_mbi_window_start) {
 		p->xg_mbi_window_start = now;
 		p->xg_mbi_window_base = p->xg_mbi_overruns;
-		return;
+	} else if (time_after_eq(now, p->xg_mbi_window_start +
+				      XPON_XG_MBI_WINDOW_JIFFIES)) {
+		storm_delta = p->xg_mbi_overruns - p->xg_mbi_window_base;
+		p->xg_mbi_window_start = now;
+		p->xg_mbi_window_base = p->xg_mbi_overruns;
+		if (storm_delta >= XPON_XG_MBI_OVERRUN_THRESHOLD)
+			storm_trigger = true;
 	}
 
-	if (!time_after_eq(now, p->xg_mbi_window_start + XPON_XG_MBI_WINDOW_JIFFIES))
-		return;
+	/* Trigger B: slow-drip RX MBI wedge (recurring overruns while pon0 RX
+	 * stays completely frozen for xgpon_mbi_wedge_sec seconds). */
+	wedge_jiffies = max_t(unsigned long, READ_ONCE(xgpon_mbi_wedge_sec), 3U) * HZ;
+	if (p->xg_mbi_overrun_seen) {
+		if (!p->xg_mbi_stall_since) {
+			p->xg_mbi_stall_since = now;
+			p->xg_mbi_stall_rx_base = rx_pkts;
+			p->xg_mbi_stall_overrun_base = p->xg_mbi_overruns;
+		} else if (rx_pkts != p->xg_mbi_stall_rx_base) {
+			/* RX frames are still flowing; transient overrun cleared. */
+			p->xg_mbi_overrun_seen = false;
+			p->xg_mbi_stall_since = 0;
+		} else if (time_after_eq(now, p->xg_mbi_stall_since + wedge_jiffies)) {
+			u64 stall_overruns = p->xg_mbi_overruns -
+					     p->xg_mbi_stall_overrun_base;
+			if (stall_overruns >= XPON_XG_MBI_WEDGE_MIN_OVERRUNS) {
+				wedge_trigger = true;
+			} else {
+				/* Overruns stopped; no ongoing wedge. */
+				p->xg_mbi_overrun_seen = false;
+				p->xg_mbi_stall_since = 0;
+			}
+		}
+	}
 
-	delta = p->xg_mbi_overruns - p->xg_mbi_window_base;
-	p->xg_mbi_window_start = now;
-	p->xg_mbi_window_base = p->xg_mbi_overruns;
-
-	if (delta < XPON_XG_MBI_OVERRUN_THRESHOLD)
+	if (!storm_trigger && !wedge_trigger)
 		return;
 
 	if (p->xg_mbi_last_reset &&
 	    time_before(now, p->xg_mbi_last_reset + XPON_XG_MBI_COOLDOWN_JIFFIES))
 		return;
 
+	escalate = (p->xg_mbi_consec_fails > 0);
+	p->xg_mbi_consec_fails++;
 	dev_warn(p->dev,
-		 "XG(S)-PON O5 RX MBI overrun storm (%llu over >=5s); executing bounded MAC epoch soft-reset\n",
-		 delta);
-	xpon_xg_mbi_soft_reset_unlocked(p);
+		 "XG(S)-PON O5 RX MBI %s (storm_delta=%llu total=%llu fifo=0x%08x); executing %s\n",
+		 wedge_trigger ? "wedge" : "overrun storm",
+		 storm_delta, p->xg_mbi_overruns, p->xg_last_fifo_err,
+		 escalate ? "stage-2 forced re-ranging (O1)" :
+			    "stage-1 bounded MAC soft-reset");
+	xpon_xg_mbi_soft_reset_unlocked(p, escalate);
+}
+
+static int xpon_epon_pipe_flush_unlocked(struct airoha_xpon_dev *p)
+{
+	u32 active = 0, val;
+	bool drained;
+	int ch, ret;
+
+	ret = xpon_drain_begin_unlocked(p, &active);
+	if (ret && ret != -ETIMEDOUT) {
+		dev_warn(p->dev,
+			 "EPON/10G-EPON MAC pipe flush drain failed (%d)\n", ret);
+		return ret;
+	}
+	drained = (ret == 0);
+	if (!drained) {
+		for (ch = 0; ch < 32; ch++) {
+			if (active & BIT(ch))
+				WRITE_ONCE(p->tconts[ch].valid, 0);
+		}
+		smp_wmb();
+	}
+
+	/* Stop both RX and TX MBI/MPI pipelines so wedged EPON FIFOs flush cleanly. */
+	xpon_irq_program(p, p->mode, false);
+	val = readl(p->epon + XPON_EPON_GLB_CFG);
+	writel(val | XPON_EPON_RX_STOP_BITS | XPON_EPON_TX_STOP_BITS,
+	       p->epon + XPON_EPON_GLB_CFG);
+	readl_poll_timeout(p->epon + XPON_EPON_GLB_STS1, val,
+			   (val & (XPON_EPON_RX_DONE_BITS | XPON_EPON_TX_DONE_BITS)) ==
+			   (XPON_EPON_RX_DONE_BITS | XPON_EPON_TX_DONE_BITS),
+			   10, 5000);
+	if (xpon_bus_has_gdm2_recovery(p))
+		p->bus->gdm2_mbi_quiesce(true);
+	udelay(50);
+
+	/* Clear latched exception/interrupt bits, ensure TX fetch timing, and release. */
+	if (!readl(p->epon + XPON_EPON_TXFETCH_CFG))
+		writel(XPON_EPON_TXFETCH_CFG_DEFAULT,
+		       p->epon + XPON_EPON_TXFETCH_CFG);
+	writel(0xffffffffU, p->epon + XPON_EPON_EXC_STS);
+	writel(0xffffffffU, p->epon + XPON_EPON_INT_STS2);
+	writel(0xffffffffU, p->epon + XPON_EPON_INT_STATUS);
+	if (xpon_bus_has_gdm2_recovery(p))
+		p->bus->gdm2_mbi_resume();
+	val = readl(p->epon + XPON_EPON_GLB_CFG);
+	writel(val & ~(XPON_EPON_RX_STOP_BITS | XPON_EPON_TX_STOP_BITS),
+	       p->epon + XPON_EPON_GLB_CFG);
+	wmb();
+
+	xpon_irq_program(p, p->mode, true);
+	if (drained) {
+		xpon_drain_finish_unlocked(p, active);
+	} else {
+		for (ch = 0; ch < 32; ch++) {
+			if (active & BIT(ch))
+				WRITE_ONCE(p->tconts[ch].valid, 1);
+		}
+		smp_wmb();
+	}
+
+	p->epon_mac_resets++;
+	p->epon_last_mac_reset = jiffies;
+	p->epon_err_seen = false;
+	p->epon_wedge_since = 0;
+	p->epon_window_start = jiffies;
+	p->epon_window_base = p->epon_fifo_overruns;
+	p->epon_healthy_since = 0;
+	return 0;
+}
+
+static void xpon_epon_mac_monitor_locked(struct airoha_xpon_dev *p)
+{
+	unsigned long now = jiffies;
+	unsigned long wedge_jiffies;
+	u64 rx_pkts, storm_delta = 0;
+	bool storm_trigger = false;
+	bool wedge_trigger = false;
+	bool escalate;
+
+	if (!READ_ONCE(epon_recovery) ||
+	    !xpon_mode_is_epon(p->mode) ||
+	    p->line_state != 2 ||
+	    atomic_read(&p->tx_disable_state) != 0 ||
+	    atomic_read(&p->frontend_parked) != 0 ||
+	    p->los_active) {
+		p->epon_window_start = 0;
+		p->epon_window_base = p->epon_fifo_overruns;
+		p->epon_err_seen = false;
+		p->epon_wedge_since = 0;
+		p->epon_healthy_since = 0;
+		return;
+	}
+
+	rx_pkts = p->netdev ? READ_ONCE(p->netdev->stats.rx_packets) : 0;
+
+	if (p->epon_wedge_consec_fails > 0 && !p->epon_err_seen) {
+		if (!p->epon_healthy_since) {
+			p->epon_healthy_since = now;
+			p->epon_wedge_rx_base = rx_pkts;
+		} else if (rx_pkts != p->epon_wedge_rx_base &&
+			   time_after_eq(now, p->epon_healthy_since +
+					      XPON_EPON_HEALTHY_CLEAR_JIFFIES)) {
+			p->epon_wedge_consec_fails = 0;
+			p->epon_healthy_since = 0;
+		}
+	}
+
+	/* Trigger A: high-rate EPON/10G-EPON MAC FIFO error storm (>=10 over 5s). */
+	if (!p->epon_window_start) {
+		p->epon_window_start = now;
+		p->epon_window_base = p->epon_fifo_overruns;
+	} else if (time_after_eq(now, p->epon_window_start +
+				      XPON_EPON_ERR_WINDOW_JIFFIES)) {
+		storm_delta = p->epon_fifo_overruns - p->epon_window_base;
+		p->epon_window_start = now;
+		p->epon_window_base = p->epon_fifo_overruns;
+		if (storm_delta >= XPON_EPON_ERR_STORM_THRESHOLD)
+			storm_trigger = true;
+	}
+
+	/* Trigger B: slow-drip registered RX wedge (recurring FIFO/burst errors
+	 * while pon0 RX stays frozen for epon_wedge_sec seconds). */
+	wedge_jiffies = max_t(unsigned long, READ_ONCE(epon_wedge_sec), 3U) * HZ;
+	if (p->epon_err_seen) {
+		if (!p->epon_wedge_since) {
+			p->epon_wedge_since = now;
+			p->epon_wedge_rx_base = rx_pkts;
+			p->epon_wedge_err_base = p->epon_fifo_overruns;
+		} else if (rx_pkts != p->epon_wedge_rx_base) {
+			p->epon_err_seen = false;
+			p->epon_wedge_since = 0;
+		} else if (time_after_eq(now, p->epon_wedge_since + wedge_jiffies)) {
+			u64 stall_errs = p->epon_fifo_overruns -
+					 p->epon_wedge_err_base;
+			if (stall_errs >= XPON_EPON_WEDGE_MIN_ERRS) {
+				wedge_trigger = true;
+			} else {
+				p->epon_err_seen = false;
+				p->epon_wedge_since = 0;
+			}
+		}
+	}
+
+	if (!storm_trigger && !wedge_trigger)
+		return;
+
+	if (p->epon_last_mac_reset &&
+	    time_before(now, p->epon_last_mac_reset + XPON_EPON_WEDGE_COOLDOWN_JIFFIES))
+		return;
+
+	escalate = (p->epon_wedge_consec_fails > 0);
+	p->epon_wedge_consec_fails++;
+	if (!escalate) {
+		dev_warn(p->dev,
+			 "EPON/10G-EPON registered MAC %s (storm_delta=%llu total=%llu int2=0x%08x); executing stage-1 MBI/MPI pipe flush\n",
+			 wedge_trigger ? "wedge" : "error storm",
+			 storm_delta, p->epon_fifo_overruns,
+			 p->epon_last_int2_err);
+		xpon_epon_pipe_flush_unlocked(p);
+	} else {
+		dev_warn(p->dev,
+			 "EPON/10G-EPON persistent MAC %s (total=%llu int2=0x%08x); escalating to stage-2 PCS + frontend + netdev re-init\n",
+			 wedge_trigger ? "wedge" : "error storm",
+			 p->epon_fifo_overruns, p->epon_last_int2_err);
+		xpon_netlink_event(p, AIROHA_XPON_EVENT_LINE_DOWN,
+				   p->epon_last_int2_err ? p->epon_last_int2_err :
+							   XPON_EPON_INT2_RXFIFO_OVRN,
+				   0);
+		p->onu_id = 0;
+		p->line_state = 1;
+		p->ploam_state = AIROHA_EPON_LINK_REGISTERING;
+		p->epon_last_mac_reset = now;
+		p->epon_err_seen = false;
+		p->epon_wedge_since = 0;
+		p->epon_window_start = now;
+		p->epon_window_base = p->epon_fifo_overruns;
+		p->epon_force_reinit = true;
+		if (!p->epon_reopen_armed) {
+			p->epon_reopen_armed = true;
+			schedule_delayed_work(&p->reopen_work, HZ / 2);
+		}
+	}
 }
 
 static void xpon_recover_work(struct work_struct *work)
@@ -2103,6 +2663,7 @@ static void xpon_recover_work(struct work_struct *work)
 		xpon_update_leds_locked(p);
 
 		if (xpon_mode_is_epon(p->mode)) {
+			xpon_epon_mac_monitor_locked(p);
 			if (xpon_epon_recovery_allowed_locked(p)) {
 				if (!p->epon_stall_since)
 					p->epon_stall_since = jiffies;
@@ -2223,6 +2784,68 @@ static ssize_t xgpon_mbi_resets_show(struct device *dev,
 	return sysfs_emit(buf, "%u\n", val);
 }
 
+static ssize_t xgpon_mbi_reranges_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->xg_mbi_reranges;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t xgpon_tx_resyncs_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->xg_tx_resyncs;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t xgpon_fifo_err_latched_show(struct device *dev,
+					   struct device_attribute *attr,
+					   char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->xg_fifo_err_latched;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "0x%08x\n", val);
+}
+
+static ssize_t epon_mac_errs_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u64 val;
+
+	mutex_lock(&p->lock);
+	val = p->epon_mac_errs;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "%llu\n", val);
+}
+
+static ssize_t epon_int2_err_latched_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	u32 val;
+
+	mutex_lock(&p->lock);
+	val = p->epon_int2_err_latched;
+	mutex_unlock(&p->lock);
+	return sysfs_emit(buf, "0x%08x\n", val);
+}
+
 static ssize_t tx_timeouts_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
@@ -2235,23 +2858,45 @@ static ssize_t recovery_status_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
 	struct airoha_xpon_dev *p = dev_get_drvdata(dev);
+	struct airoha_gdm2_recovery_stats gdm2 = { 0 };
+	bool has_gdm2 = false;
 	ssize_t n;
+
+	if (xpon_bus_has_gdm2_recovery(p) && p->bus->gdm2_get_recovery_stats)
+		has_gdm2 = (p->bus->gdm2_get_recovery_stats(&gdm2) == 0);
 
 	mutex_lock(&p->lock);
 	n = sysfs_emit(buf,
 		       "mode=%u line_state=%u ploam_state=%u onu_id=%u tx_disable=%d parked=%d "
 		       "epon_recovery=%d epon_reopens=%u epon_strikes=%u epon_fe_resets=%u "
-		       "xg_mbi_recovery=%d xg_mbi_overruns=%llu xg_mbi_resets=%u tx_timeouts=%lld\n",
+		       "epon_mac_errs=%llu epon_fifo_ovrn=%llu epon_mac_resets=%u epon_int2_latched=0x%08x "
+		       "xg_mbi_recovery=%d xg_mbi_overruns=%llu xg_mbi_resets=%u xg_mbi_reranges=%u "
+		       "xg_tx_resyncs=%u xg_mac_errs=%llu xg_fifo_latched=0x%08x tx_timeouts=%lld",
 		       p->mode, p->line_state, p->ploam_state, p->onu_id,
 		       atomic_read(&p->tx_disable_state),
 		       atomic_read(&p->frontend_parked),
 		       READ_ONCE(epon_recovery) ? 1 : 0,
 		       p->epon_reopen_count, p->epon_reopen_strikes,
 		       p->epon_fe_reset_count,
+		       p->epon_mac_errs, p->epon_fifo_overruns,
+		       p->epon_mac_resets, p->epon_int2_err_latched,
 		       READ_ONCE(xgpon_mbi_recovery) ? 1 : 0,
 		       p->xg_mbi_overruns, p->xg_mbi_resets,
+		       p->xg_mbi_reranges, p->xg_tx_resyncs,
+		       p->xg_mac_err_count, p->xg_fifo_err_latched,
 		       (long long)atomic64_read(&p->tx_timeouts));
 	mutex_unlock(&p->lock);
+
+	if (has_gdm2)
+		n += sysfs_emit_at(buf, n,
+				   " gdm2_p2_iq=%u gdm2_mbi_terms=%u gdm2_retires=%u "
+				   "gdm2_pse_resets=%u gdm2_iq_stalls=%u gdm2_iq_wdog=%u\n",
+				   gdm2.p2_iq_pcnt, gdm2.mbi_terminates,
+				   gdm2.chn_retires, gdm2.pse_soft_resets,
+				   gdm2.iq_stall_events, gdm2.watchdog_enabled);
+	else
+		n += sysfs_emit_at(buf, n, "\n");
+
 	return n;
 }
 
@@ -2259,8 +2904,13 @@ static DEVICE_ATTR_RO(ploam_state);
 static DEVICE_ATTR_RO(epon_reopen_count);
 static DEVICE_ATTR_RO(epon_reopen_strikes);
 static DEVICE_ATTR_RO(epon_fe_reset_count);
+static DEVICE_ATTR_RO(epon_mac_errs);
+static DEVICE_ATTR_RO(epon_int2_err_latched);
 static DEVICE_ATTR_RO(xgpon_mbi_overruns);
 static DEVICE_ATTR_RO(xgpon_mbi_resets);
+static DEVICE_ATTR_RO(xgpon_mbi_reranges);
+static DEVICE_ATTR_RO(xgpon_tx_resyncs);
+static DEVICE_ATTR_RO(xgpon_fifo_err_latched);
 static DEVICE_ATTR_RO(tx_timeouts);
 static DEVICE_ATTR_RO(recovery_status);
 
@@ -2269,8 +2919,13 @@ static struct attribute *xpon_recovery_attrs[] = {
 	&dev_attr_epon_reopen_count.attr,
 	&dev_attr_epon_reopen_strikes.attr,
 	&dev_attr_epon_fe_reset_count.attr,
+	&dev_attr_epon_mac_errs.attr,
+	&dev_attr_epon_int2_err_latched.attr,
 	&dev_attr_xgpon_mbi_overruns.attr,
 	&dev_attr_xgpon_mbi_resets.attr,
+	&dev_attr_xgpon_mbi_reranges.attr,
+	&dev_attr_xgpon_tx_resyncs.attr,
+	&dev_attr_xgpon_fifo_err_latched.attr,
 	&dev_attr_tx_timeouts.attr,
 	&dev_attr_recovery_status.attr,
 	NULL,

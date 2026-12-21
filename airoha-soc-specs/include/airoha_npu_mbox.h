@@ -55,6 +55,65 @@ enum airoha_npu_func_id {
 #define AIROHA_NPU_SQM_CMD_RESET_STATS    1U
 #define AIROHA_NPU_SQM_CMD_SET_CONFIG     2U
 #define AIROHA_NPU_SQM_CMD_ENQUEUE_PROBE  3U
+#define AIROHA_NPU_SQM_CMD_SET_L4S        4U
+#define AIROHA_NPU_SQM_CMD_GET_L4S_STATS  5U
+
+struct airoha_npu_l4s_cfg {
+    uint32_t enabled;        /* 1 = enable RFC 9332 DualPI2 L4S ECN marking */
+    uint32_t target_us;      /* Queue delay target in us (default 15000) */
+    uint32_t tupdate_us;     /* PI update interval in us (default 16000) */
+    uint32_t alpha_q16;      /* Proportional gain in Q16.16 (default 0.16*65536) */
+    uint32_t beta_q16;       /* Integral gain in Q16.16 (default 3.2*65536) */
+    uint32_t k_factor;       /* L4S coupling factor k (default 2) */
+    uint32_t qdepth_scale_us;/* QDMA descriptor depth -> us conversion factor */
+    uint32_t reserved;
+};
+
+struct airoha_npu_l4s_stats {
+    uint32_t l4s_pkts;       /* ECT(1) / CE packets evaluated */
+    uint32_t l4s_ce_marked;  /* Packets marked CE via DualPI2 + Bridge inline patch */
+    uint32_t classic_pkts;   /* Classic ECT(0) / Not-ECT packets evaluated */
+    uint32_t classic_marked; /* Classic ECN-marked or dropped packets */
+    uint32_t last_qdepth;    /* Last sampled hardware QDMA queue depth */
+    uint32_t last_qdelay_us; /* Estimated queuing delay (us) */
+    uint32_t prob_q16;       /* Current base drop/mark probability (0..65536) */
+    uint32_t bridge_patches; /* Inline 16-bit header patches submitted to Bridge */
+};
+
+/* AIROHA_MFUNC_TR471 opcodes (10G wire-speed BBF TR-471 UDP speedtest) */
+#define AIROHA_NPU_TR471_CMD_START        0U
+#define AIROHA_NPU_TR471_CMD_STOP         1U
+#define AIROHA_NPU_TR471_CMD_GET_STATS    2U
+#define AIROHA_NPU_TR471_CMD_RX_SAMPLE    3U
+
+struct airoha_npu_tr471_cfg {
+    uint32_t rate_mbps;      /* Target rate 1..10000 Mbps */
+    uint32_t payload_bytes;  /* UDP payload size 64..1472 */
+    uint32_t duration_ms;    /* Test duration ms (0 = continuous) */
+    uint32_t dst_ip;         /* Network byte order IPv4 */
+    uint32_t src_ip;
+    uint16_t dst_port;
+    uint16_t src_port;
+    uint8_t  dst_fport;      /* PSE target port (GDMA1/2/3/4) */
+    uint8_t  bridge_ch;      /* NPU Bridge egress channel (0..7) */
+    uint8_t  dscp;
+    uint8_t  flags;          /* bit0=tx_gen, bit1=rx_check */
+};
+
+struct airoha_npu_tr471_stats {
+    uint64_t tx_pkts;
+    uint64_t tx_bytes;
+    uint64_t rx_pkts;
+    uint64_t rx_bytes;
+    uint32_t rx_lost;
+    uint32_t rx_ooo;
+    uint32_t owdv_min_us;
+    uint32_t owdv_max_us;
+    uint32_t owdv_avg_us;
+    uint32_t achieved_mbps;
+    uint32_t active;
+    uint32_t hart_id;
+};
 
 struct airoha_npu_sqm_probe_req {
     uint32_t proto;
@@ -221,12 +280,13 @@ struct airoha_npu_dpi_stats {
 
 union airoha_npu_mbox_arg {
     struct {
-        uint16_t block_mode  : 1;
-        uint16_t done_bit    : 1;
-        uint16_t ret_status  : 3;
-        uint16_t static_buff : 1;
-        uint16_t reserved    : 6;
-        uint16_t func_id     : 4;
+        uint16_t block_mode  : 1;  /* bit 0 */
+        uint16_t done_bit    : 1;  /* bit 1 */
+        uint16_t ret_status  : 3;  /* bits 4:2 */
+        uint16_t static_buff : 1;  /* bit 5 */
+        uint16_t reserved    : 5;  /* bits 10:6 */
+        uint16_t func_id     : 4;  /* bits 14:11 (silicon & mainline MBOX_MSG_FUNC_ID) */
+        uint16_t reserved_hi : 1;  /* bit 15 */
     } bits;
     uint16_t raw;
 };
@@ -248,6 +308,10 @@ _Static_assert(sizeof(struct airoha_npu_tunnel_stats)          == 32,  "tunnel_s
 _Static_assert(sizeof(struct airoha_npu_dpi_rule_req)          <= 240, "dpi_rule_req fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_pkt_req)           <= 240, "dpi_pkt_req fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_pkt_rsp)           <= 240, "dpi_pkt_rsp fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_l4s_cfg)               <= 240, "l4s_cfg fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_l4s_stats)             == 32,  "l4s_stats must be 32B");
+_Static_assert(sizeof(struct airoha_npu_tr471_cfg)             <= 240, "tr471_cfg fits mailbox");
+_Static_assert(sizeof(struct airoha_npu_tr471_stats)           <= 240, "tr471_stats fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_audit_batch)       <= 240, "dpi_audit_batch fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_audit_drain_rsp)   <= 240, "dpi_audit_drain_rsp fits mailbox");
 _Static_assert(sizeof(struct airoha_npu_dpi_stats)             == 64,  "dpi_stats must be 64B");

@@ -14,6 +14,8 @@
 #include "algo_m2u.h"
 #include "algo_wfo.h"
 #include "algo_dpi.h"
+#include "algo_tr471.h"
+#include "npu_bridge.h"
 #include "npu_shared.h"
 #include "npu_app.h"
 #include "wfo_layout.h"
@@ -876,6 +878,112 @@ static void test_dpi(void)
     CHECK(drain.total_active == 0u && drain.returned == 0u);
 }
 
+static void test_silicon_align_dualpi2_tr471(void)
+{
+    /* 1. Verify silicon mailbox func_id bits [14:11] */
+    union airoha_npu_mbox_arg arg;
+    arg.raw = 0u;
+    arg.bits.block_mode = 1u;
+    arg.bits.static_buff = 1u;
+    arg.bits.func_id = AIROHA_MFUNC_TR471;
+    CHECK(((arg.raw >> 11) & 0xFu) == AIROHA_MFUNC_TR471);
+    CHECK((arg.raw & (1u << 0)) != 0u);
+    CHECK((arg.raw & (1u << 5)) != 0u);
+
+    /* 2. Verify Bridge 16-bit inline patch word encoding */
+    CHECK(npu_bridge_encode_patch(14u, 0x4503u) == 0xC00E4503u);
+
+    /* 3. Verify RFC 9332 DualPI2 L4S ECN ramp & IPv4/IPv6 CE header patch */
+    {
+        struct npu_dualpi2 dp;
+        uint8_t ip4_frame[64];
+        uint8_t ip6_frame[64];
+        uint16_t poff[2], pval[2];
+        uint32_t i, l4s_marks = 0u, cls_marks = 0u;
+        int np;
+
+        npu_dualpi2_init(&dp);
+        dp.enabled = 1u;
+        /* Drive queue above target (2000 descriptors * 12 us = 24 ms > 15 ms) */
+        for (i = 0u; i < 40u; i++)
+            npu_dualpi2_pi_update(&dp, 2000u, (i + 1u) * 16000u);
+        CHECK(dp.prob_q16 > 1000u);
+
+        for (i = 0u; i < 1000u; i++) {
+            if (npu_dualpi2_eval_ecn(&dp, 1u) == NPU_DUALPI2_ACT_MARK_CE)
+                l4s_marks++;
+            if (npu_dualpi2_eval_ecn(&dp, 2u) == NPU_DUALPI2_ACT_MARK_CE)
+                cls_marks++;
+        }
+        /* L4S linear ramp p_L = k*p marks strictly more frequently than Classic p^2 */
+        CHECK(l4s_marks > cls_marks);
+
+        /* IPv4 ECT(1) frame -> 2 inline patches (ToS->CE + RFC 1624 csum) */
+        memset(ip4_frame, 0, sizeof(ip4_frame));
+        put16(ip4_frame + 12, 0x0800u);
+        ip4_frame[14] = 0x45u;
+        ip4_frame[15] = 0x01u; /* ECT(1) */
+        put16(ip4_frame + 16, 40u);
+        ip4_frame[22] = 64u;
+        ip4_frame[23] = 6u;
+        put16(ip4_frame + 24, npu_ip_checksum(ip4_frame + 14, 20));
+        np = npu_dualpi2_build_ce_patches(ip4_frame, 64u, poff, pval);
+        CHECK(np == 2);
+        CHECK(poff[0] == 14u && pval[0] == 0x4503u);
+        CHECK(poff[1] == 24u);
+        ip4_frame[poff[0]] = (uint8_t)(pval[0] >> 8);
+        ip4_frame[poff[0] + 1] = (uint8_t)(pval[0] & 0xFFu);
+        ip4_frame[poff[1]] = (uint8_t)(pval[1] >> 8);
+        ip4_frame[poff[1] + 1] = (uint8_t)(pval[1] & 0xFFu);
+        CHECK(npu_ip_checksum(ip4_frame + 14, 20) == 0u);
+
+        /* IPv6 ECT(1) frame -> 1 inline patch (TC ECN bits -> CE) */
+        memset(ip6_frame, 0, sizeof(ip6_frame));
+        put16(ip6_frame + 12, 0x86DDu);
+        ip6_frame[14] = 0x60u;
+        ip6_frame[15] = 0x10u; /* ECT(1) in bits [5:4] */
+        np = npu_dualpi2_build_ce_patches(ip6_frame, 64u, poff, pval);
+        CHECK(np == 1);
+        CHECK(poff[0] == 14u && pval[0] == 0x6030u);
+    }
+
+    /* 4. Verify 10G TR-471 UDP generator pacing, loss/OOO, and OWDV */
+    {
+        struct npu_tr471_state st;
+        struct airoha_npu_tr471_cfg cfg;
+        struct airoha_npu_tr471_stats stats;
+        uint32_t sent = 0u;
+        uint64_t cyc;
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.rate_mbps = 10000u; /* 10 Gbps */
+        cfg.payload_bytes = 1400u;
+        cfg.duration_ms = 100u;
+        cfg.flags = 3u;
+
+        npu_tr471_init(&st, 800u);
+        CHECK(npu_tr471_start(&st, &cfg, 0ULL) == 0);
+        /* Advance 1 ms (800,000 cycles at 800 MHz) in 10 us steps */
+        for (cyc = 0ULL; cyc <= 800000ULL; cyc += 8000ULL)
+            sent += npu_tr471_tx_due(&st, cyc, 64u);
+        /* 10 Gbps / (1442B * 8) * 1ms ~= 866 packets */
+        CHECK(sent >= 840u && sent <= 890u);
+
+        /* RX sequence + loss + OOO + OWDV checks */
+        npu_tr471_rx_ingest(&st, 1u, 1400u, 1000u, 1100u); /* delay 100 -> base */
+        npu_tr471_rx_ingest(&st, 2u, 1400u, 1010u, 1130u); /* delay 120 -> owdv 20 */
+        npu_tr471_rx_ingest(&st, 4u, 1400u, 1030u, 1180u); /* seq 3 lost, owdv 50 */
+        npu_tr471_rx_ingest(&st, 3u, 1400u, 1020u, 1140u); /* seq 3 OOO recovers loss, owdv 20 */
+        npu_tr471_get_stats(&st, 800000ULL, 4u, &stats);
+        CHECK(stats.tx_pkts == sent);
+        CHECK(stats.rx_pkts == 4u);
+        CHECK(stats.rx_lost == 0u);
+        CHECK(stats.rx_ooo == 1u);
+        CHECK(stats.owdv_min_us == 0u && stats.owdv_max_us == 50u);
+        CHECK(stats.achieved_mbps >= 9500u && stats.achieved_mbps <= 10500u);
+    }
+}
+
 int main(void)
 {
     test_vxlan();
@@ -890,6 +998,7 @@ int main(void)
     test_wfo();
     test_dispatch_an7552();
     test_dpi();
+    test_silicon_align_dualpi2_tr471();
     printf("test_algo: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

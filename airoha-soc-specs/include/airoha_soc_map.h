@@ -13,13 +13,19 @@
 #define AIROHA_GICV3_ITS_PHYS_BASE      0x09020000UL
 
 /* RISC-V 32-bit Multi-Hart NPU Subsystem */
-#define AIROHA_NPU_L2_SRAM_BASE         0x1e800000UL /* 384KB..512KB I/D L2 SRAM */
+#define AIROHA_NPU_L2_SRAM_BASE         0x1e800000UL /* 384KB..512KB I/D L2 SRAM (ARM view) */
 #define AIROHA_NPU_L2_SRAM_SIZE_7552    0x00060000UL
-#define AIROHA_NPU_L2_SRAM_SIZE_7581    0x00078000UL
+#define AIROHA_NPU_L2_SRAM_SIZE_7581    0x00078000UL /* 480 KiB on AN7581 */
 #define AIROHA_NPU_L2_SRAM_SIZE_7583    0x00080000UL
-#define AIROHA_NPU_SHARED_SRAM_BASE     0x1e900000UL /* 64KB Uncached fast data SRAM */
+#define AIROHA_NPU_SHARED_SRAM_BASE     0x1e900000UL /* Data SRAM (ARM view: 32KB AN7581, 64KB AN7583) */
 #define AIROHA_NPU_SHARED_SRAM_SIZE     0x00010000UL
+#define AIROHA_NPU_SHARED_SRAM_SIZE_7581 0x00008000UL
+/* NPU RV32 bus aliases (bit 29 set for SRAM, 0x40000000 for uncached DRAM) */
+#define AIROHA_NPU_RV32_SRAM_BASE       0x3e800000UL
+#define AIROHA_NPU_RV32_SHARED_BASE     0x3e900000UL
+#define AIROHA_NPU_RV32_DRAM_UNCACHED   0x40000000UL
 
+#define AIROHA_NPU_HW_MUTEX_BASE        0x1ec03000UL /* 32 HW mutexes (2-bit hart quirk) */
 #define AIROHA_NPU_DBG_BASE             0x1ec05000UL /* NPUv2 PC/SP/LR debug window */
 #define AIROHA_NPU_CLUSTER_BASE         0x1ec06000UL /* NPUv2 multi-hart boot controller */
 #define AIROHA_NPU_MBOX_BASE            0x1ec0c000UL /* MBQ0..8 + MIB0..31 */
@@ -29,6 +35,7 @@
 #define AIROHA_NPU_TIMER0_BASE          0x1ec10100UL /* Per-hart timers & WDT */
 #define AIROHA_NPU_TIMER1_BASE          0x1ec10200UL
 #define AIROHA_NPU_SCU_BASE             0x1ec11000UL /* Per-hart clock & SRAM power gating */
+#define AIROHA_NPU_BRIDGE_BASE          0x1ec12000UL /* Zero-copy NPU Bridge (8ch AN7581 / 4ch AN7583 / 2ch AN7552) */
 
 /* Bus, Flash, SerDes, SCU */
 #define AIROHA_RBUS_BASE                0x1fa00000UL
@@ -67,7 +74,9 @@
 #define AIROHA_FE_GDM4_BASE             0x1fb52500UL /* 2nd external 10G/2.5G MAC (AN7581) */
 
 #define AIROHA_QDMA0_LAN_BASE           0x1fb54000UL /* LAN QDMA (0x2000 window) */
+#define AIROHA_QDMA0_TXQ_DEPTH_BASE     0x1fb55100UL /* Live QDMA0 queue depth registers (+0x1100/04) */
 #define AIROHA_QDMA1_WAN_BASE           0x1fb56000UL /* WAN/PON QDMA on AN7581/AN7583 */
+#define AIROHA_QDMA1_TXQ_DEPTH_BASE     0x1fb57100UL /* Live QDMA1 queue depth registers (+0x1100/04) */
 #define AIROHA_GSW_MT7530_BASE          0x1fb58000UL /* Embedded Gigabit Switch */
 #define AIROHA_PTP_1588_BASE            0x1fb5e000UL
 

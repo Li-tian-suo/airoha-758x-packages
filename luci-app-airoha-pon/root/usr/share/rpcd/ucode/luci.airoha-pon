@@ -563,6 +563,17 @@ function read_omci_info() {
 
 const VENDOR_PROFILES = ['auto', 'huawei', 'zte', 'nokia', 'bell', 'generic'];
 const EIP93_SYS_DIR = '/sys/bus/platform/devices/1fb70000.crypto';
+const PCS_DEBUG_DIR = '/sys/kernel/debug/airoha-pcs';
+const PWM_BREATH_PATH = '/sys/class/pwm/pwmchip0/device/breathing';
+const PWM_NPWM_PATH = '/sys/class/pwm/pwmchip0/npwm';
+const DYING_GASP_DIR = '/sys/bus/platform/devices/dying-gasp';
+const BUS_MON_DIR = '/sys/kernel/debug/airoha-bus-mon';
+const PTP_CLASS_DIR = '/sys/class/ptp/ptp0';
+const TOD_SYS_DIR = '/sys/devices/platform/soc/1fbe2300.tod';
+const FAULT_LOG_BIN = '/usr/sbin/airoha-fault-logd';
+const FAULT_LOG_INIT = '/etc/init.d/airoha-fault-logd';
+const FAULT_LOG_STATUS_PATH = '/var/run/airoha-fault-logd.status';
+const FAULT_LOG_DEFAULT_PATH = '/etc/airoha/fault-history.jsonl';
 
 function read_trimmed(path) {
 	try {
@@ -572,6 +583,41 @@ function read_trimmed(path) {
 	catch (e) {
 		return null;
 	}
+}
+
+function write_sysfs_str(path, val) {
+	try {
+		const f = open(path, 'w');
+		if (!f) return false;
+		f.write('' + val);
+		f.close();
+		return true;
+	}
+	catch (e) {
+		return false;
+	}
+}
+
+function read_irq_count(needle) {
+	const raw = readfile('/proc/interrupts');
+	if (!raw) return null;
+	let total = 0;
+	let found = false;
+	for (let rline in split(raw, /\r?\n/)) {
+		if (index(rline, needle) < 0)
+			continue;
+		const colon = index(rline, ':');
+		if (colon < 0)
+			continue;
+		found = true;
+		const rest = trim(substr(rline, colon + 1));
+		for (let tok in split(rest, /\s+/)) {
+			if (!match(tok, /^[0-9]+$/))
+				break;
+			total += as_number(tok) ?? 0;
+		}
+	}
+	return found ? total : null;
 }
 
 function read_board_factory() {
@@ -645,19 +691,625 @@ function read_hwmon() {
 }
 
 function read_eip93() {
-	if (!access(EIP93_SYS_DIR, 'r'))
-		return { ok: false, error: 'EIP-93 sysfs node not present' };
-	const kat_raw = read_trimmed(EIP93_SYS_DIR + '/kat_passed');
+	const has_sysfs = access(EIP93_SYS_DIR, 'r');
+	const kat_raw = has_sysfs ? read_trimmed(EIP93_SYS_DIR + '/kat_passed') : null;
+	const ops_enc = has_sysfs ? as_number(read_trimmed(EIP93_SYS_DIR + '/ops_enc')) : null;
+	const ops_dec = has_sysfs ? as_number(read_trimmed(EIP93_SYS_DIR + '/ops_dec')) : null;
+	const timeouts = has_sysfs ? as_number(read_trimmed(EIP93_SYS_DIR + '/timeouts')) : null;
+
+	/* Inspect Linux crypto API registrations (/proc/crypto) for upstream kmod-eip93 + ghash-neon */
+	let gcm_driver = null;
+	let gcm_priority = null;
+	let gcm_selftest = null;
+	let gcm_async = false;
+	let eip93_alg_count = 0;
+	let eip93_all_passed = true;
+	let ghash_driver = null;
+	let ghash_priority = -1;
+	let ghash_selftest = null;
+
+	const crypto_raw = readfile('/proc/crypto');
+	if (crypto_raw != null) {
+		let cur = {};
+		const flush_entry = function(e) {
+			if (!e.name) return;
+			const drv = e.driver ?? '';
+			const prio = as_int(e.priority) ?? 0;
+			const passed = (e.selftest == 'passed');
+			if (index(drv, 'eip93') >= 0 || e.module == 'crypto_hw_eip93') {
+				eip93_alg_count++;
+				if (!passed) eip93_all_passed = false;
+				if (e.name == 'gcm(aes)') {
+					if (gcm_priority == null || prio >= gcm_priority) {
+						gcm_driver = drv;
+						gcm_priority = prio;
+						gcm_selftest = passed;
+						gcm_async = (e.async == 'yes');
+					}
+				}
+			}
+			if (e.name == 'ghash' && prio > ghash_priority) {
+				ghash_driver = drv;
+				ghash_priority = prio;
+				ghash_selftest = passed;
+			}
+		};
+		for (let rline in split(crypto_raw, /\r?\n/)) {
+			const s = trim(rline);
+			if (!length(s)) {
+				flush_entry(cur);
+				cur = {};
+				continue;
+			}
+			const col = index(s, ':');
+			if (col > 0)
+				cur[trim(substr(s, 0, col))] = trim(substr(s, col + 1));
+		}
+		flush_entry(cur);
+	}
+
+	/* Loaded kernel modules for kTLS / EIP-93 / GHASH */
+	let mod_eip93 = false;
+	let mod_ghash_ce = false;
+	let mod_ktls = false;
+	const mods_raw = readfile('/proc/modules');
+	if (mods_raw != null) {
+		for (let rline in split(mods_raw, /\r?\n/)) {
+			const sp = index(rline, ' ');
+			const mname = sp > 0 ? substr(rline, 0, sp) : trim(rline);
+			if (mname == 'crypto_hw_eip93') mod_eip93 = true;
+			else if (mname == 'ghash_ce') mod_ghash_ce = true;
+			else if (mname == 'tls') mod_ktls = true;
+		}
+	}
+
+	const ktls_rx_inplace_raw = read_trimmed('/sys/module/tls/parameters/rx_inplace');
+	const ktls_rx_aligned_raw = read_trimmed('/sys/module/tls/parameters/rx_aligned_output');
+	const ktls_rx_inplace = ktls_rx_inplace_raw != null ? (uc(ktls_rx_inplace_raw) == 'Y' || ktls_rx_inplace_raw == '1') : null;
+	const ktls_rx_aligned_output = ktls_rx_aligned_raw != null ? (uc(ktls_rx_aligned_raw) == 'Y' || ktls_rx_aligned_raw == '1') : null;
+
+	const trng_current = read_trimmed('/sys/class/misc/hw_random/rng_current');
+	const trng_available = read_trimmed('/sys/class/misc/hw_random/rng_available');
+	const trng_quality = as_int(read_trimmed('/sys/class/misc/hw_random/rng_quality'));
+	const irq_count = read_irq_count('1fb70000.crypto');
+	const trng_irq_count = read_irq_count('1faa1000.rng');
+
+	if (!has_sysfs && !mod_eip93 && eip93_alg_count == 0)
+		return { ok: false, error: 'EIP-93 crypto driver not present' };
+
+	let kat_passed = (kat_raw != null) ? as_bool(kat_raw) : null;
+	if (kat_passed == null && eip93_alg_count > 0)
+		kat_passed = (gcm_selftest != null) ? gcm_selftest : eip93_all_passed;
+
 	return {
 		ok: true,
 		data: {
-			path: EIP93_SYS_DIR,
-			kat_passed: kat_raw != null ? as_bool(kat_raw) : null,
-			ops_enc: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_enc')),
-			ops_dec: as_number(read_trimmed(EIP93_SYS_DIR + '/ops_dec')),
-			timeouts: as_number(read_trimmed(EIP93_SYS_DIR + '/timeouts'))
+			path: has_sysfs ? EIP93_SYS_DIR : '1fb70000.crypto',
+			mode: eip93_alg_count > 0 ? 'eip93_ktls' : 'legacy_sysfs',
+			driver: gcm_driver ?? (mod_eip93 ? 'crypto_hw_eip93' : null),
+			kat_passed: kat_passed,
+			gcm_driver: gcm_driver,
+			gcm_priority: gcm_priority,
+			gcm_selftest: gcm_selftest,
+			gcm_async: gcm_async,
+			eip93_alg_count: eip93_alg_count,
+			ghash_driver: ghash_driver,
+			ghash_priority: ghash_priority >= 0 ? ghash_priority : null,
+			ghash_selftest: ghash_selftest,
+			ghash_4x_neon: (ghash_driver == 'ghash-neon' || mod_ghash_ce),
+			ktls_loaded: mod_ktls || ktls_rx_inplace != null,
+			ktls_rx_inplace: ktls_rx_inplace,
+			ktls_rx_aligned_output: ktls_rx_aligned_output,
+			irq_count: irq_count,
+			trng_current: trng_current,
+			trng_available: trng_available,
+			trng_quality: trng_quality,
+			trng_irq_count: trng_irq_count,
+			ops_enc: ops_enc,
+			ops_dec: ops_dec,
+			timeouts: timeouts
 		}
 	};
+}
+
+function parse_serdes_status_text(txt) {
+	const info = {
+		interface: '',
+		link_speed: -1,
+		rx_sigdet: 0,
+		fbck_lock: 0,
+		fl_out: null,
+		tx_fir: '',
+		tx_cn1: null,
+		tx_c0b: null,
+		tx_c1: null,
+		tx_c2: null,
+		rx_fe: '',
+		rx_peaking: null,
+		rx_gain: null,
+		heo: 0,
+		heo_rdy: 0,
+		veo: 0,
+		veo_rdy: 0
+	};
+	if (!txt) return info;
+	for (let rline in split(txt, /\r?\n/)) {
+		const s = trim(rline);
+		if (!length(s)) continue;
+		const col = index(s, ':');
+		if (col <= 0) continue;
+		const k = trim(substr(s, 0, col));
+		const v = trim(substr(s, col + 1));
+		if (k == 'interface') info.interface = v;
+		else if (k == 'link_speed') info.link_speed = as_int(v) ?? -1;
+		else if (k == 'rx_sigdet') info.rx_sigdet = as_int(v) ?? 0;
+		else if (k == 'fbck_lock') {
+			const m = match(v, /^([0-9]+)(\s*\(fl_out=(0x[0-9a-fA-F]+)\))?/);
+			if (m) {
+				info.fbck_lock = as_int(m[1]) ?? 0;
+				if (m[3]) info.fl_out = m[3];
+			}
+		}
+		else if (k == 'tx_fir') {
+			info.tx_fir = v;
+			const m = match(v, /cn1=(-?[0-9]+).*c0b=(-?[0-9]+).*c1=(-?[0-9]+).*c2=(-?[0-9]+)/);
+			if (m) {
+				info.tx_cn1 = as_int(m[1]);
+				info.tx_c0b = as_int(m[2]);
+				info.tx_c1 = as_int(m[3]);
+				info.tx_c2 = as_int(m[4]);
+			}
+		}
+		else if (k == 'rx_fe') {
+			info.rx_fe = v;
+			const m = match(v, /peaking=(-?[0-9]+).*gain=(-?[0-9]+)/);
+			if (m) {
+				info.rx_peaking = as_int(m[1]);
+				info.rx_gain = as_int(m[2]);
+			}
+		}
+		else if (k == 'eye_ro') {
+			const m = match(v, /heo=(-?[0-9]+)\(rdy=([0-9]+)\)\s+veo=(-?[0-9]+)\(rdy=([0-9]+)\)/);
+			if (m) {
+				info.heo = as_int(m[1]) ?? 0;
+				info.heo_rdy = as_int(m[2]) ?? 0;
+				info.veo = as_int(m[3]) ?? 0;
+				info.veo_rdy = as_int(m[4]) ?? 0;
+			}
+		}
+	}
+	return info;
+}
+
+function read_serdes_pma() {
+	if (!access(PCS_DEBUG_DIR, 'r'))
+		return { available: false, lanes: [] };
+	const files = glob(PCS_DEBUG_DIR + '/*.pcs/lane*/status') ?? [];
+	sort(files);
+	const lanes = [];
+	for (let f in files) {
+		const m = match(f, /\/([0-9a-f]+\.pcs)\/lane([0-9]+)\/status$/);
+		if (!m) continue;
+		const parsed = parse_serdes_status_text(readfile(f));
+		parsed.pcs = m[1];
+		parsed.lane = as_int(m[2]) ?? 0;
+		push(lanes, parsed);
+	}
+	return { available: true, lanes: lanes };
+}
+
+function parse_eo_scan_text(txt) {
+	const out = {
+		eo_done: 0, heo_rdy: 0, veo_rdy: 0,
+		heo: 0, veo: 0,
+		eye_el: 0, eye_er: 0, width: 0,
+		eye_eu: 0, eye_eb: 0, height: 0,
+		slicer_dac: ''
+	};
+	if (!txt) return out;
+	for (let rline in split(txt, /\r?\n/)) {
+		const s = trim(rline);
+		if (!length(s) || substr(s, 0, 1) == '#') continue;
+		if (substr(s, 0, 11) == 'slicer_dac:') {
+			out.slicer_dac = trim(substr(s, 11));
+			continue;
+		}
+		const m1 = match(s, /^eo_done:\s*(-?[0-9]+)\s+heo_rdy:\s*(-?[0-9]+)\s+veo_rdy:\s*(-?[0-9]+)/);
+		if (m1) {
+			out.eo_done = as_int(m1[1]) ?? 0;
+			out.heo_rdy = as_int(m1[2]) ?? 0;
+			out.veo_rdy = as_int(m1[3]) ?? 0;
+			continue;
+		}
+		const m2 = match(s, /^heo:\s*(-?[0-9]+)\s+veo:\s*(-?[0-9]+)/);
+		if (m2) {
+			out.heo = as_int(m2[1]) ?? 0;
+			out.veo = as_int(m2[2]) ?? 0;
+			continue;
+		}
+		const m3 = match(s, /^eye_el:\s*(-?[0-9]+)\s+eye_er:\s*(-?[0-9]+)\s+width:\s*(-?[0-9]+)/);
+		if (m3) {
+			out.eye_el = as_int(m3[1]) ?? 0;
+			out.eye_er = as_int(m3[2]) ?? 0;
+			out.width = as_int(m3[3]) ?? 0;
+			continue;
+		}
+		const m4 = match(s, /^eye_eu:\s*(-?[0-9]+)\s+eye_eb:\s*(-?[0-9]+)\s+height:\s*(-?[0-9]+)/);
+		if (m4) {
+			out.eye_eu = as_int(m4[1]) ?? 0;
+			out.eye_eb = as_int(m4[2]) ?? 0;
+			out.height = as_int(m4[3]) ?? 0;
+		}
+	}
+	return out;
+}
+
+function serdes_scan(req) {
+	const a = req.args ?? {};
+	const pcs = trim('' + (a.pcs ?? ''));
+	const lane = as_int(a.lane);
+	const mode = lc(trim('' + (a.mode ?? 'eo')));
+	const req_step = as_int(a.eye_step) ?? 8;
+
+	if (!match(pcs, /^[0-9a-f]{4,16}\.pcs$/))
+		return { ok: false, error: 'invalid pcs device identifier' };
+	if (lane == null || lane < 0 || lane > 3)
+		return { ok: false, error: 'lane must be between 0 and 3' };
+	if (mode != 'eo' && mode != 'optimize' && mode != 'eye2d' && mode != 'prbs_status')
+		return { ok: false, error: 'mode must be eo, optimize, eye2d, or prbs_status' };
+
+	const lane_dir = PCS_DEBUG_DIR + '/' + pcs + '/lane' + lane;
+	if (!access(lane_dir, 'r'))
+		return { ok: false, error: 'SerDes lane debugfs directory not found' };
+
+	if (mode == 'eo' || mode == 'optimize') {
+		if (mode == 'optimize') {
+			if (!write_sysfs_str(lane_dir + '/eo_scan', 'optimize\n'))
+				return { ok: false, error: 'failed to trigger RX LEQ peaking optimization' };
+		}
+		const eo_raw = readfile(lane_dir + '/eo_scan');
+		if (eo_raw == null)
+			return { ok: false, error: 'failed to read eo_scan' };
+		const st = parse_serdes_status_text(readfile(lane_dir + '/status'));
+		st.pcs = pcs;
+		st.lane = lane;
+		return {
+			ok: true,
+			pcs: pcs,
+			lane: lane,
+			mode: mode,
+			eo: parse_eo_scan_text(eo_raw),
+			status: st
+		};
+	}
+
+	if (mode == 'eye2d') {
+		let step = 8;
+		if (req_step == 2 || req_step == 4 || req_step == 8 || req_step == 16)
+			step = req_step;
+		write_sysfs_str(lane_dir + '/eye_step', '' + step + '\n');
+		const raw = readfile(lane_dir + '/eye_2d');
+		if (raw == null)
+			return { ok: false, error: 'failed to read eye_2d' };
+		const rows = [];
+		let open_points = 0;
+		let total_points = 0;
+		let open_pct = 0;
+		let timeout_points = 0;
+		for (let rline in split(raw, /\r?\n/)) {
+			const mr = match(rline, /^\s*([+-]?[0-9]+)\s*\|([^|]+)\|$/);
+			if (mr) {
+				const cells = mr[2];
+				for (let i = 0; i < length(cells); i++) {
+					if (substr(cells, i, 1) == '?')
+						timeout_points++;
+				}
+				push(rows, { y: as_int(replace(mr[1], /^\+/, '')) ?? 0, cells: cells });
+				continue;
+			}
+			const mf = match(rline, /open_points=([0-9]+)\/([0-9]+)\s*\(([0-9]+)%\)/);
+			if (mf) {
+				open_points = as_int(mf[1]) ?? 0;
+				total_points = as_int(mf[2]) ?? 0;
+				open_pct = as_int(mf[3]) ?? 0;
+			}
+		}
+		return {
+			ok: true,
+			pcs: pcs,
+			lane: lane,
+			mode: 'eye2d',
+			step: step,
+			rows: rows,
+			open_points: open_points,
+			total_points: total_points,
+			open_pct: open_pct,
+			timeout_points: timeout_points
+		};
+	}
+
+	/* prbs_status (read-only) */
+	const prbs_raw = readfile(lane_dir + '/prbs');
+	if (prbs_raw == null)
+		return { ok: false, error: 'failed to read prbs' };
+	const prbs = { pattern: '', tx_en: 0, rx_check_en: 0, compare: 0, fail: 0, done: 0, err_cnt: 0 };
+	for (let rline in split(prbs_raw, /\r?\n/)) {
+		const s = trim(rline);
+		if (!length(s) || substr(s, 0, 1) == '#') continue;
+		if (substr(s, 0, 8) == 'pattern:')
+			prbs.pattern = trim(substr(s, 8));
+		const mt = match(s, /tx_en:\s*([0-9]+).*rx_check_en:\s*([0-9]+)/);
+		if (mt) {
+			prbs.tx_en = as_int(mt[1]) ?? 0;
+			prbs.rx_check_en = as_int(mt[2]) ?? 0;
+		}
+		const mc = match(s, /compare:\s*([0-9]+)\s+fail:\s*([0-9]+)\s+done:\s*([0-9]+)\s+err_cnt:\s*([0-9]+)/);
+		if (mc) {
+			prbs.compare = as_int(mc[1]) ?? 0;
+			prbs.fail = as_int(mc[2]) ?? 0;
+			prbs.done = as_int(mc[3]) ?? 0;
+			prbs.err_cnt = as_int(mc[4]) ?? 0;
+		}
+	}
+	return { ok: true, pcs: pcs, lane: lane, mode: 'prbs_status', prbs: prbs };
+}
+
+function read_hw_peripherals() {
+	const bname = lc(read_trimmed('/tmp/sysinfo/board_name') ?? '');
+	const is_xg2010 = (index(bname, 'xg2010') >= 0);
+
+	/* 1. Hardware Breathing PWM LED */
+	const breathing = {
+		available: access(PWM_BREATH_PATH, 'r'),
+		npwm: as_int(read_trimmed(PWM_NPWM_PATH)),
+		is_xg2010: is_xg2010,
+		active_gens: 0,
+		gens: []
+	};
+	if (breathing.available) {
+		const raw = readfile(PWM_BREATH_PATH) ?? '';
+		for (let rline in split(raw, /\r?\n/)) {
+			const m = match(trim(rline), /^gen([0-7]):\s*used=([0-9]+)\s+period_ticks=([0-9]+)\s+duty=([0-9]+)\s+breath_en=([0-9]+)\s+step=([0-9]+)\s+amp=([0-9]+)/);
+			if (!m) continue;
+			const be = as_int(m[5]) ?? 0;
+			if (be != 0) breathing.active_gens++;
+			push(breathing.gens, {
+				gen: as_int(m[1]) ?? 0,
+				used: as_int(m[2]) ?? 0,
+				period_ticks: as_int(m[3]) ?? 0,
+				duty: as_int(m[4]) ?? 0,
+				breath_en: be,
+				step: as_int(m[6]) ?? 0,
+				amp: as_int(m[7]) ?? 0
+			});
+		}
+	}
+
+	/* 2. Dying Gasp Power-Loss Protection */
+	const dying_gasp = {
+		available: access(DYING_GASP_DIR, 'r'),
+		status: null,
+		events: null,
+		emergency_sync: null,
+		irq_count: read_irq_count('dying-gasp')
+	};
+	if (dying_gasp.available) {
+		dying_gasp.status = as_int(read_trimmed(DYING_GASP_DIR + '/status'));
+		dying_gasp.events = as_int(read_trimmed(DYING_GASP_DIR + '/events'));
+		dying_gasp.emergency_sync = as_int(read_trimmed(DYING_GASP_DIR + '/emergency_sync'));
+	}
+
+	/* 3. PBUS / RBUS Bus Monitor */
+	const bus_mon = {
+		available: access(BUS_MON_DIR + '/pbus_fault', 'r'),
+		fault_count: null,
+		last_fault_addr: null,
+		last_pratir: null,
+		cur_fault_addr: null,
+		cur_pratir: null,
+		pbus_mon_tmr: null,
+		irq_count: read_irq_count('bus-monitor'),
+		counters: []
+	};
+	if (bus_mon.available) {
+		const fraw = readfile(BUS_MON_DIR + '/pbus_fault') ?? '';
+		for (let rline in split(fraw, /\r?\n/)) {
+			const s = trim(rline);
+			const col = index(s, ':');
+			if (col <= 0) continue;
+			const k = trim(substr(s, 0, col));
+			const v = trim(substr(s, col + 1));
+			if (k == 'fault_count') bus_mon.fault_count = as_int(v) ?? 0;
+			else if (k == 'last_fault_addr') bus_mon.last_fault_addr = v;
+			else if (k == 'last_pratir') bus_mon.last_pratir = v;
+			else if (k == 'cur_fault_addr') bus_mon.cur_fault_addr = v;
+			else if (k == 'cur_pratir') bus_mon.cur_pratir = v;
+			else if (k == 'pbus_mon_tmr') bus_mon.pbus_mon_tmr = v;
+		}
+		const craw = readfile(BUS_MON_DIR + '/pbus_counters') ?? '';
+		const all_cnt = [];
+		for (let rline in split(craw, /\r?\n/)) {
+			const mc = match(trim(rline), /^([0-9]+)\s+([A-Za-z0-9_]+)\s*:\s*([0-9]+)$/);
+			if (!mc) continue;
+			const val = as_number(mc[3]) ?? 0;
+			if (val > 0)
+				push(all_cnt, { id: as_int(mc[1]) ?? 0, name: mc[2], count: val });
+		}
+		sort(all_cnt, function(a, b) { return b.count - a.count; });
+		for (let i = 0; i < length(all_cnt) && i < 12; i++)
+			push(bus_mon.counters, all_cnt[i]);
+	}
+
+	/* 4. 80-bit Central ToD PTP & 1PPS */
+	const ptp = {
+		available: access(PTP_CLASS_DIR, 'r') || access(TOD_SYS_DIR, 'r'),
+		dev_ptp0: access('/dev/ptp0', 'r'),
+		dev_pps0: access('/dev/pps0', 'r'),
+		clock_name: read_trimmed(PTP_CLASS_DIR + '/clock_name'),
+		max_adjustment: as_int(read_trimmed(PTP_CLASS_DIR + '/max_adjustment')),
+		pps_available: as_int(read_trimmed(PTP_CLASS_DIR + '/pps_available')),
+		source: read_trimmed(TOD_SYS_DIR + '/source'),
+		pps_width: as_int(read_trimmed(TOD_SYS_DIR + '/pps_width')),
+		pps_irqs: null,
+		irq_count: read_irq_count('1fbe2300.tod'),
+		slaves: []
+	};
+	if (access(TOD_SYS_DIR + '/slave_sync', 'r')) {
+		const sraw = readfile(TOD_SYS_DIR + '/slave_sync') ?? '';
+		for (let rline in split(sraw, /\r?\n/)) {
+			const s = trim(rline);
+			const ms = match(s, /^slv([0-9]+)\(([^)]+)\):\s*rx_ofs=([0-9]+)\s+tx_ofs=([0-9]+)\s+raw=(0x[0-9a-fA-F]+)/);
+			if (ms) {
+				push(ptp.slaves, {
+					index: as_int(ms[1]) ?? 0,
+					name: ms[2],
+					rx_ofs: as_int(ms[3]) ?? 0,
+					tx_ofs: as_int(ms[4]) ?? 0,
+					raw: ms[5]
+				});
+				continue;
+			}
+			const mp = match(s, /^pps_irqs:\s*([0-9]+)/);
+			if (mp)
+				ptp.pps_irqs = as_int(mp[1]) ?? 0;
+		}
+	}
+
+	return {
+		breathing: breathing,
+		dying_gasp: dying_gasp,
+		bus_mon: bus_mon,
+		ptp: ptp
+	};
+}
+
+function set_led_breathing(req) {
+	if (!access(PWM_BREATH_PATH, 'r'))
+		return { ok: false, error: 'PWM breathing sysfs node not present' };
+	const a = req.args ?? {};
+	const enabled = (as_int(a.enabled) ?? 0) != 0 ? 1 : 0;
+	const gen = (a.gen != null && a.gen !== '') ? as_int(a.gen) : null;
+	const gpio = as_int(a.gpio);
+	const period_ms = as_int(a.period_ms) ?? 20;
+	const step = as_int(a.step) ?? 10;
+	const amp = as_int(a.amp) ?? 4;
+
+	if (period_ms < 1 || period_ms > 1000)
+		return { ok: false, error: 'period_ms must be between 1 and 1000' };
+	if (step < 0 || step > 65535)
+		return { ok: false, error: 'step must be between 0 and 65535' };
+	if (amp < 0 || amp > 255)
+		return { ok: false, error: 'amp must be between 0 and 255' };
+
+	let cmd = null;
+	if (gen != null && gen >= 0 && gen <= 7) {
+		cmd = sprintf('%d %d %d %d\n', gen, enabled, step, amp);
+	}
+	else {
+		if (gpio == null || gpio < 0 || gpio > 51)
+			return { ok: false, error: 'gpio must be between 0 and 51' };
+		cmd = sprintf('gpio %d %d %d %d %d\n', gpio, enabled, period_ms, step, amp);
+	}
+
+	if (!write_sysfs_str(PWM_BREATH_PATH, cmd))
+		return { ok: false, error: 'failed to write PWM breathing configuration' };
+
+	return {
+		ok: true,
+		command: trim(cmd),
+		breathing: read_hw_peripherals().breathing
+	};
+}
+
+function set_dying_gasp(req) {
+	const path = DYING_GASP_DIR + '/emergency_sync';
+	if (!access(path, 'r'))
+		return { ok: false, error: 'dying-gasp sysfs node not present' };
+	const a = req.args ?? {};
+	const val = (as_int(a.emergency_sync) ?? 0) != 0 ? 1 : 0;
+	if (!write_sysfs_str(path, '' + val + '\n'))
+		return { ok: false, error: 'failed to update dying-gasp emergency_sync' };
+	return {
+		ok: true,
+		emergency_sync: val,
+		dying_gasp: read_hw_peripherals().dying_gasp
+	};
+}
+
+function ptp_control(req) {
+	if (!access(TOD_SYS_DIR, 'r'))
+		return { ok: false, error: 'Central ToD PTP sysfs node not present' };
+	const a = req.args ?? {};
+	const action = lc(trim('' + (a.action ?? 'source')));
+
+	if (action == 'source') {
+		const src = lc(trim('' + (a.source ?? '')));
+		if (src != 'sw' && src != 'pon')
+			return { ok: false, error: 'source must be sw or pon' };
+		if (!write_sysfs_str(TOD_SYS_DIR + '/source', src + '\n'))
+			return { ok: false, error: 'failed to set ToD clock source' };
+		return { ok: true, action: 'source', source: src, ptp: read_hw_peripherals().ptp };
+	}
+
+	if (action == 'pps_width') {
+		const width = as_int(a.pps_width);
+		if (width == null || width < 1000 || width > 500000000)
+			return { ok: false, error: 'pps_width must be between 1000 and 500000000 ns' };
+		if (!write_sysfs_str(TOD_SYS_DIR + '/pps_width', '' + width + '\n'))
+			return { ok: false, error: 'failed to set ToD 1PPS pulse width' };
+		return { ok: true, action: 'pps_width', pps_width: width, ptp: read_hw_peripherals().ptp };
+	}
+
+	if (action == 'probe_olt_tod') {
+		const before = read_hw_peripherals().ptp;
+		const orig_source = before.source ?? 'sw';
+		const pon_operstate = read_trimmed('/sys/class/net/pon0/operstate') ?? 'unknown';
+		const pps_before = before.pps_irqs ?? 0;
+		const irq_before = before.irq_count ?? 0;
+
+		let switched = false;
+		if (orig_source != 'pon') {
+			switched = write_sysfs_str(TOD_SYS_DIR + '/source', 'pon\n');
+			if (!switched)
+				return { ok: false, error: 'failed to switch ToD source to pon for probe' };
+		}
+
+		system(['/bin/sleep', '2']);
+
+		const mid = read_hw_peripherals().ptp;
+		const pps_after = mid.pps_irqs ?? 0;
+		const irq_after = mid.irq_count ?? 0;
+		const pps_delta = pps_after - pps_before;
+		const irq_delta = irq_after - irq_before;
+		const detected = (pps_delta > 0 || irq_delta > 0);
+
+		let xfi_pon_slave = null;
+		for (let slv in mid.slaves) {
+			if (slv.name == 'xfi_pon') {
+				xfi_pon_slave = slv;
+				break;
+			}
+		}
+
+		if (switched)
+			write_sysfs_str(TOD_SYS_DIR + '/source', orig_source + '\n');
+
+		return {
+			ok: true,
+			action: 'probe_olt_tod',
+			detected: detected,
+			window_sec: 2,
+			pps_delta: pps_delta,
+			irq_delta: irq_delta,
+			orig_source: orig_source,
+			restored: switched,
+			pon_operstate: pon_operstate,
+			xfi_pon_slave: xfi_pon_slave,
+			ptp: read_hw_peripherals().ptp
+		};
+	}
+
+	return { ok: false, error: 'unknown ptpControl action: ' + action };
 }
 
 function read_release_desc() {
@@ -3288,12 +3940,208 @@ function set_identity(req) {
 	return { ok: true, path: ov_path, vendor_profile: vendor_profile };
 }
 
+function safe_fault_log_path(p) {
+	const s = trim('' + (p ?? ''));
+	if (length(s) && index(s, '..') < 0 &&
+	    (index(s, '/etc/airoha/') == 0 || index(s, '/overlay/') == 0 || index(s, '/tmp/') == 0))
+		return s;
+	return FAULT_LOG_DEFAULT_PATH;
+}
+
+function read_fault_log_cfg() {
+	const cfg = {
+		enabled: true,
+		log_path: FAULT_LOG_DEFAULT_PATH,
+		poll_sec: 5,
+		cooldown_sec: 30,
+		max_entries: 100,
+		max_bytes: 262144,
+		max_writes_per_day: 100,
+		thermal_warn_mc: 95000,
+		coalesce_ms: 2000
+	};
+	try {
+		const u = cursor();
+		if (u && u.load('airoha_fault_log')) {
+			const m = u.get_all('airoha_fault_log', 'main') || {};
+			if (m.enabled != null) cfg.enabled = ('' + m.enabled) != '0';
+			if (m.log_path != null) cfg.log_path = safe_fault_log_path(m.log_path);
+			if (as_int(m.poll_sec) != null) cfg.poll_sec = as_int(m.poll_sec);
+			if (as_int(m.cooldown_sec) != null) cfg.cooldown_sec = as_int(m.cooldown_sec);
+			if (as_int(m.max_entries) != null) cfg.max_entries = as_int(m.max_entries);
+			if (as_int(m.max_bytes) != null) cfg.max_bytes = as_int(m.max_bytes);
+			if (as_int(m.max_writes_per_day) != null) cfg.max_writes_per_day = as_int(m.max_writes_per_day);
+			if (as_int(m.thermal_warn_mc) != null) cfg.thermal_warn_mc = as_int(m.thermal_warn_mc);
+			if (as_int(m.coalesce_ms) != null) cfg.coalesce_ms = as_int(m.coalesce_ms);
+		}
+	}
+	catch (e) {}
+	return cfg;
+}
+
+function read_fault_log() {
+	const cfg = read_fault_log_cfg();
+	const installed = !!access(FAULT_LOG_BIN, 'x');
+	let st_obj = null;
+	try {
+		const raw_st = readfile(FAULT_LOG_STATUS_PATH);
+		if (raw_st != null && length(trim(raw_st)))
+			st_obj = json(raw_st);
+	}
+	catch (e) {
+		st_obj = null;
+	}
+
+	let running = false;
+	let pid = null;
+	if (type(st_obj) == 'object' && st_obj != null) {
+		pid = as_int(st_obj.pid);
+		if (st_obj.running === true && pid != null && pid > 1 &&
+		    access('/proc/' + pid + '/comm', 'r')) {
+			running = true;
+		}
+	}
+
+	const log_path = safe_fault_log_path((st_obj && st_obj.log_path) ? st_obj.log_path : cfg.log_path);
+	let file_bytes = 0;
+	try {
+		const fi = stat(log_path);
+		if (fi && fi.size != null) file_bytes = fi.size;
+	}
+	catch (e) {}
+
+	const all_entries = [];
+	try {
+		const raw_log = readfile(log_path);
+		if (raw_log != null && length(raw_log)) {
+			for (let rline in split(raw_log, /\r?\n/)) {
+				const s = trim(rline);
+				if (!length(s) || substr(s, 0, 1) != '{')
+					continue;
+				try {
+					const obj = json(s);
+					if (type(obj) == 'object' && obj != null)
+						push(all_entries, obj);
+				}
+				catch (e2) {}
+			}
+		}
+	}
+	catch (e) {}
+
+	const total = length(all_entries);
+	const recent = [];
+	const start_i = total > 50 ? (total - 50) : 0;
+	for (let i = total - 1; i >= start_i; i--)
+		push(recent, all_entries[i]);
+
+	const last_entry = total > 0 ? all_entries[total - 1] : null;
+	return {
+		installed: installed,
+		running: running,
+		pid: running ? pid : null,
+		boot_id: (st_obj && st_obj.boot_id) ? st_obj.boot_id : null,
+		log_path: log_path,
+		entries_total: total,
+		file_bytes: file_bytes,
+		max_entries: (st_obj && as_int(st_obj.max_entries) != null) ? as_int(st_obj.max_entries) : cfg.max_entries,
+		max_bytes: (st_obj && as_int(st_obj.max_bytes) != null) ? as_int(st_obj.max_bytes) : cfg.max_bytes,
+		cooldown_sec: (st_obj && as_int(st_obj.cooldown_sec) != null) ? as_int(st_obj.cooldown_sec) : cfg.cooldown_sec,
+		writes_today: (st_obj && as_int(st_obj.writes_today) != null) ? as_int(st_obj.writes_today) : 0,
+		max_writes_per_day: (st_obj && as_int(st_obj.max_writes_per_day) != null) ? as_int(st_obj.max_writes_per_day) : cfg.max_writes_per_day,
+		suppressed_total: (st_obj && as_int(st_obj.suppressed_total) != null) ? as_int(st_obj.suppressed_total) : 0,
+		last_event_ts: last_entry ? (last_entry.ts ?? null) : (st_obj ? (st_obj.last_event_ts ?? null) : null),
+		last_event_category: last_entry ? (last_entry.category ?? null) : (st_obj ? (st_obj.last_event_category ?? null) : null),
+		config: cfg,
+		entries: recent
+	};
+}
+
+function fault_log_control(req) {
+	const a = req.args ?? {};
+	const action = lc(trim('' + (a.action ?? '')));
+	const cfg = read_fault_log_cfg();
+
+	if (!access(FAULT_LOG_BIN, 'x'))
+		return { ok: false, error: 'airoha-fault-logd is not installed' };
+
+	if (action == 'snapshot') {
+		let note = trim('' + (a.note ?? ''));
+		if (has_ctrl_char(note))
+			return { ok: false, error: 'invalid snapshot note' };
+		if (length(note) > 160)
+			note = substr(note, 0, 160);
+		if (!length(note))
+			note = 'Manual snapshot via LuCI Diagnostics';
+
+		const cmd = join(' ', [
+			shq(FAULT_LOG_BIN),
+			'-f', shq(cfg.log_path),
+			'-N', shq(cfg.max_entries),
+			'-B', shq(cfg.max_bytes),
+			'-s', '--', shq(note)
+		]) + ' 2>&1';
+		let out = '', rc = -1;
+		try {
+			const fd = popen(cmd, 'r');
+			if (!fd) return { ok: false, error: 'failed to invoke airoha-fault-logd' };
+			out = fd.read('all') ?? '';
+			rc = fd.close();
+		}
+		catch (e) {
+			return { ok: false, error: 'failed to execute snapshot' };
+		}
+		if (rc != 0)
+			return { ok: false, error: trim(out) || sprintf('snapshot failed (exit %d)', rc) };
+		let entry = null;
+		try { entry = json(trim(out)); } catch (e) {}
+		return { ok: true, action: 'snapshot', entry: entry, fault_log: read_fault_log() };
+	}
+
+	if (action == 'clear') {
+		const rc = system([FAULT_LOG_BIN, '-f', cfg.log_path, '-c']);
+		if (rc != 0)
+			return { ok: false, error: 'failed to clear flash fault history' };
+		return { ok: true, action: 'clear', fault_log: read_fault_log() };
+	}
+
+	if (action == 'toggle') {
+		const en = (as_int(a.enabled) ?? 0) != 0;
+		try {
+			const u = cursor();
+			u.load('airoha_fault_log');
+			u.set('airoha_fault_log', 'main', 'fault_log');
+			u.set('airoha_fault_log', 'main', 'enabled', en ? '1' : '0');
+			u.commit('airoha_fault_log');
+		}
+		catch (e) {
+			return { ok: false, error: 'failed to update /etc/config/airoha_fault_log' };
+		}
+		if (access(FAULT_LOG_INIT, 'x')) {
+			if (en) {
+				system([FAULT_LOG_INIT, 'enable']);
+				system([FAULT_LOG_INIT, 'restart']);
+			}
+			else {
+				system([FAULT_LOG_INIT, 'stop']);
+				system([FAULT_LOG_INIT, 'disable']);
+			}
+		}
+		return { ok: true, action: 'toggle', enabled: en, fault_log: read_fault_log() };
+	}
+
+	return { ok: false, error: 'unsupported action (expected snapshot, clear, or toggle)' };
+}
+
 function diagnostics() {
 	const cli = cli_path();
 	const res = {
 		cli: cli,
 		eip93: read_eip93(),
+		serdes_pma: read_serdes_pma(),
+		hw_peripherals: read_hw_peripherals(),
 		recovery: read_recovery(),
+		fault_log: read_fault_log(),
 		thermals: read_thermals(),
 		hwmon: read_hwmon()
 	};
@@ -3361,6 +4209,7 @@ function read_cpufreq_state() {
 		ok: true,
 		policies: policies,
 		thermals: read_thermals(),
+		hw_peripherals: read_hw_peripherals(),
 		config: cfg
 	};
 }
@@ -3613,6 +4462,26 @@ return {
 		setCpufreq: {
 			args: { enabled: 0, governor: 'schedutil', min_freq: '', max_freq: '', fixed_freq: '', rate_limit_us: '100000' },
 			call: set_cpufreq
+		},
+		serdesScan: {
+			args: { pcs: '', lane: 0, mode: 'eo', eye_step: 0 },
+			call: serdes_scan
+		},
+		setLedBreathing: {
+			args: { gpio: 0, gen: '', enabled: 0, period_ms: 0, step: 0, amp: 0 },
+			call: set_led_breathing
+		},
+		setDyingGasp: {
+			args: { emergency_sync: 0 },
+			call: set_dying_gasp
+		},
+		ptpControl: {
+			args: { action: 'source', source: 'sw', pps_width: 0 },
+			call: ptp_control
+		},
+		faultLogControl: {
+			args: { action: 'snapshot', note: '', enabled: 1 },
+			call: fault_log_control
 		}
 	}
 };

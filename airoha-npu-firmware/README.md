@@ -24,18 +24,20 @@ Build outputs (current tree):
 
 | profile | npu_rv32.bin | npu_data.bin |
 |---|---:|---:|
-| AN7552_NOWIFI | 11396 B | 16384 B |
-| AN7583_MT7992 | 13892 B | 16384 B |
-| AN7581_NOWIFI | 11396 B | 16384 B |
+| AN7552_NOWIFI | 24388 B | 16384 B |
+| AN7583_NOWIFI | 24708 B | 16384 B |
+| AN7581_NOWIFI | 24644 B | 16384 B |
 
 ## Host loading contract
 
 1. Copy `npu_rv32.bin` to the reserved DDR firmware window at `0x84000000`
    (matching `npu_an758x.ld` and `CR_NPU_MIB10/11` silicon boot setup).
-2. Copy the 16 KiB `npu_data.bin` to shared DSRAM physical `0x1e900000`.
-   This is a real initialized table (`.shared_dsram` is PROGBITS), not a
-   NOLOAD section.  The remaining shared DSRAM is scratch/zero-unused:
-   the M2U packet pool is a NOLOAD region at `0x1e904000` (16 x 1600 B).
+2. Copy the 16 KiB `npu_data.bin` to shared DSRAM physical `0x1e900000`
+   (mapped in the RV32 NPU bus view at `0x3e900000`).  This is a real
+   initialized table (`.shared_dsram` is PROGBITS), not a NOLOAD section.
+   The M2U packet pool (`.shared_pool`, 16 x 1600 B NOLOAD) lives in
+   `NPU_MAIN_SRAM` at `0x3e800000` (480 KiB) so the 32 KiB Data SRAM is
+   never overflowed.
 3. Write the entry (`0x84000000`) to `BOOT_BASE(h)`, trigger hart 0, wait for
    `CR_NPU_MIB13 == 0x4F4E5055`, then wake secondary harts one by one.
 
@@ -91,9 +93,13 @@ non-zero MIB21 silences the console.
   the vendor `0xFC2` D-cache line instruction and `fence r,rw`; after the
   handler it stores `status_code`, fences, cleans+invalidates with `0xFC0`,
   then `fence rw,io`.
-- `func_id` is `(CTRL3 >> 12) & 0xf`; `block_mode` is bit 0, `done_bit` bit 1,
-  `ret_status` bits 4:2, `static_buff` bit 5.  `static_buff` is treated as
-  slot-lifetime information and never suppresses dispatch.
+- `func_id` is `(CTRL3 >> 11) & 0xf` (bits `[14:11]`, matching AN7581 silicon
+  and mainline Linux `MBOX_MSG_FUNC_ID`); `block_mode` is bit 0, `done_bit`
+  bit 1, `ret_status` bits 4:2, `static_buff` bit 5.  `static_buff` is treated
+  as slot-lifetime information and never suppresses dispatch.
+- Host DMA physical addresses are translated to the NPU uncached DRAM window
+  via `NPU_HOST_DMA_XLAT(pa) = ((pa) & 0x3fffffffU) | 0x40000000U`, and
+  D-cache invalidation/clean loops step by the AN7581 64-byte cache line.
 - Status values: 0 fail, 1 OK, 2 EINVAL, 3 ENOTSUP, 4 EBUSY, 5 ENOMEM,
   6 EIO, 7 EPERM (see `include/npu_app.h`).
 - Blocking request (`block_mode=1`): the reply is written to MBQn CTRL3 with
@@ -123,13 +129,14 @@ poll_tick.
 | dba | `src/app_dba.c` | DBA (3) | 3 | DBA assistance reports |
 | tunnel | `src/app_tunnel.c` | TUNNEL (1) | 4 | VXLAN / SRv6 / MAP-T |
 | m2u | `src/app_m2u.c` | M2U (5) | 5 | multicast-to-unicast |
-| sqm | `src/app_sqm.c` | SQM (6) | 5 | FQ-CoDel / WRR / shaper |
+| sqm | `src/app_sqm.c` | SQM (6) | 5 | FQ-CoDel / DualPI2 L4S / WRR / shaper |
+| tr471 | `src/app_tr471.c` | TR471 (4) | 6 | 10G UDP TR-471 generator & OWDV analyzer |
 
-AN7552 (2 harts) maps DBA to hart 0 and tunnel/M2U/SQM (and WFO if built) to
-hart 1.  AN7583 (6 harts) uses harts 0..5; AN7581 (8 harts) uses all 8, with
-harts 6/7 reserved for TR-471/custom apps (no TR-471 micro-app is included;
-those harts only heartbeat and poll mailboxes).  `NOWIFI` builds do not compile
-the WFO plugin at all (their extra cost is zero) and harts 1/2 are idle.
+AN7552 (2 harts) maps DBA to hart 0 and tunnel/M2U/SQM/TR-471 (and WFO if built)
+to hart 1.  AN7583 (6 harts) uses harts 0..5; AN7581 (8 harts) uses harts 0..6
+with hart 6 hosting the TR-471 micro-app and hart 7 spare.  `NOWIFI` builds do
+not compile the WFO plugin at all (their extra cost is zero) and harts 1/2 are
+idle.
 
 ## Micro-app details and input paths
 
@@ -170,10 +177,16 @@ the WFO plugin at all (their extra cost is zero) and harts 1/2 are idle.
 - **SQM** (`app_sqm.c` + `algo_sqm.c`): shared config at `npu_shared.sqm_ctrl`
   (or `SQM_CMD_SET_CONFIG`).  8 classes with WRR weights, 64 flows (8 per
   class) with hashed 5-tuple flow keys, 8-packet DRR flow queues, CoDel drop
-  state (target 5 ms, interval 100 ms defaults), total/per-flow limits and a
+  state (target 5 ms, interval 100 ms defaults), RFC 9332 DualPI2 L4S AQM
+  (coupling `k=2`, live QDMA queue-depth polling at `0x1fb55100`/`0x1fb57100`,
+  inline IPv4 RFC 1624 & IPv6 ECN CE marking), total/per-flow limits and a
   token-bucket shaper credit in Q8 bytes.  `on_packet` enqueues; `poll_tick`
   drains up to 16 frames into the `pkt_out` ring.  Time is `mcycle / MHz`
   (MHz configurable via NOTIFY 0x0012; default 800).
+- **TR-471** (`app_tr471.c` + `algo_tr471.c`, `MFUNC_TR471 = 4`): BBF TR-471
+  UDP Speed Test load generator & receiver with microsecond OWDV / RFC 3550
+  jitter / loss & reorder tracking, driven over the 8-channel zero-copy NPU
+  Bridge (`0x1ec12000`) and 32 HW mutexes (`0x1ec03000`).
 - **WFO plugin** lives in `../airoha-npu-wfo/firmware/airoha_wfo_app.c` and is
   compiled only when `WIFI != NOWIFI`.  See its README.
 
@@ -189,9 +202,10 @@ Mailbox commands (all on `slot->cmd_opcode`, payload at `slot->payload`):
 ## Tests
 
 `make test` compiles the host-testable algorithm files (`algo_tunnel.c`,
-`algo_sqm.c`, `algo_dba.c`, `algo_m2u.c`, `algo_wfo.c`) with gcc and runs
-`tests/test_algo.c`: **720 checks, 0 failures** (VXLAN/SRv6/MAP-T transforms
-and checksums, CoDel/WRR/DRR/shaper, DBA budget math, M2U rewrite, WFO site
+`algo_sqm.c`, `algo_dba.c`, `algo_m2u.c`, `algo_wfo.c`, `algo_tr471.c`) with
+gcc and runs `tests/test_algo.c`: **934 checks, 0 failures** (VXLAN/SRv6/MAP-T
+transforms and checksums, CoDel/DualPI2 L4S/ECN CE/WRR/DRR/shaper, TR-471
+generator/OWDV/reorder/jitter, DBA budget math, M2U rewrite, WFO site
 limit/CoDel).
 
 ## Unverified / unavailable hardware behavior
@@ -199,24 +213,22 @@ limit/CoDel).
 Runtime validation on silicon was not possible in this environment; nothing
 below is claimed as hardware-passed:
 
-- The NPU address map in `airoha-soc-map.h` is used directly (`0x1e9xxxxx`
-  shared SRAM, MMIO as listed).  The reference firmware notes that NPU-side
-  aliases (`0x3e9xxxxx` SRAM, `0x4xxxxxxx` uncached DRAM) and the host DMA
-  translation may differ on real silicon; `NPU_HOST_DMA_XLAT` in
-  `include/npu_internal.h` is the identity hook if a board requires an alias.
-  The host mailbox slot physical address is used as provided.
+- NPU RV32 bus-view mappings (`0x3e800000` main SRAM, `0x3e900000` shared
+  DSRAM, `0x40000000` uncached DRAM alias via `NPU_HOST_DMA_XLAT`, 64-byte
+  cache lines, `func_id` bits `[14:11]`, 8-ch NPU Bridge `0x1ec12000`, and
+  32 HW mutexes `0x1ec03000`) are aligned against AN7581 silicon headers and
+  mainline `airoha_npu.c`, but require on-board silicon testing.
 - Mailbox receive is polled; no PLIC interrupt setup or vector registration
   is implemented (PLIC offsets are not in the shared hardware headers).
-- `on_packet` has no verified PSE FP_NPU/NPU-bridge packet ingress driver, so
-  the per-hart `pkt_out` ring is a documented software handoff, not a proven
-  TDMA/bridge hardware egress.  The tunnel/M2U/SQM/WFO algorithms themselves
-  are exercised by the host tests.
-- QDMA1 exposes only per-queue empty bitmaps and the global LMGR free count;
-  per-T-CONT byte watermarks require the host-filled shared table.
+- The 8-channel NPU Bridge driver (`include/npu_bridge.h`) implements the
+  verified `0x1ec12000` descriptor ring MMIO path alongside the per-hart
+  `pkt_out` software ring, pending on-board PSE FP_NPU routing tests.
+- QDMA1 exposes per-queue empty bitmaps, live TXQ depth (`0x1fb57100`), and
+  the global LMGR free count; per-T-CONT byte watermarks still accept the
+  host-filled shared table.
 - DBA does not program FTTR bandwidth maps or any PON MAC register.
 - WFO silicon RRO/rxdmad/TDMA/Kite BA rings are refused (`NPU_RPC_ENOTSUP`)
   rather than pretended; only the generic shared rings and site CoDel table
   are implemented.
-- TR-471 micro-app is not implemented; harts 6/7 on AN7581 are custom slots.
 - `algo_sqm.c` uses 64-bit division for shaper credit; the firmware links
   `-lgcc` for that helper.

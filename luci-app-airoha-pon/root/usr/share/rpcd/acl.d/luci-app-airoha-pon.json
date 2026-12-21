@@ -17,6 +17,7 @@
 				"airoha-oamd",
 				"airoha-omcid",
 				"airoha_cpufreq",
+				"airoha_fault_log",
 				"firewall",
 				"network"
 			]
@@ -30,6 +31,11 @@
 					"setOamd",
 					"setIdentity",
 					"setCpufreq",
+					"serdesScan",
+					"setLedBreathing",
+					"setDyingGasp",
+					"ptpControl",
+					"faultLogControl",
 					"backupFactory",
 					"backupFactoryChunk"
 				]
@@ -38,7 +44,8 @@
 				"airoha-xpon",
 				"airoha-oamd",
 				"airoha-omcid",
-				"airoha_cpufreq"
+				"airoha_cpufreq",
+				"airoha_fault_log"
 			]
 		}
 	}

@@ -647,25 +647,44 @@ function buildEipPanel(eip93) {
 	var katOk = d.kat_passed === true;
 	var katBad = d.kat_passed === false;
 	var timeouts = toNum(d.timeouts, 0);
+	var isKtlsMode = (d.mode === 'eip93_ktls' || !!d.gcm_driver);
 	var panelTone = (katBad || timeouts > 0) ? 'is-warn' : (katOk ? 'is-good' : '');
 	var katLabel = katOk ? _('KAT Passed') : (katBad ? _('KAT Abnormal') : _('KAT Unknown'));
 	var katCls = katOk ? 'is-ok' : (katBad ? 'is-warn' : '');
 
+	var leftKids = [
+		E('span', { 'class': 'ah-off-mod-name' }, [_('EIP-93 Hardware Crypto Engine')]),
+		E('span', { 'class': 'ah-off-eip-path ah-mono' }, ['(' + baseName + ')']),
+		E('span', { 'class': 'ah-off-tag ' + katCls }, [katLabel])
+	];
+	if (isKtlsMode) {
+		leftKids.push(E('span', { 'class': 'ah-off-tag' }, [d.gcm_driver || 'gcm-aes-eip93']));
+		if (d.ghash_4x_neon)
+			leftKids.push(E('span', { 'class': 'ah-off-tag is-accent' }, ['4x NEON GHASH']));
+		if (d.ktls_loaded)
+			leftKids.push(E('span', { 'class': 'ah-off-tag is-ok' }, [d.ktls_rx_inplace ? 'kTLS In-Place' : 'kTLS']));
+		if (d.trng_current && d.trng_current !== 'none')
+			leftKids.push(E('span', { 'class': 'ah-off-tag' }, ['TRNG']));
+	} else {
+		leftKids.push(E('span', { 'class': 'ah-off-tag' }, ['AES / DES / 3DES']));
+	}
+
+	var rightKids = [];
+	if (isKtlsMode && d.irq_count != null) {
+		rightKids.push(E('span', { 'class': 'ah-off-eip-stat' }, [
+			_('HW IRQs %s · %d Algs').format(fmtCompactNum(d.irq_count), toNum(d.eip93_alg_count, 0))
+		]));
+	} else if (d.ops_enc != null || d.ops_dec != null) {
+		rightKids.push(E('span', { 'class': 'ah-off-eip-stat' }, [
+			_('Enc %s · Dec %s').format(fmtCompactNum(d.ops_enc), fmtCompactNum(d.ops_dec))
+		]));
+	}
+	if (timeouts > 0)
+		rightKids.push(E('span', { 'class': 'ah-off-tag is-warn' }, [_('Timeouts %d').format(timeouts)]));
+
 	return E('div', { 'class': 'ah-off-eip ' + panelTone, title: pathStr }, [
-		E('div', { 'class': 'ah-off-eip-left' }, [
-			E('span', { 'class': 'ah-off-mod-name' }, [_('EIP-93 Hardware Crypto Engine')]),
-			E('span', { 'class': 'ah-off-eip-path ah-mono' }, ['(' + baseName + ')']),
-			E('span', { 'class': 'ah-off-tag ' + katCls }, [katLabel]),
-			E('span', { 'class': 'ah-off-tag' }, ['AES / DES / 3DES'])
-		]),
-		E('div', { 'class': 'ah-off-eip-right' }, [
-			E('span', { 'class': 'ah-off-eip-stat' }, [
-				_('Enc %s · Dec %s').format(fmtCompactNum(d.ops_enc), fmtCompactNum(d.ops_dec))
-			]),
-			timeouts > 0
-				? E('span', { 'class': 'ah-off-tag is-warn' }, [_('Timeouts %d').format(timeouts)])
-				: null
-		].filter(Boolean))
+		E('div', { 'class': 'ah-off-eip-left' }, leftKids),
+		E('div', { 'class': 'ah-off-eip-right' }, rightKids)
 	]);
 }
 
@@ -1188,11 +1207,20 @@ function buildFacts(ctx) {
 	var eipText = null;
 	if (eip93 && eip93.ok && eip93.data) {
 		var ed = eip93.data;
-		eipText = ed.kat_passed === true
-			? _('EIP-93 KAT Passed')
-			: (ed.kat_passed === false ? _('EIP-93 KAT Abnormal') : _('EIP-93 Present'));
-		if (toNum(ed.timeouts, 0) > 0)
-			eipText += ' · ' + _('Timeouts %d').format(toNum(ed.timeouts, 0));
+		if (ed.mode === 'eip93_ktls' || ed.gcm_driver) {
+			var parts = ['EIP-93 (' + (ed.gcm_driver || 'gcm-aes-eip93') + ')'];
+			if (ed.ghash_4x_neon) parts.push('ghash-neon');
+			if (ed.ktls_loaded) parts.push(ed.ktls_rx_inplace ? 'kTLS In-Place' : 'kTLS');
+			if (ed.irq_count != null) parts.push(_('IRQs %s').format(fmtCompactNum(ed.irq_count)));
+			if (ed.trng_current && ed.trng_current !== 'none') parts.push('TRNG');
+			eipText = parts.join(' · ');
+		} else {
+			eipText = ed.kat_passed === true
+				? _('EIP-93 KAT Passed')
+				: (ed.kat_passed === false ? _('EIP-93 KAT Abnormal') : _('EIP-93 Present'));
+			if (toNum(ed.timeouts, 0) > 0)
+				eipText += ' · ' + _('Timeouts %d').format(toNum(ed.timeouts, 0));
+		}
 	}
 	rows.push([_('HW Queues, IFC & Crypto'), [qText, ifcText, eipText].filter(Boolean).join(' · ')]);
 
@@ -1775,6 +1803,7 @@ function renderOffloadCard(ov, opt) {
 			badge: pillHost,
 			actions: [
 				navLink(_('Hardware Offload'), 'admin/network/airoha-offload', 'zap'),
+				navLink(_('Diagnostics'), 'admin/onu/diagnostics', 'eye'),
 				navLink(_('Traffic Audit'), 'admin/network/airoha_audit', 'activity'),
 				navLink(_('OpenNPU'), 'admin/network/airoha-npu', 'cpu'),
 				navLink(_('Firewall'), 'admin/network/firewall', 'shield')

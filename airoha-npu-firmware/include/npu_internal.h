@@ -14,11 +14,25 @@
 #include "npu_shared.h"
 
 #define NPU_HOT __attribute__((section(".text.hot")))
-#define NPU_CACHE_LINE 32u
+#define NPU_CACHE_LINE 64u /* Verified AN7581 RV32 D-cache line size */
 #define NPU_DEFAULT_CPU_MHZ 800u
-/* Host DMA buffer address translation; identity on the documented map. */
+/*
+ * Host DMA buffer address translation for AN7581 RV32 bus view:
+ *  - Host DRAM [0x80000000..0xBFFFFFFF] -> uncached alias [0x40000000..0x7FFFFFFF]
+ *  - Shared/Main SRAM [0x1E800000..0x1E90FFFF] -> NPU bus [0x3E800000..0x3E90FFFF]
+ */
+static inline uintptr_t npu_host_dma_xlat(uint32_t pa)
+{
+#ifdef __riscv
+    if (pa >= 0x80000000u)
+        return (uintptr_t)((pa & 0x3FFFFFFFu) | 0x40000000u);
+    if (pa >= 0x1E800000u && pa < 0x1E910000u)
+        return (uintptr_t)(pa | 0x20000000u);
+#endif
+    return (uintptr_t)pa;
+}
 #ifndef NPU_HOST_DMA_XLAT
-#define NPU_HOST_DMA_XLAT(a) ((uintptr_t)(a))
+#define NPU_HOST_DMA_XLAT(a) npu_host_dma_xlat((uint32_t)(a))
 #endif
 
 static inline uint32_t npu_mmio_r32(uintptr_t addr)
@@ -99,9 +113,15 @@ static inline void npu_dcache_clean_inv_line(uintptr_t addr)
 
 static inline void npu_dcache_inv_range(uintptr_t addr, size_t len)
 {
-    uintptr_t p = addr & ~(uintptr_t)(NPU_CACHE_LINE - 1u);
-    uintptr_t end = (addr + len + NPU_CACHE_LINE - 1u) &
-                    ~(uintptr_t)(NPU_CACHE_LINE - 1u);
+    uintptr_t p, end;
+
+    /* Uncached DRAM alias (0x40000000..0x7FFFFFFF) bypasses RV32 D-cache. */
+    if (addr >= 0x40000000u && addr < 0x80000000u) {
+        npu_fence_r_rw();
+        return;
+    }
+    p = addr & ~(uintptr_t)(NPU_CACHE_LINE - 1u);
+    end = (addr + len + NPU_CACHE_LINE - 1u) & ~(uintptr_t)(NPU_CACHE_LINE - 1u);
 
     for (; p < end; p += NPU_CACHE_LINE)
         npu_dcache_inv_line(p);
@@ -109,9 +129,14 @@ static inline void npu_dcache_inv_range(uintptr_t addr, size_t len)
 
 static inline void npu_dcache_clean_inv_range(uintptr_t addr, size_t len)
 {
-    uintptr_t p = addr & ~(uintptr_t)(NPU_CACHE_LINE - 1u);
-    uintptr_t end = (addr + len + NPU_CACHE_LINE - 1u) &
-                    ~(uintptr_t)(NPU_CACHE_LINE - 1u);
+    uintptr_t p, end;
+
+    if (addr >= 0x40000000u && addr < 0x80000000u) {
+        npu_fence_rw_io();
+        return;
+    }
+    p = addr & ~(uintptr_t)(NPU_CACHE_LINE - 1u);
+    end = (addr + len + NPU_CACHE_LINE - 1u) & ~(uintptr_t)(NPU_CACHE_LINE - 1u);
 
     for (; p < end; p += NPU_CACHE_LINE)
         npu_dcache_clean_inv_line(p);

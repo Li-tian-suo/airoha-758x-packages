@@ -62,7 +62,8 @@
 					"audit_save_config",
 					"audit_set_device_name",
 					"audit_set_group_rate",
-					"mirror_cmd"
+					"mirror_cmd",
+					"set_silicon_tuning"
 				]
 			}
 		}

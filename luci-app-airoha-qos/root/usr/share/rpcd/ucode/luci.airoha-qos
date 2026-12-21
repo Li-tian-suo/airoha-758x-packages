@@ -1097,6 +1097,134 @@ function read_vpn_status() {
 	};
 }
 
+function read_silicon_dataplane() {
+	let lro = { available: false, qdmas: [] };
+	let lro_raw = readfile('/sys/kernel/debug/ppe/lro');
+	if (lro_raw) {
+		lro.available = true;
+		let by_id = {};
+		for (let ln in split(lro_raw, /\r?\n/)) {
+			let m = match(ln, /^qdma([01])\s+en=(0x[0-9a-fA-F]+)\s+force=(\d+)\s+users=(\d+)\s+agg_size=(\d+)\s+agg_num=(\d+)\s+agg_time=(\d+)\s+age_time=(\d+)\s+pkts=(\d+)\s+segs=(\d+)\s+avg_segs=([0-9.]+)/);
+			if (m) {
+				let id = int(m[1]);
+				by_id[id] = {
+					id,
+					role: id == 0 ? 'lan' : 'wan',
+					en_hex: m[2],
+					enabled: m[2] != '0x00',
+					force: int(m[3]) != 0,
+					users: int(m[4]),
+					agg_size: int(m[5]),
+					agg_num: int(m[6]),
+					agg_time: int(m[7]),
+					age_time: int(m[8]),
+					pkts: int(m[9]),
+					segs: int(m[10]),
+					avg_segs: m[11],
+					flush: {}
+				};
+				continue;
+			}
+			let mf = match(ln, /^qdma([01])\s+flush:\s*(.*)$/);
+			if (mf && by_id[int(mf[1])]) {
+				let fl = {};
+				for (let tok in split(trim(mf[2]), /\s+/)) {
+					let kv = match(tok, /^([a-z0-9_]+)=(\d+)$/);
+					if (kv)
+						fl[kv[1]] = int(kv[2]);
+				}
+				by_id[int(mf[1])].flush = fl;
+			}
+		}
+		for (let id in [0, 1])
+			if (by_id[id])
+				push(lro.qdmas, by_id[id]);
+	}
+
+	let aqm = { available: false, source: null, qdmas: [] };
+	let aqm_dbg = readfile('/sys/kernel/debug/ppe/qdma_aqm');
+	if (aqm_dbg) {
+		aqm.available = true;
+		aqm.source = 'debugfs';
+		for (let ln in split(aqm_dbg, /\r?\n/)) {
+			let m = match(ln, /^qdma([01])\s+aging_en=(\d+)\s+method=(\d+)\s+fast_replace=(\d+)\s+time_us=(\d+)\s+ageout_drops=(\d+)\s+cngst=(0x[0-9a-fA-F]+)\s+wred_cfg=(0x[0-9a-fA-F]+)\s+wred_prob=(0x[0-9a-fA-F]+)/);
+			if (m) {
+				let id = int(m[1]);
+				push(aqm.qdmas, {
+					id,
+					role: id == 0 ? 'lan' : 'wan',
+					aging_en: int(m[2]) != 0,
+					method: int(m[3]),
+					fast_replace: int(m[4]) != 0,
+					time_us: int(m[5]),
+					drops: int(m[6]),
+					cngst: m[7],
+					wred_cfg: m[8],
+					wred_prob: m[9],
+					wred_en: m[8] != '0x00000000'
+				});
+			}
+		}
+	} else {
+		let aqm_proc = readfile('/proc/net/airoha_qos_aqm');
+		if (aqm_proc) {
+			aqm.available = true;
+			aqm.source = 'procfs';
+			for (let ln in split(aqm_proc, /\r?\n/)) {
+				let m = match(ln, /^qdma=(lan|wan)\s+aging_en=(\d+)\s+method=(\d+)\s+fast_replace=(\d+)\s+aging_us=(\d+)\s+drops=(\d+)/);
+				if (m) {
+					let id = m[1] == 'wan' ? 1 : 0;
+					push(aqm.qdmas, {
+						id,
+						role: m[1],
+						aging_en: int(m[2]) != 0,
+						method: int(m[3]),
+						fast_replace: int(m[4]) != 0,
+						time_us: int(m[5]),
+						drops: int(m[6]),
+						wred_en: null
+					});
+				}
+			}
+		}
+	}
+
+	let egress_rates = { available: false, channels: [] };
+	let er_raw = readfile('/sys/kernel/debug/ppe/egress_rates');
+	if (er_raw) {
+		egress_rates.available = true;
+		for (let ln in split(er_raw, /\r?\n/)) {
+			let m = match(ln, /^qdma([01])\s+ch(\d+)\s+raw_rate=(\d+)/);
+			if (m)
+				push(egress_rates.channels, {
+					qdma: int(m[1]),
+					role: int(m[1]) == 0 ? 'lan' : 'wan',
+					ch: int(m[2]),
+					raw_rate: int(m[3])
+				});
+		}
+	}
+
+	let cc_cur = trim(readfile('/proc/sys/net/ipv4/tcp_congestion_control') || '');
+	let cc_avail_raw = trim(readfile('/proc/sys/net/ipv4/tcp_available_congestion_control') || '');
+	let cc_avail = [];
+	for (let c in split(cc_avail_raw, /\s+/))
+		if (length(c))
+			push(cc_avail, c);
+	let qdisc = trim(readfile('/proc/sys/net/core/default_qdisc') || '');
+
+	return {
+		lro,
+		aqm,
+		egress_rates,
+		tcp_cc: {
+			current: cc_cur || null,
+			available: cc_avail,
+			default_qdisc: qdisc || null
+		}
+	};
+}
+
 const methods = {
 	status: {
 		call: function() {
@@ -1136,6 +1264,7 @@ const methods = {
 				fe_summary: read_fe_qos_summary(),
 				mirror: read_mt7530_mirror(),
 				tx_offload: tx_off,
+				silicon_dp: read_silicon_dataplane(),
 				vpn: read_vpn_status(),
 				uptime_ms: uptime_ms(),
 				queried_at: time()
@@ -3262,6 +3391,53 @@ const methods = {
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'mirror-only']);
 			return { ok: rc == 0, mirror: read_mt7530_mirror() };
+		}
+	},
+
+	set_silicon_tuning: {
+		args: { action: '', qdma: 0, enabled: 0, time_us: 20000, fast_replace: 1, cc: '' },
+		call: function(req) {
+			let act = trim('' + (req.args.action ?? ''));
+			let qid = int(req.args.qdma ?? 0);
+			if (qid != 0 && qid != 1)
+				return { ok: false, error: 'Invalid qdma index (expected 0 or 1)' };
+			let en = qos.is_truthy(req.args.enabled ?? '0') ? 1 : 0;
+
+			if (act == 'lro_toggle') {
+				let ok = write_debugfs_cmd('/sys/kernel/debug/ppe/lro', `qdma ${qid} ${en ? 'on' : 'off'}`);
+				return { ok, error: ok ? null : last_debugfs_error, silicon_dp: read_silicon_dataplane() };
+			}
+			if (act == 'lro_agg_32k') {
+				let ok = write_debugfs_cmd('/sys/kernel/debug/ppe/lro', `agg ${qid} 32256 64 2000 500`);
+				return { ok, error: ok ? null : last_debugfs_error, silicon_dp: read_silicon_dataplane() };
+			}
+			if (act == 'lro_reset') {
+				let ok = write_debugfs_cmd('/sys/kernel/debug/ppe/lro', 'reset');
+				return { ok, error: ok ? null : last_debugfs_error, silicon_dp: read_silicon_dataplane() };
+			}
+			if (act == 'aqm_set') {
+				let tus = qos.parse_uint(req.args.time_us ?? '20000', 1000, 1000000) ?? 20000;
+				let frep = qos.is_truthy(req.args.fast_replace ?? '1') ? 1 : 0;
+				let ok = false;
+				if (access('/sys/kernel/debug/ppe/qdma_aqm', 'w'))
+					ok = write_debugfs_cmd('/sys/kernel/debug/ppe/qdma_aqm', `aging ${qid} ${en} ${tus} ${frep}`);
+				else if (access('/proc/net/airoha_qos_aqm', 'w'))
+					ok = write_debugfs_cmd('/proc/net/airoha_qos_aqm', `${qid == 0 ? 'lan' : 'wan'} ${en} ${tus} ${frep}`);
+				else
+					last_debugfs_error = 'No QDMA AQM control node present';
+				return { ok, error: ok ? null : last_debugfs_error, silicon_dp: read_silicon_dataplane() };
+			}
+			if (act == 'tcp_cc') {
+				let cc = trim('' + (req.args.cc ?? ''));
+				if (!match(cc, /^[a-z0-9_]+$/))
+					return { ok: false, error: 'Invalid congestion control name' };
+				let avail = split(trim(readfile('/proc/sys/net/ipv4/tcp_available_congestion_control') || ''), /\s+/);
+				if (!(cc in avail))
+					return { ok: false, error: 'Congestion control not available in kernel: ' + cc };
+				let ok = write_debugfs_cmd('/proc/sys/net/ipv4/tcp_congestion_control', cc);
+				return { ok, error: ok ? null : last_debugfs_error, silicon_dp: read_silicon_dataplane() };
+			}
+			return { ok: false, error: 'Unknown silicon tuning action: ' + act };
 		}
 	}
 };

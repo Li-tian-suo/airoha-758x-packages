@@ -70,15 +70,15 @@ struct ifc_dpi_rule {
 
 struct ifc_udf_cfg {
 	bool configured;
+	u8 base;
 	u32 offset;
 	u32 length;
 	u32 mask;
 };
 
 /*
- * Mirrored per-MAC policy table (up to 32 LAN hosts).
- * Live per-MAC traffic counters are supplied by userspace nftables rules;
- * no unverified hardware per-MAC counter registers are accessed here.
+ * Per-MAC policy table (up to 32 LAN hosts) wired to QDMA1 (WAN uplink)
+ * and QDMA0 (LAN downlink) Grp0 hardware ingress flow TRTCM meters (slots 0..31).
  */
 struct ifc_host_rule {
 	bool used;
@@ -94,6 +94,7 @@ struct ifc_host_rule {
 struct airoha_ifc {
 	struct device *dev;
 	void __iomem *fe;
+	void __iomem *qdma0;
 	void __iomem *qdma1;
 	struct mutex lock;		/* serializes indirect table access */
 	DECLARE_BITMAP(user_used, IFC_SLOTS);
@@ -101,8 +102,12 @@ struct airoha_ifc {
 	struct ifc_dpi_rule dpi[IFC_MAX_DPI_RULES];
 	struct ifc_host_rule hosts[IFC_MAX_HOST_RULES];
 	u64 shaper_bps[AIROHA_NL_QDMA_CHANNELS];
+	u64 shaper_bps_lan[AIROHA_NL_QDMA_CHANNELS];
+	u64 sla_bps[2][AIROHA_QDMA_SLA_MAX_CHNLS][AIROHA_NL_QDMA_QUEUES_PER_CHANNEL];
+	s8 sla_ch[2][AIROHA_QDMA_SLA_MAX_CHNLS];
 	struct proc_dir_entry *proc_stats;
 	struct proc_dir_entry *proc_hosts;
+	struct proc_dir_entry *proc_aqm;
 	u32 omci_gem;
 	u32 vip_hits_max;
 };
@@ -579,7 +584,8 @@ static int qos_set_udf_doit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
 	struct qos_ack_udf ack;
-	u32 idx, off, len, mask = 0xffff;
+	u32 idx, raw_off, off, len, mask = 0xffff;
+	u8 base = 0;
 	void __iomem *reg;
 	u32 val;
 
@@ -589,7 +595,7 @@ static int qos_set_udf_doit(struct sk_buff *skb, struct genl_info *info)
 	    !info->attrs[AIROHA_QOS_A_UDF_OFFSET])
 		return -EINVAL;
 	idx = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_INDEX]);
-	off = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_OFFSET]);
+	raw_off = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_OFFSET]);
 	if (idx >= AIROHA_NL_UDF_COUNT)
 		return -EINVAL;
 	if (info->attrs[AIROHA_QOS_A_UDF_LENGTH])
@@ -600,32 +606,47 @@ static int qos_set_udf_doit(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	if (info->attrs[AIROHA_QOS_A_UDF_MASK])
 		mask = nla_get_u32(info->attrs[AIROHA_QOS_A_UDF_MASK]);
-	if (off > 0x3fff)
+	if (raw_off > 0xffffU)
 		return -EINVAL;
+	/*
+	 * Upper bits [15:14] optionally select extraction base:
+	 *   0 = L2 (backward-compatible default for plain offsets <= 0x3fff)
+	 *   1 = L3 (IP header)
+	 *   2 = L4 (TCP/UDP payload)
+	 */
+	base = (u8)((raw_off >> 14) & 0x3U);
+	if (base == 3U)
+		return -EINVAL;
+	off = raw_off & 0x3fffU;
 
 	mutex_lock(&ifc->lock);
-	/* Paired selector register, base 0 = L2/frame start, 14-bit byte
-	 * offset.  Hardware extracts 16 bits; len/mask are kept for
-	 * diagnostics (the raw IFC match uses the 16-bit extractor only).
-	 */
 	reg = ifc->fe + AIROHA_FE_IFC_UDF_PAIR_REG(idx);
 	val = ioread32(reg);
 	val &= ~(AIROHA_FE_IFC_UDF_BASE_MASK(idx) |
 		 AIROHA_FE_IFC_UDF_OFFSET_MASK(idx));
-	val |= (0U << AIROHA_FE_IFC_UDF_BASE_SHIFT(idx)) &
+	val |= ((u32)base << AIROHA_FE_IFC_UDF_BASE_SHIFT(idx)) &
 	       AIROHA_FE_IFC_UDF_BASE_MASK(idx);
 	val |= (off << AIROHA_FE_IFC_UDF_OFFSET_SHIFT(idx)) &
 	       AIROHA_FE_IFC_UDF_OFFSET_MASK(idx);
 	iowrite32(val, reg);
 
+	/* Program corresponding LUT1 UDF mask subtable entry (subtable 6). */
+	if (mask != 0xffffU) {
+		u32 lut1_data[4] = { mask & 0xffffU, (u32)base, off, 0 };
+
+		ifc_table_rw(ifc, AIROHA_IFC_SEL_LUT1, AIROHA_IFC_CMD_WRITE,
+			     (u16)(96U + idx), 0, lut1_data);
+	}
+
 	ifc->udf[idx].configured = true;
+	ifc->udf[idx].base = base;
 	ifc->udf[idx].offset = off;
 	ifc->udf[idx].length = len;
 	ifc->udf[idx].mask = mask;
 	mutex_unlock(&ifc->lock);
 
 	ack.index = idx;
-	ack.offset = off;
+	ack.offset = raw_off;
 	return qos_reply_attrs(info, qos_fill_udf, &ack);
 }
 
@@ -1009,43 +1030,91 @@ static int qos_fill_queue_stats(struct sk_buff *skb, void *arg)
 	       nla_put_u8(skb, AIROHA_QOS_A_ACTIVE, a->active);
 }
 
+static int ifc_read_cntmem_64(void __iomem *qdma, u8 type, u32 ch, u32 q,
+			      u64 *out_val)
+{
+	u32 cmd = ((u32)(type & 0x7U) << AIROHA_QDMA_DBG_CNTMEM_TYPE_SHIFT) |
+		  ((ch & 0x1fU) << AIROHA_QDMA_DBG_CNTMEM_CHNL_SHIFT) |
+		  ((q & 0x7U) << AIROHA_QDMA_DBG_CNTMEM_QUEUE_SHIFT);
+	u32 poll, lo, hi;
+	int ret;
+
+	iowrite32(cmd, qdma + AIROHA_QDMA_DBG_CNTMEM_CFG);
+	ret = readl_poll_timeout(qdma + AIROHA_QDMA_DBG_CNTMEM_CFG,
+				 poll, poll & AIROHA_QDMA_DBG_CNTMEM_DONE,
+				 5, 1000);
+	if (ret)
+		return -ETIMEDOUT;
+	lo = ioread32(qdma + AIROHA_QDMA_DBG_CNTMEM_DATA_LO);
+	hi = ioread32(qdma + AIROHA_QDMA_DBG_CNTMEM_DATA_HI);
+	if (lo == 0xdeadbeefU && hi == 0xdeadbeefU) {
+		*out_val = 0;
+		return 0;
+	}
+	*out_val = ((u64)hi << 32) | lo;
+	return 0;
+}
+
+static u32 ifc_read_chnl_datarate(void __iomem *qdma, u32 ch)
+{
+	u32 reg = ioread32(qdma + AIROHA_QDMA_PERCHNL_DATARATE(ch >> 1));
+
+	return (ch & 1U) ? ((reg >> 16) & 0xffffU) : (reg & 0xffffU);
+}
+
 static void ifc_read_queue_hw_stats(struct airoha_ifc *ifc, u32 ch, u32 q,
 				    struct qos_ack_queue_stats *out)
 {
-	u32 close_val, slot, cfg, pkts;
+	void __iomem *qdma = ifc->qdma1;
+	u32 hw_ch = ch;
+	u32 close_val;
+	u64 ftx_cnt = 0, ctx_cnt = 0;
 
 	lockdep_assert_held(&ifc->lock);
 
+	if (ch >= AIROHA_NL_QDMA_CHANNELS && ifc->qdma0) {
+		qdma = ifc->qdma0;
+		hw_ch = ch - AIROHA_NL_QDMA_CHANNELS;
+	}
+
 	out->channel = ch;
 	out->queue = q;
-	close_val = ioread32(ifc->qdma1 + AIROHA_QDMA_QUEUE_CLOSE_REG(ch));
-	out->active = (close_val & AIROHA_QDMA_QUEUE_CLOSE_Q(q, ch)) ? 0 : 1;
+	close_val = ioread32(qdma + AIROHA_QDMA_QUEUE_CLOSE_REG(hw_ch));
+	out->active = (close_val & AIROHA_QDMA_QUEUE_CLOSE_Q(q, hw_ch)) ? 0 : 1;
 
 	/*
-	 * AN7581 QDMA provides 32 valid DBG_CNTR slots (0..31, 0x0400..0x04FC).
-	 * Mainline airoha_eth uses slots 0..7 for its 4 QoS channels, leaving
-	 * slots 8..31 (24 slots = 3 channels x 8 queues) free here.
+	 * Query AN7581 QDMA indirect DBG_CNTMEM (0x0600..0x0608) covering all
+	 * 32 channels x 8 queues (type 0 = CTX, type 1 = FTX), plus real-time
+	 * PERCHNL_DATARATE (0x1200..0x123c) for byte-rate telemetry.
 	 */
-	if (ch < 3U) {
-		slot = 8U + (ch * 8U) + (q & 0x7U);
-		cfg = AIROHA_QDMA_DBG_CNTR_EN |
-		      (AIROHA_QDMA_DBG_CNTR_SRC_FWD_TX << AIROHA_QDMA_DBG_CNTR_SRC_SHIFT) |
-		      AIROHA_QDMA_DBG_CNTR_ALL_RING |
-		      ((ch & 0x1fU) << AIROHA_QDMA_DBG_CNTR_CHNL_SHIFT) |
-		      ((q & 0x7U) << AIROHA_QDMA_DBG_CNTR_QUEUE_SHIFT);
-		if (ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot)) != cfg) {
-			iowrite32(0, ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_VAL(slot));
+	if (ifc_read_cntmem_64(qdma, 1 /* FTX */, hw_ch, q, &ftx_cnt) == 0 &&
+	    ifc_read_cntmem_64(qdma, 0 /* CTX */, hw_ch, q, &ctx_cnt) == 0) {
+		out->packets = ftx_cnt + ctx_cnt;
+		out->bytes = (u64)ifc_read_chnl_datarate(qdma, hw_ch) * 125ULL;
+		return;
+	}
+
+	/* Fallback to DBG_CNTR slots 8..31 for channels 0..2 if CNTMEM absent. */
+	if (hw_ch < 3U) {
+		u32 slot = 8U + (hw_ch * 8U) + (q & 0x7U);
+		u32 cfg = AIROHA_QDMA_DBG_CNTR_EN |
+			  (AIROHA_QDMA_DBG_CNTR_SRC_FWD_TX << AIROHA_QDMA_DBG_CNTR_SRC_SHIFT) |
+			  AIROHA_QDMA_DBG_CNTR_ALL_RING |
+			  ((hw_ch & 0x1fU) << AIROHA_QDMA_DBG_CNTR_CHNL_SHIFT) |
+			  ((q & 0x7U) << AIROHA_QDMA_DBG_CNTR_QUEUE_SHIFT);
+		u32 pkts;
+
+		if (ioread32(qdma + AIROHA_QDMA_DBG_CNTR_CFG(slot)) != cfg) {
+			iowrite32(0, qdma + AIROHA_QDMA_DBG_CNTR_VAL(slot));
 			wmb();
-			iowrite32(cfg, ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_CFG(slot));
+			iowrite32(cfg, qdma + AIROHA_QDMA_DBG_CNTR_CFG(slot));
 			wmb();
 		}
-		pkts = ioread32(ifc->qdma1 + AIROHA_QDMA_DBG_CNTR_VAL(slot));
-		if (pkts == 0xdeadbeefU)
-			pkts = 0;
+		pkts = ioread32(qdma + AIROHA_QDMA_DBG_CNTR_VAL(slot));
+		out->packets = (pkts == 0xdeadbeefU) ? 0 : pkts;
 	} else {
-		pkts = 0;
+		out->packets = 0;
 	}
-	out->packets = pkts;
 	out->bytes = 0;
 }
 
@@ -1103,11 +1172,16 @@ static int qos_get_queue_stats_dumpit(struct sk_buff *skb,
 	return skb->len;
 }
 
-static int trtcm_param_rw(struct airoha_ifc *ifc, u32 ch, u8 type, u8 rate_type,
-			  bool write, u32 *val)
+/*
+ * TRTCM indirect register access with AN7581 silicon read-back verify retry
+ * loop (compensates hardware token-bucket refresh write collision erratum).
+ */
+static int trtcm_reg_rw_once(void __iomem *qdma, u32 param_off, u32 data_off,
+			     u32 idx_word, u8 type, u8 rate_type,
+			     bool write, u32 *val)
 {
-	u32 idx = ch & 0x7fU;
-	u32 grp = (ch >> 8) & 0x3U;
+	u32 idx = idx_word & 0x7fU;
+	u32 grp = (idx_word >> 8) & 0x3U;
 	u32 cmd = (write ? AIROHA_QDMA_TRTCM_PARA_RWCMD : 0) |
 		  ((u32)(type & 0x3U) << AIROHA_QDMA_TRTCM_PARA_TYPE_SHIFT) |
 		  (grp << AIROHA_QDMA_TRTCM_PARA_GRP_SHIFT) |
@@ -1117,14 +1191,120 @@ static int trtcm_param_rw(struct airoha_ifc *ifc, u32 ch, u8 type, u8 rate_type,
 	int ret;
 
 	if (write)
-		iowrite32(*val, ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_DATA_LO);
-	iowrite32(cmd, ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_PARAM);
-	ret = readl_poll_timeout(ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_PARAM,
+		iowrite32(*val, qdma + data_off);
+	iowrite32(cmd, qdma + param_off);
+	ret = readl_poll_timeout(qdma + param_off,
 				 poll, poll & AIROHA_QDMA_TRTCM_PARA_DONE,
 				 10, 10000);
 	if (!ret && !write)
-		*val = ioread32(ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_DATA_LO);
+		*val = ioread32(qdma + data_off);
 	return ret ? -ETIMEDOUT : 0;
+}
+
+static int trtcm_param_rw_bank(void __iomem *qdma, u32 param_off, u32 data_off,
+			       u32 idx_word, u8 type, u8 rate_type,
+			       bool write, u32 *val)
+{
+	int ret, attempt;
+
+	if (!write)
+		return trtcm_reg_rw_once(qdma, param_off, data_off,
+					 idx_word, type, rate_type, false, val);
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		u32 verify = 0;
+
+		ret = trtcm_reg_rw_once(qdma, param_off, data_off,
+					idx_word, type, rate_type, true, val);
+		if (ret)
+			return ret;
+		ret = trtcm_reg_rw_once(qdma, param_off, data_off,
+					idx_word, type, rate_type, false, &verify);
+		if (ret)
+			return ret;
+		if (verify == *val)
+			return 0;
+	}
+	return 0;
+}
+
+static int trtcm_program_rate(void __iomem *qdma, u32 cfg_off, u32 param_off,
+			      u32 data_off, u32 idx_word, u32 kbps)
+{
+	u32 cfg, tick, unit, rate_int, rate_frac, rate_reg;
+	u32 bucket_shift = 16U; /* 64 KiB burst */
+	u32 mode;
+	int ret;
+
+	cfg = ioread32(qdma + cfg_off);
+	if (!(cfg & AIROHA_QDMA_TRTCM_FAST_TICK_MASK))
+		cfg = AIROHA_QDMA_TRTCM_EN |
+		      (40U << AIROHA_QDMA_TRTCM_SLOW_RATIO_SHIFT) | 25U;
+	else
+		cfg |= AIROHA_QDMA_TRTCM_EN;
+	iowrite32(cfg, qdma + cfg_off);
+
+	tick = cfg & AIROHA_QDMA_TRTCM_FAST_TICK_MASK;
+	unit = 8000U / (tick ? tick : 25U);
+	if (!unit)
+		unit = 1U;
+
+	rate_int = kbps / unit;
+	rate_frac = ((kbps % unit) << AIROHA_QDMA_TRTCM_TOKEN_INT_SHIFT) / unit;
+	rate_reg = ((rate_int << AIROHA_QDMA_TRTCM_TOKEN_INT_SHIFT) &
+		    AIROHA_QDMA_TRTCM_TOKEN_INT_MASK) |
+		   (rate_frac & AIROHA_QDMA_TRTCM_TOKEN_FRAC_MASK);
+
+	for (mode = 0; mode <= 1; mode++) {
+		u32 misc = 0;
+
+		ret = trtcm_param_rw_bank(qdma, param_off, data_off, idx_word,
+					  0 /* MISC */, mode, false, &misc);
+		if (ret)
+			return ret;
+		if (kbps)
+			misc |= AIROHA_QDMA_TRTCM_MISC_METER_EN;
+		else
+			misc &= ~AIROHA_QDMA_TRTCM_MISC_METER_EN;
+		misc &= ~(AIROHA_QDMA_TRTCM_MISC_TICK_SEL |
+			  AIROHA_QDMA_TRTCM_MISC_PKT_MODE);
+		ret = trtcm_param_rw_bank(qdma, param_off, data_off, idx_word,
+					  0 /* MISC */, mode, true, &misc);
+		if (ret)
+			return ret;
+		ret = trtcm_param_rw_bank(qdma, param_off, data_off, idx_word,
+					  1 /* RATE */, mode, true, &rate_reg);
+		if (ret)
+			return ret;
+		ret = trtcm_param_rw_bank(qdma, param_off, data_off, idx_word,
+					  2 /* BUCKET */, mode, true, &bucket_shift);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int ifc_sla_alloc_slot(struct airoha_ifc *ifc, int qdma_idx, u32 hw_ch)
+{
+	void __iomem *qdma = qdma_idx ? ifc->qdma1 : ifc->qdma0;
+	int i, free_slot = -1;
+	u32 sel;
+
+	for (i = 0; i < AIROHA_QDMA_SLA_MAX_CHNLS; i++) {
+		if (ifc->sla_ch[qdma_idx][i] == (s8)hw_ch)
+			return i;
+		if (ifc->sla_ch[qdma_idx][i] < 0 && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot < 0)
+		return -ENOSPC;
+
+	ifc->sla_ch[qdma_idx][free_slot] = (s8)hw_ch;
+	sel = ioread32(qdma + AIROHA_QDMA_SLA_CHNL_SEL);
+	sel &= ~(0xffU << (free_slot * 8));
+	sel |= (hw_ch & 0x1fU) << (free_slot * 8);
+	iowrite32(sel, qdma + AIROHA_QDMA_SLA_CHNL_SEL);
+	return free_slot;
 }
 
 struct qos_ack_shaper {
@@ -1147,10 +1327,11 @@ static int qos_set_shaper_doit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
 	struct qos_ack_shaper ack;
-	u32 ch, q = 0, kbps, cfg, tick, unit, rate_int, rate_frac, rate_reg;
-	u32 bucket_shift, mode;
+	void __iomem *qdma;
+	bool has_queue = false;
+	u32 ch, hw_ch, q = 0, kbps;
+	int qdma_idx, ret;
 	u64 bps;
-	int ret;
 
 	if (!ifc)
 		return -ENODEV;
@@ -1158,59 +1339,58 @@ static int qos_set_shaper_doit(struct sk_buff *skb, struct genl_info *info)
 	    !info->attrs[AIROHA_QOS_A_SHAPER_BPS])
 		return -EINVAL;
 	ch = nla_get_u32(info->attrs[AIROHA_QOS_A_CHANNEL]);
-	if (info->attrs[AIROHA_QOS_A_QUEUE])
+	if (info->attrs[AIROHA_QOS_A_QUEUE]) {
 		q = nla_get_u32(info->attrs[AIROHA_QOS_A_QUEUE]);
-	if (ch >= AIROHA_NL_QDMA_CHANNELS || q >= AIROHA_NL_QDMA_QUEUES_PER_CHANNEL)
+		has_queue = true;
+	}
+	/* Channels 0..31 target QDMA1 (WAN); 32..63 target QDMA0 (LAN). */
+	if (ch >= (2U * AIROHA_NL_QDMA_CHANNELS) ||
+	    q >= AIROHA_NL_QDMA_QUEUES_PER_CHANNEL)
 		return -EINVAL;
+
+	if (ch >= AIROHA_NL_QDMA_CHANNELS) {
+		if (!ifc->qdma0)
+			return -ENODEV;
+		qdma = ifc->qdma0;
+		qdma_idx = 0;
+		hw_ch = ch - AIROHA_NL_QDMA_CHANNELS;
+	} else {
+		qdma = ifc->qdma1;
+		qdma_idx = 1;
+		hw_ch = ch;
+	}
 
 	bps = nla_get_u64(info->attrs[AIROHA_QOS_A_SHAPER_BPS]);
 	kbps = (u32)min_t(u64, div_u64(bps, 1000U), 10000000U);
 
 	mutex_lock(&ifc->lock);
-	cfg = ioread32(ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_CFG);
-	if (!(cfg & AIROHA_QDMA_TRTCM_FAST_TICK_MASK))
-		cfg = AIROHA_QDMA_TRTCM_EN | (40U << AIROHA_QDMA_TRTCM_SLOW_RATIO_SHIFT) | 25U;
-	else
-		cfg |= AIROHA_QDMA_TRTCM_EN;
-	iowrite32(cfg, ifc->qdma1 + AIROHA_QDMA_EGRESS_TRTCM_CFG);
+	if (has_queue) {
+		int sla = ifc_sla_alloc_slot(ifc, qdma_idx, hw_ch);
 
-	tick = cfg & AIROHA_QDMA_TRTCM_FAST_TICK_MASK;
-	unit = 8000U / tick;
-	if (!unit)
-		unit = 1U;
-
-	rate_int = kbps / unit;
-	rate_frac = ((kbps % unit) << AIROHA_QDMA_TRTCM_TOKEN_INT_SHIFT) / unit;
-	rate_reg = ((rate_int << AIROHA_QDMA_TRTCM_TOKEN_INT_SHIFT) &
-		    AIROHA_QDMA_TRTCM_TOKEN_INT_MASK) |
-		   (rate_frac & AIROHA_QDMA_TRTCM_TOKEN_FRAC_MASK);
-	/* 64 KiB burst (fls(65536) - 1 = 16, bounded cleanly to <= 17) */
-	bucket_shift = 16U;
-
-	for (mode = 0; mode <= 1; mode++) {
-		u32 misc = 0;
-
-		ret = trtcm_param_rw(ifc, ch, 0 /* MISC */, mode, false, &misc);
-		if (ret)
+		if (sla < 0) {
+			ret = sla;
 			goto out_unlock;
-		if (kbps)
-			misc |= AIROHA_QDMA_TRTCM_MISC_METER_EN;
-		else
-			misc &= ~AIROHA_QDMA_TRTCM_MISC_METER_EN;
-		misc &= ~(AIROHA_QDMA_TRTCM_MISC_TICK_SEL |
-			  AIROHA_QDMA_TRTCM_MISC_PKT_MODE);
-		ret = trtcm_param_rw(ifc, ch, 0 /* MISC */, mode, true, &misc);
-		if (ret)
-			goto out_unlock;
-		ret = trtcm_param_rw(ifc, ch, 1 /* RATE */, mode, true, &rate_reg);
-		if (ret)
-			goto out_unlock;
-		ret = trtcm_param_rw(ifc, ch, 2 /* BUCKET */, mode, true, &bucket_shift);
-		if (ret)
-			goto out_unlock;
+		}
+		ret = trtcm_program_rate(qdma,
+					 AIROHA_QDMA_SLA_TRTCM_CFG,
+					 AIROHA_QDMA_SLA_TRTCM_PARAM,
+					 AIROHA_QDMA_SLA_TRTCM_DATA_LO,
+					 (u32)(sla * 8 + q), kbps);
+		if (!ret)
+			ifc->sla_bps[qdma_idx][sla][q] = bps;
+	} else {
+		ret = trtcm_program_rate(qdma,
+					 AIROHA_QDMA_EGRESS_TRTCM_CFG,
+					 AIROHA_QDMA_EGRESS_TRTCM_PARAM,
+					 AIROHA_QDMA_EGRESS_TRTCM_DATA_LO,
+					 hw_ch, kbps);
+		if (!ret) {
+			if (qdma_idx)
+				ifc->shaper_bps[hw_ch] = bps;
+			else
+				ifc->shaper_bps_lan[hw_ch] = bps;
+		}
 	}
-	ifc->shaper_bps[ch] = bps;
-	ret = 0;
 out_unlock:
 	mutex_unlock(&ifc->lock);
 	if (ret)
@@ -1356,9 +1536,14 @@ static int qos_stats_show(struct seq_file *m, void *v)
 		   hosts_used, dpi_used, shaper_cnt, ifc->omci_gem);
 
 	for (i = 0; i < AIROHA_NL_QDMA_CHANNELS; i++) {
-		if (!ifc->shaper_bps[i])
-			continue;
-		seq_printf(m, "shaper ch=%u bps=%llu\n", i, ifc->shaper_bps[i]);
+		if (ifc->shaper_bps[i])
+			seq_printf(m, "shaper qdma=wan ch=%u bps=%llu datarate_raw=%u\n",
+				   i, ifc->shaper_bps[i],
+				   ifc_read_chnl_datarate(ifc->qdma1, i));
+		if (ifc->qdma0 && ifc->shaper_bps_lan[i])
+			seq_printf(m, "shaper qdma=lan ch=%u bps=%llu datarate_raw=%u\n",
+				   i, ifc->shaper_bps_lan[i],
+				   ifc_read_chnl_datarate(ifc->qdma0, i));
 	}
 
 	for (i = 0; i < IFC_MAX_DPI_RULES; i++) {
@@ -1449,6 +1634,21 @@ static ssize_t qos_hosts_write(struct file *file, const char __user *ubuf,
 
 	if (!strcmp(cmd, "clear")) {
 		mutex_lock(&ifc->lock);
+		for (i = 0; i < IFC_MAX_HOST_RULES; i++) {
+			if (!ifc->hosts[i].used)
+				continue;
+			trtcm_program_rate(ifc->qdma1,
+					   AIROHA_QDMA_INGRESS_TRTCM_CFG,
+					   AIROHA_QDMA_INGRESS_TRTCM_PARAM,
+					   AIROHA_QDMA_INGRESS_TRTCM_DATA_LO,
+					   i, 0);
+			if (ifc->qdma0)
+				trtcm_program_rate(ifc->qdma0,
+						   AIROHA_QDMA_INGRESS_TRTCM_CFG,
+						   AIROHA_QDMA_INGRESS_TRTCM_PARAM,
+						   AIROHA_QDMA_INGRESS_TRTCM_DATA_LO,
+						   i, 0);
+		}
 		memset(ifc->hosts, 0, sizeof(ifc->hosts));
 		mutex_unlock(&ifc->lock);
 		return count;
@@ -1456,6 +1656,8 @@ static ssize_t qos_hosts_write(struct file *file, const char __user *ubuf,
 
 	if (sscanf(cmd, "add %19s %u %u %c", mac_str, &up_kbps, &down_kbps,
 		   &trail) == 3) {
+		int target_idx;
+
 		if (ifc_parse_mac(mac_str, mac))
 			return -EINVAL;
 		if (up_kbps > 10000000U || down_kbps > 10000000U)
@@ -1472,9 +1674,11 @@ static ssize_t qos_hosts_write(struct file *file, const char __user *ubuf,
 				free_idx = (int)i;
 		}
 		if (match_idx >= 0) {
+			target_idx = match_idx;
 			ifc->hosts[match_idx].up_kbps = up_kbps;
 			ifc->hosts[match_idx].down_kbps = down_kbps;
 		} else if (free_idx >= 0) {
+			target_idx = free_idx;
 			memset(&ifc->hosts[free_idx], 0,
 			       sizeof(ifc->hosts[free_idx]));
 			ifc->hosts[free_idx].used = true;
@@ -1485,6 +1689,18 @@ static ssize_t qos_hosts_write(struct file *file, const char __user *ubuf,
 			mutex_unlock(&ifc->lock);
 			return -ENOSPC;
 		}
+		/* Wire host up/down limits to real QDMA1/QDMA0 Grp0 flow TRTCM meters. */
+		trtcm_program_rate(ifc->qdma1,
+				   AIROHA_QDMA_INGRESS_TRTCM_CFG,
+				   AIROHA_QDMA_INGRESS_TRTCM_PARAM,
+				   AIROHA_QDMA_INGRESS_TRTCM_DATA_LO,
+				   (u32)target_idx, up_kbps);
+		if (ifc->qdma0)
+			trtcm_program_rate(ifc->qdma0,
+					   AIROHA_QDMA_INGRESS_TRTCM_CFG,
+					   AIROHA_QDMA_INGRESS_TRTCM_PARAM,
+					   AIROHA_QDMA_INGRESS_TRTCM_DATA_LO,
+					   (u32)target_idx, down_kbps);
 		mutex_unlock(&ifc->lock);
 		return count;
 	}
@@ -1497,6 +1713,17 @@ static ssize_t qos_hosts_write(struct file *file, const char __user *ubuf,
 		for (i = 0; i < IFC_MAX_HOST_RULES; i++) {
 			if (ifc->hosts[i].used &&
 			    ether_addr_equal(ifc->hosts[i].mac, mac)) {
+				trtcm_program_rate(ifc->qdma1,
+						   AIROHA_QDMA_INGRESS_TRTCM_CFG,
+						   AIROHA_QDMA_INGRESS_TRTCM_PARAM,
+						   AIROHA_QDMA_INGRESS_TRTCM_DATA_LO,
+						   i, 0);
+				if (ifc->qdma0)
+					trtcm_program_rate(ifc->qdma0,
+							   AIROHA_QDMA_INGRESS_TRTCM_CFG,
+							   AIROHA_QDMA_INGRESS_TRTCM_PARAM,
+							   AIROHA_QDMA_INGRESS_TRTCM_DATA_LO,
+							   i, 0);
 				memset(&ifc->hosts[i], 0,
 				       sizeof(ifc->hosts[i]));
 				break;
@@ -1518,6 +1745,97 @@ static const struct proc_ops qos_hosts_ops = {
 	.proc_open = qos_hosts_open,
 	.proc_read = seq_read,
 	.proc_write = qos_hosts_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+/* ---- /proc/net/airoha_qos_aqm (QDMA0/1 HW Packet-Aging Head-Drop AQM) -- */
+
+static int qos_aqm_show(struct seq_file *m, void *v)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	int idx;
+
+	if (!ifc)
+		return -ENODEV;
+
+	mutex_lock(&ifc->lock);
+	for (idx = 0; idx < 2; idx++) {
+		void __iomem *qdma = idx ? ifc->qdma1 : ifc->qdma0;
+		u32 cfg, drops;
+
+		if (!qdma)
+			continue;
+		cfg = ioread32(qdma + AIROHA_QDMA_QOS_AGING_CFG);
+		drops = ioread32(qdma + AIROHA_QDMA_DBG_AGING_DROP_NUM);
+		seq_printf(m, "qdma=%s aging_en=%u method=%u fast_replace=%u aging_us=%u drops=%u\n",
+			   idx ? "wan" : "lan",
+			   !!(cfg & AIROHA_QDMA_QOS_AGING_EN),
+			   !!(cfg & AIROHA_QDMA_QOS_AGING_METHOD),
+			   !!(cfg & AIROHA_QDMA_QOS_AGING_FAST_REPL),
+			   (cfg & AIROHA_QDMA_QOS_AGING_TIME_MASK) * 20U,
+			   drops);
+	}
+	mutex_unlock(&ifc->lock);
+	seq_puts(m, "# write: \"<lan|wan> <0|1> [aging_us] [fast_replace 0|1]\"\n");
+	return 0;
+}
+
+static ssize_t qos_aqm_write(struct file *file, const char __user *ubuf,
+			     size_t count, loff_t *ppos)
+{
+	struct airoha_ifc *ifc = READ_ONCE(g_ifc);
+	char line[64], dir[8] = { 0 };
+	u32 en = 0, aging_us = 20000U, fast_repl = 1U;
+	void __iomem *qdma;
+	u32 cfg, ticks;
+	int n, i;
+
+	if (!ifc)
+		return -ENODEV;
+	if (count == 0 || count >= sizeof(line))
+		return -EINVAL;
+	if (copy_from_user(line, ubuf, count))
+		return -EFAULT;
+	line[count] = '\0';
+
+	n = sscanf(strim(line), "%7s %u %u %u", dir, &en, &aging_us, &fast_repl);
+	if (n < 2)
+		return -EINVAL;
+
+	if (!strcmp(dir, "lan"))
+		qdma = ifc->qdma0;
+	else if (!strcmp(dir, "wan"))
+		qdma = ifc->qdma1;
+	else
+		return -EINVAL;
+	if (!qdma)
+		return -ENODEV;
+
+	ticks = clamp_t(u32, aging_us / 20U, 1U, 0xffffU);
+	cfg = ticks;
+	if (en)
+		cfg |= AIROHA_QDMA_QOS_AGING_EN | AIROHA_QDMA_QOS_AGING_METHOD;
+	if (fast_repl)
+		cfg |= AIROHA_QDMA_QOS_AGING_FAST_REPL;
+
+	mutex_lock(&ifc->lock);
+	for (i = 0; i < 8; i++)
+		iowrite32(en ? 0xffffffffU : 0U, qdma + AIROHA_QDMA_QOS_AGING_QEN(i));
+	iowrite32(cfg, qdma + AIROHA_QDMA_QOS_AGING_CFG);
+	mutex_unlock(&ifc->lock);
+	return count;
+}
+
+static int qos_aqm_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, qos_aqm_show, NULL);
+}
+
+static const struct proc_ops qos_aqm_ops = {
+	.proc_open = qos_aqm_open,
+	.proc_read = seq_read,
+	.proc_write = qos_aqm_write,
 	.proc_lseek = seq_lseek,
 	.proc_release = single_release,
 };
@@ -1550,6 +1868,7 @@ static int ifc_probe(struct platform_device *pdev)
 	ifc->omci_gem = omci_gem;
 	mutex_init(&ifc->lock);
 	bitmap_zero(ifc->user_used, IFC_SLOTS);
+	memset(ifc->sla_ch, -1, sizeof(ifc->sla_ch));
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (res)
@@ -1557,6 +1876,9 @@ static int ifc_probe(struct platform_device *pdev)
 	else
 		ifc->fe = devm_ioremap(&pdev->dev, AIROHA_FE_BASE, 0x4000);
 	if (!ifc->fe)
+		return -ENOMEM;
+	ifc->qdma0 = devm_ioremap(&pdev->dev, AIROHA_QDMA0_LAN_BASE, 0x2000);
+	if (!ifc->qdma0)
 		return -ENOMEM;
 	ifc->qdma1 = devm_ioremap(&pdev->dev, AIROHA_QDMA1_WAN_BASE, 0x2000);
 	if (!ifc->qdma1)
@@ -1601,6 +1923,10 @@ static int ifc_probe(struct platform_device *pdev)
 				      init_net.proc_net, &qos_hosts_ops);
 	if (!ifc->proc_hosts)
 		dev_warn(ifc->dev, "failed to create /proc/net/airoha_qos_hosts\n");
+	ifc->proc_aqm = proc_create("airoha_qos_aqm", 0644,
+				    init_net.proc_net, &qos_aqm_ops);
+	if (!ifc->proc_aqm)
+		dev_warn(ifc->dev, "failed to create /proc/net/airoha_qos_aqm\n");
 	dev_info(ifc->dev, "IFC VIP cage installed (8 VIP TCAM slots + %u FE_VIP slots %u..%u, ring 15 nodrop)\n",
 		 IFC_FE_VIP_SLOTS, IFC_FE_VIP_BASE,
 		 IFC_FE_VIP_BASE + IFC_FE_VIP_SLOTS - 1);
@@ -1614,6 +1940,10 @@ static void ifc_remove(struct platform_device *pdev)
 
 	if (!ifc)
 		return;
+	if (ifc->proc_aqm) {
+		proc_remove(ifc->proc_aqm);
+		ifc->proc_aqm = NULL;
+	}
 	if (ifc->proc_hosts) {
 		proc_remove(ifc->proc_hosts);
 		ifc->proc_hosts = NULL;

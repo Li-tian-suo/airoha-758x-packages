@@ -319,3 +319,175 @@ int npu_sqm_dequeue(struct npu_sqm *s, uint32_t now_us, struct npu_sqm_out *out)
     }
     return 0;
 }
+
+/* -------------------------------------------------------------------------
+ * Clean-room RFC 9332 DualPI2 L4S ECN Marking Engine
+ * ------------------------------------------------------------------------- */
+void npu_dualpi2_init(struct npu_dualpi2 *dp)
+{
+    uint8_t *p = (uint8_t *)dp;
+    uint32_t i;
+
+    if (!dp)
+        return;
+    for (i = 0u; i < sizeof(*dp); i++)
+        p[i] = 0u;
+    dp->target_us = 15000u;
+    dp->tupdate_us = 16000u;
+    dp->alpha_q16 = 10486u;   /* ~0.16 * 65536 */
+    dp->beta_q16 = 209715u;   /* ~3.20 * 65536 */
+    dp->k_factor = 2u;
+    dp->qdepth_scale_us = 12u;
+    dp->prng = 0x9E3779B9u;
+}
+
+static uint32_t dualpi2_rand16(struct npu_dualpi2 *dp)
+{
+    uint32_t x = dp->prng ? dp->prng : 0x9E3779B9u;
+
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    dp->prng = x;
+    return x & 0xFFFFu;
+}
+
+void npu_dualpi2_pi_update(struct npu_dualpi2 *dp, uint32_t qdepth,
+                           uint32_t now_us)
+{
+    uint32_t qdelay_us;
+    int64_t err_us, derr_us, delta_p, new_p;
+
+    if (!dp)
+        return;
+
+    dp->last_qdepth = qdepth;
+    qdelay_us = qdepth * (dp->qdepth_scale_us ? dp->qdepth_scale_us : 12u);
+    dp->last_qdelay_us = qdelay_us;
+
+    if (dp->last_update_us &&
+        (uint32_t)(now_us - dp->last_update_us) < dp->tupdate_us)
+        return;
+    dp->last_update_us = now_us;
+
+    /*
+     * RFC 9332 PI2 discrete update (scaled to seconds -> / 1,000,000):
+     *   delta_p = alpha * (qdelay - target) + beta * (qdelay - prev_qdelay)
+     */
+    err_us = (int64_t)qdelay_us - (int64_t)dp->target_us;
+    derr_us = (int64_t)qdelay_us - (int64_t)dp->prev_qdelay_us;
+    delta_p = ((int64_t)dp->alpha_q16 * err_us +
+               (int64_t)dp->beta_q16 * derr_us) / 1000000LL;
+    new_p = (int64_t)dp->prob_q16 + delta_p;
+    if (new_p < 0)
+        new_p = 0;
+    else if (new_p > 65536LL)
+        new_p = 65536LL;
+
+    /* Fast decay to zero when queue is completely empty for two intervals. */
+    if (qdepth == 0u && dp->prev_qdelay_us == 0u)
+        new_p = 0;
+
+    dp->prob_q16 = (uint32_t)new_p;
+    dp->prev_qdelay_us = qdelay_us;
+}
+
+int npu_dualpi2_eval_ecn(struct npu_dualpi2 *dp, uint8_t ecn_bits)
+{
+    uint32_t r;
+
+    if (!dp || !dp->enabled)
+        return NPU_DUALPI2_ACT_PASS;
+
+    ecn_bits &= 3u;
+    if (ecn_bits == 1u || ecn_bits == 3u) {
+        /* L4S traffic: ECT(1) or already CE -> linear ramp p_L = min(1, k * p) */
+        uint32_t p_l = dp->prob_q16 * (dp->k_factor ? dp->k_factor : 2u);
+
+        if (p_l > 65536u)
+            p_l = 65536u;
+        dp->l4s_pkts++;
+        if (ecn_bits == 3u)
+            return NPU_DUALPI2_ACT_PASS;
+        r = dualpi2_rand16(dp);
+        if (p_l >= 65536u || r < p_l) {
+            dp->l4s_ce_marked++;
+            return NPU_DUALPI2_ACT_MARK_CE;
+        }
+        return NPU_DUALPI2_ACT_PASS;
+    }
+
+    /* Classic traffic (Not-ECT=0 or ECT(0)=2): squared ramp p_C = p^2 */
+    dp->classic_pkts++;
+    {
+        uint32_t p_c = (uint32_t)(((uint64_t)dp->prob_q16 * dp->prob_q16) >> 16);
+
+        r = dualpi2_rand16(dp);
+        if (p_c >= 65536u || (p_c > 0u && r < p_c)) {
+            dp->classic_marked++;
+            return (ecn_bits == 2u) ? NPU_DUALPI2_ACT_MARK_CE :
+                                      NPU_DUALPI2_ACT_DROP;
+        }
+    }
+    return NPU_DUALPI2_ACT_PASS;
+}
+
+int npu_dualpi2_build_ce_patches(const uint8_t *frame, uint32_t len,
+                                 uint16_t out_off[2], uint16_t out_be16[2])
+{
+    uint32_t off = 12u;
+    uint16_t etype;
+    uint32_t l3;
+
+    if (!frame || !out_off || !out_be16 || len < 34u)
+        return 0;
+
+    etype = (uint16_t)(((uint16_t)frame[off] << 8) | frame[off + 1u]);
+    while ((etype == 0x8100u || etype == 0x88A8u) && off + 6u <= len) {
+        off += 4u;
+        etype = (uint16_t)(((uint16_t)frame[off] << 8) | frame[off + 1u]);
+    }
+    l3 = off + 2u;
+
+    if (etype == 0x0800u && len >= l3 + 20u && (frame[l3] >> 4) == 4u) {
+        uint8_t old_tos = frame[l3 + 1u];
+        uint8_t new_tos = (uint8_t)(old_tos | 0x03u);
+        uint16_t old_w0, new_w0, old_csum, new_csum;
+        uint32_t sum;
+
+        if ((old_tos & 0x03u) == 0u || old_tos == new_tos)
+            return 0;
+
+        old_w0 = (uint16_t)(((uint16_t)frame[l3] << 8) | old_tos);
+        new_w0 = (uint16_t)(((uint16_t)frame[l3] << 8) | new_tos);
+        old_csum = (uint16_t)(((uint16_t)frame[l3 + 10u] << 8) | frame[l3 + 11u]);
+
+        /* RFC 1624 incremental IPv4 header checksum update for 16-bit word 0 */
+        sum = (~old_csum & 0xFFFFu) + (~old_w0 & 0xFFFFu) + new_w0;
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+        new_csum = (uint16_t)(~sum & 0xFFFFu);
+
+        out_off[0] = (uint16_t)l3;
+        out_be16[0] = new_w0;
+        out_off[1] = (uint16_t)(l3 + 10u);
+        out_be16[1] = new_csum;
+        return 2;
+    }
+
+    if (etype == 0x86DDu && len >= l3 + 40u && (frame[l3] >> 4) == 6u) {
+        /* IPv6 Traffic Class spans bytes [0..1]: ECN is bits [5:4] of byte 1 */
+        uint16_t old_w0 = (uint16_t)(((uint16_t)frame[l3] << 8) | frame[l3 + 1u]);
+        uint8_t ecn = (uint8_t)((old_w0 >> 4) & 0x03u);
+        uint16_t new_w0;
+
+        if (ecn == 0u || ecn == 3u)
+            return 0;
+        new_w0 = (uint16_t)(old_w0 | 0x0030u);
+        out_off[0] = (uint16_t)l3;
+        out_be16[0] = new_w0;
+        return 1;
+    }
+
+    return 0;
+}

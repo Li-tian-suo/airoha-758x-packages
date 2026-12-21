@@ -12,6 +12,7 @@
  * - static plugin registration through the .npu_apps linker section.
  */
 #include "npu_internal.h"
+#include "npu_bridge.h"
 #include "npu_shared.h"
 
 #if defined(SOC_AN7552)
@@ -260,7 +261,8 @@ NPU_HOT static int npu_poll_mbox(uint32_t hart)
     seq = npu_mmio_r32(base + AIROHA_NPU_MBQ_CTRL2(hart));
     argraw = npu_mmio_r32(base + AIROHA_NPU_MBQ_CTRL3(hart)) & 0xFFFFu;
     arg.raw = (uint16_t)argraw;
-    func = (argraw >> 12) & 0x0Fu;
+    /* Verified AN7581 silicon & mainline MBOX_MSG_FUNC_ID = bits [14:11]. */
+    func = arg.bits.func_id;
     npu_sh.mbox_rx_cnt[hart]++;
     npu_sh.last_func[hart] = func;
     npu_sh.last_status[hart] = seq;
@@ -322,11 +324,54 @@ static int npu_paddr_is_dram_or_shmem(uint32_t paddr, uint32_t span)
 {
     if (paddr < NPU_HOSTADPT_HEADROOM || paddr > (UINT32_MAX - span))
         return 0;
-    if (paddr >= 0x1E900000u && (paddr + span) <= 0x1E910000u)
+    if ((paddr >= 0x1E800000u && (paddr + span) <= 0x1E910000u) ||
+        (paddr >= 0x3E800000u && (paddr + span) <= 0x3E910000u))
+        return 1;
+    if (paddr >= 0x40000000u && paddr < 0x80000000u)
         return 1;
     if (paddr >= 0x09000000u && paddr < 0x80000000u)
         return 0;
     return 1;
+}
+
+/*
+ * Zero-copy NPU Bridge (0x1ec12000) ingress poller:
+ *   Ch 1 (LAN) & Ch 2 (WAN) -> SQM / RFC 9332 DualPI2 L4S ECN inline marking
+ *   Ch 3 (FRAG)             -> Hardware-assisted IPv4/IPv6 fragmentation (E4)
+ */
+NPU_HOT static int npu_poll_bridge_ch(uint32_t hart, uint32_t ch)
+{
+    struct npu_bridge_desc bd;
+    uint32_t budget = 16u;
+    int processed = 0;
+
+    if (ch >= NPU_BRIDGE_MAX_CH)
+        return 0;
+
+    while (budget-- && npu_bridge_rx_poll(ch, &bd)) {
+        processed = 1;
+        if (bd.pkt_len > 0u && bd.pkt_len <= NPU_HOSTADPT_MAX_FRAME &&
+            npu_paddr_is_dram_or_shmem(bd.pkt_paddr, bd.pkt_len)) {
+            struct npu_pkt_desc pkt;
+
+            pkt.data = (uint8_t *)NPU_HOST_DMA_XLAT(bd.pkt_paddr);
+            pkt.len = bd.pkt_len;
+            pkt.src_fport = (uint8_t)((bd.meta0 >> 21) & 0x1Fu);
+            pkt.dst_fport = (uint8_t)((bd.meta0 >> 16) & 0x1Fu);
+            pkt.stag_or_gem = (uint16_t)(bd.meta1 & 0xFFFFu);
+            pkt.tunnel_id = (uint8_t)((bd.meta1 >> 16) & 0xFFu);
+            pkt.channel = (uint8_t)ch;
+            pkt.qid = (uint8_t)((bd.meta1 >> 29) & 0x07u);
+
+            if (npu_dispatch_packet(g_hart_local[hart].apps,
+                                    g_hart_local[hart].app_count,
+                                    hart, &pkt) == NPU_RPC_OK) {
+                bd.pkt_len = pkt.len;
+                npu_bridge_tx_submit(&bd);
+            }
+        }
+    }
+    return processed;
 }
 
 NPU_HOT static int npu_poll_hostadpt_ring(uint32_t hart, uint32_t ring)
@@ -425,19 +470,26 @@ NPU_HOT static int npu_poll_packets(uint32_t hart)
     if (hart == 1u) {
         int r0 = npu_poll_hostadpt_ring(hart, 0u);
         int r1 = npu_poll_hostadpt_ring(hart, 1u);
+        int b1 = npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_LAN_L4S);
 
-        return (r0 || r1) ? 1 : 0;
+        return (r0 || r1 || b1) ? 1 : 0;
     }
 #else
     if (hart == npu_lowest_role_hart(NPU_ROLE_TUNNEL)) {
-        return npu_poll_hostadpt_ring(hart, 0u);
-    } else {
-        uint32_t r1 = npu_lowest_role_hart(NPU_ROLE_M2U);
+        int r0 = npu_poll_hostadpt_ring(hart, 0u);
+        int b3 = npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_FRAG);
 
-        if (r1 == NPU_HARTS_MAX)
-            r1 = npu_lowest_role_hart(NPU_ROLE_SQM);
-        if (hart == r1)
-            return npu_poll_hostadpt_ring(hart, 1u);
+        return (r0 || b3) ? 1 : 0;
+    } else if (hart == npu_lowest_role_hart(NPU_ROLE_SQM_DL)) {
+        return npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_LAN_L4S);
+    } else if (hart == npu_lowest_role_hart(NPU_ROLE_SQM)) {
+        int b2 = npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_WAN_L4S);
+        int r1 = (npu_lowest_role_hart(NPU_ROLE_M2U) == NPU_HARTS_MAX) ?
+                 npu_poll_hostadpt_ring(hart, 1u) : 0;
+
+        return (b2 || r1) ? 1 : 0;
+    } else if (hart == npu_lowest_role_hart(NPU_ROLE_M2U)) {
+        return npu_poll_hostadpt_ring(hart, 1u);
     }
 #endif
     return 0;

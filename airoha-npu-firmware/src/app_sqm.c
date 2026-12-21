@@ -8,6 +8,7 @@
  * emitted through the shared pkt_out ring.
  */
 #include "npu_internal.h"
+#include "npu_bridge.h"
 #include "algo_sqm.h"
 
 #define SQM_COOKIE_SLOTS   256u
@@ -16,6 +17,7 @@
 
 struct npu_sqm_inst {
     struct npu_sqm sqm;
+    struct npu_dualpi2 l4s;
     struct npu_pkt_desc pkts[SQM_COOKIE_SLOTS];
     uint8_t cookie_used[SQM_COOKIE_SLOTS];
     struct airoha_npu_sqm_stats stats;
@@ -110,6 +112,7 @@ static int sqm_init(uint32_t hart_id)
     }
     npu_sqm_init(&inst->sqm, target_us, interval_us, quantum, shaper_bps,
                  limit_pkts, flow_limit_pkts);
+    npu_dualpi2_init(&inst->l4s);
     inst->stats.queue_cap = NPU_SQM_FLOWS * NPU_SQM_QUEUE_CAP;
     inst->stats.flow_queues = NPU_SQM_FLOWS;
     inst->stats.direction = dir;
@@ -286,9 +289,79 @@ static int sqm_on_mbox(uint32_t hart_id, void *payload, uint16_t len)
         slot->payload_bytes = sizeof(*out);
         return NPU_RPC_OK;
     }
+    case AIROHA_NPU_SQM_CMD_SET_L4S: {
+        struct airoha_npu_l4s_cfg cfg;
+
+        if (len < sizeof(cfg))
+            return NPU_RPC_EINVAL;
+        memcpy(&cfg, slot->payload, sizeof(cfg));
+        inst->l4s.enabled = cfg.enabled ? 1u : 0u;
+        if (cfg.target_us)
+            inst->l4s.target_us = cfg.target_us;
+        if (cfg.tupdate_us)
+            inst->l4s.tupdate_us = cfg.tupdate_us;
+        if (cfg.alpha_q16)
+            inst->l4s.alpha_q16 = cfg.alpha_q16;
+        if (cfg.beta_q16)
+            inst->l4s.beta_q16 = cfg.beta_q16;
+        if (cfg.k_factor)
+            inst->l4s.k_factor = cfg.k_factor;
+        if (cfg.qdepth_scale_us)
+            inst->l4s.qdepth_scale_us = cfg.qdepth_scale_us;
+        slot->payload_bytes = 0u;
+        return NPU_RPC_OK;
+    }
+    case AIROHA_NPU_SQM_CMD_GET_L4S_STATS: {
+        struct airoha_npu_l4s_stats *out =
+            (struct airoha_npu_l4s_stats *)slot->payload;
+
+        out->l4s_pkts = inst->l4s.l4s_pkts;
+        out->l4s_ce_marked = inst->l4s.l4s_ce_marked;
+        out->classic_pkts = inst->l4s.classic_pkts;
+        out->classic_marked = inst->l4s.classic_marked;
+        out->last_qdepth = inst->l4s.last_qdepth;
+        out->last_qdelay_us = inst->l4s.last_qdelay_us;
+        out->prob_q16 = inst->l4s.prob_q16;
+        out->bridge_patches = inst->l4s.bridge_patches;
+        slot->payload_bytes = sizeof(*out);
+        return NPU_RPC_OK;
+    }
     default:
         return NPU_RPC_ENOTSUP;
     }
+}
+
+/* Sample live QDMA hardware queue occupancy (0x1FB55100 LAN / 0x1FB57100 WAN). */
+static uint32_t sqm_sample_hw_qdepth(uint32_t dir)
+{
+    uintptr_t base = (dir == 1u) ? AIROHA_QDMA0_TXQ_DEPTH_BASE :
+                                   AIROHA_QDMA1_TXQ_DEPTH_BASE;
+    uint32_t w0 = npu_mmio_r32(base);
+    uint32_t w1 = npu_mmio_r32(base + 4u);
+
+    return (w0 & 0xFFFFu) + ((w0 >> 16) & 0xFFFFu) +
+           (w1 & 0xFFFFu) + ((w1 >> 16) & 0xFFFFu);
+}
+
+static uint8_t sqm_extract_ecn(const uint8_t *f, uint32_t len)
+{
+    uint32_t off = 12u;
+    uint16_t etype;
+    uint32_t l3;
+
+    if (!f || len < 34u)
+        return 0u;
+    etype = (uint16_t)(((uint16_t)f[off] << 8) | f[off + 1u]);
+    while ((etype == 0x8100u || etype == 0x88A8u) && off + 6u <= len) {
+        off += 4u;
+        etype = (uint16_t)(((uint16_t)f[off] << 8) | f[off + 1u]);
+    }
+    l3 = off + 2u;
+    if (etype == 0x0800u && len >= l3 + 20u && (f[l3] >> 4) == 4u)
+        return f[l3 + 1u] & 0x03u;
+    if (etype == 0x86DDu && len >= l3 + 40u && (f[l3] >> 4) == 6u)
+        return (uint8_t)((f[l3 + 1u] >> 4) & 0x03u);
+    return 0u;
 }
 
 static int sqm_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
@@ -307,6 +380,36 @@ static int sqm_on_packet(uint32_t hart_id, struct npu_pkt_desc *pkt)
     dir = sqm_dir(hart_id);
     inst = &g_sqm_inst[dir];
     sqm_sync_config(dir);
+
+    /*
+     * Fast-path RFC 9332 DualPI2 L4S ECN marking when active:
+     * updates probability from live QDMA queue depth and applies in-place
+     * CE marking (zero copy; caller submits back through NPU Bridge).
+     */
+    if (inst->l4s.enabled) {
+        uint8_t ecn = sqm_extract_ecn(pkt->data, pkt->len);
+        int act = npu_dualpi2_eval_ecn(&inst->l4s, ecn);
+
+        if (act == NPU_DUALPI2_ACT_MARK_CE) {
+            uint16_t poff[2], pval[2];
+            int np = npu_dualpi2_build_ce_patches(pkt->data, pkt->len,
+                                                  poff, pval);
+            int k;
+
+            for (k = 0; k < np; k++) {
+                pkt->data[poff[k]] = (uint8_t)(pval[k] >> 8);
+                pkt->data[poff[k] + 1u] = (uint8_t)(pval[k] & 0xFFu);
+            }
+            inst->l4s.bridge_patches += (uint32_t)np;
+        } else if (act == NPU_DUALPI2_ACT_DROP) {
+            inst->stats.drop_aqm++;
+            return NPU_RPC_EIO;
+        }
+        if (pkt->channel == NPU_BRIDGE_CH_LAN_L4S ||
+            pkt->channel == NPU_BRIDGE_CH_WAN_L4S)
+            return NPU_RPC_OK;
+    }
+
     if (!npu_sh.sqm_ctrl.enabled) {
         inst->stats.disabled_pass++;
         npu_pkt_emit(hart_id, pkt);
@@ -357,6 +460,8 @@ static void sqm_poll(uint32_t hart_id)
         return;
     sqm_sync_config(dir);
     now = npu_now_us();
+    if (inst->l4s.enabled)
+        npu_dualpi2_pi_update(&inst->l4s, sqm_sample_hw_qdepth(dir), now);
     while (budget--) {
         struct npu_sqm_out out;
 

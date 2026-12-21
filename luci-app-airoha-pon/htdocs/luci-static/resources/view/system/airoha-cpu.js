@@ -23,6 +23,18 @@ var callSetCpufreq = rpc.declare({
 	params: ['enabled', 'governor', 'min_freq', 'max_freq', 'fixed_freq', 'rate_limit_us']
 });
 
+var callSetLedBreathing = rpc.declare({
+	object: 'luci.airoha-pon',
+	method: 'setLedBreathing',
+	params: ['gpio', 'gen', 'enabled', 'period_ms', 'step', 'amp']
+});
+
+var callSetDyingGasp = rpc.declare({
+	object: 'luci.airoha-pon',
+	method: 'setDyingGasp',
+	params: ['emergency_sync']
+});
+
 var DYNAMIC_GOVS = ['schedutil', 'ondemand', 'conservative'];
 
 function isNum(v) { return typeof v === 'number' && isFinite(v); }
@@ -73,6 +85,135 @@ return view.extend({
 		var inRate = E('input', { type: 'number', min: '1000', step: '1000', value: '100000' });
 
 		var switchHost = E('div', {});
+
+		/* Batch 3: Dying Gasp Power-Loss Protection & Zero-CPU HW Breathing RGB LED */
+		var dgInfoHost = E('div', {});
+		var dgSwitchHost = E('div', {});
+		var dgMsg = E('span', { 'class': 'ah-row' });
+		var dgBusy = false;
+
+		var ledPresetHost = E('div', { 'class': 'ah-row', style: 'gap:6px;flex-wrap:wrap;margin-bottom:8px' });
+		var ledTableHost = E('div', {});
+		var ledMsg = E('span', { 'class': 'ah-row' });
+		var ledBusy = false;
+		var inLedGpio = E('input', { type: 'number', min: '0', max: '51', step: '1', value: '44' });
+		var inLedPeriod = E('input', { type: 'number', min: '1', max: '1000', step: '1', value: '20' });
+		var inLedStep = E('input', { type: 'number', min: '0', max: '65535', step: '1', value: '10' });
+		var inLedAmp = E('input', { type: 'number', min: '0', max: '255', step: '1', value: '4' });
+		var btnLedStart = ahui.button(_('Start Breathing'), { kind: 'primary', small: true, icon: 'zap', disabled: !L.hasViewPermission() });
+		var btnLedStop = ahui.button(_('Stop Breathing'), { small: true, disabled: !L.hasViewPermission() });
+
+		function applyLedBreathing(enabled) {
+			if (ledBusy) return;
+			ledBusy = true;
+			btnLedStart.disabled = true;
+			btnLedStop.disabled = true;
+			dom.content(ledMsg, [ahui.pill(_('Applying'), 'accent')]);
+			var gpio = Number(inLedGpio.value);
+			var period = Number(inLedPeriod.value) || 20;
+			var step = Number(inLedStep.value);
+			var amp = Number(inLedAmp.value);
+			callSafe(function() {
+				return callSetLedBreathing(
+					isFinite(gpio) ? gpio : 44,
+					'',
+					enabled ? 1 : 0,
+					period,
+					isFinite(step) ? step : 10,
+					isFinite(amp) ? amp : 4
+				);
+			}).then(function(res) {
+				ledBusy = false;
+				btnLedStart.disabled = !L.hasViewPermission();
+				btnLedStop.disabled = !L.hasViewPermission();
+				if (res && res.ok) {
+					dom.content(ledMsg, [ahui.pill(enabled ? _('Breathing active on GPIO %d').format(gpio) : _('Stopped GPIO %d').format(gpio), 'ok')]);
+					refresh();
+				} else {
+					dom.content(ledMsg, [ahui.pill(_('Failed') + ': ' + ((res && (res.error || res.__rpcError)) || _('no response')), 'err')]);
+				}
+			});
+		}
+
+		btnLedStart.addEventListener('click', function() { applyLedBreathing(true); });
+		btnLedStop.addEventListener('click', function() { applyLedBreathing(false); });
+
+		function renderPeripherals(hwp) {
+			var dg = (hwp && hwp.dying_gasp) || {};
+			if (dg.available) {
+				dom.content(dgInfoHost, [
+					ahui.kvList([
+						[_('Power Rail Status'), ahui.pill(dg.status === 0 ? _('Normal') : _('Power Loss Alert'), dg.status === 0 ? 'ok' : 'err')],
+						[_('Recorded Events / IRQs'), String(dg.events != null ? dg.events : 0) + ' / ' + String(dg.irq_count != null ? dg.irq_count : 0), 'ah-num ah-mono']
+					])
+				]);
+				dom.content(dgSwitchHost, [
+					ahui.toggleSwitch(dg.emergency_sync === 1, function(checked) {
+						if (dgBusy) return;
+						dgBusy = true;
+						dom.content(dgMsg, [ahui.pill(_('Applying'), 'accent')]);
+						callSafe(function() {
+							return callSetDyingGasp(checked ? 1 : 0);
+						}).then(function(res) {
+							dgBusy = false;
+							if (res && res.ok) {
+								dom.content(dgMsg, [ahui.pill(checked ? _('Emergency sync enabled') : _('Emergency sync disabled'), 'ok')]);
+								refresh();
+							} else {
+								dom.content(dgMsg, [ahui.pill(_('Failed') + ': ' + ((res && (res.error || res.__rpcError)) || _('no response')), 'err')]);
+							}
+						});
+					}, {
+						label: _('Trigger emergency filesystem sync on Dying Gasp interrupt'),
+						disabled: !L.hasViewPermission() || dgBusy
+					})
+				]);
+			} else {
+				dom.content(dgInfoHost, [ahui.notice(_('Dying Gasp power-loss interrupt node not present.'), '')]);
+				dom.content(dgSwitchHost, []);
+			}
+
+			var br = (hwp && hwp.breathing) || {};
+			if (br.available) {
+				var presets = br.is_xg2010 ? [
+					{ gpio: 43, label: _('XG2010G Red (GPIO43)') },
+					{ gpio: 44, label: _('XG2010G Green (GPIO44)') },
+					{ gpio: 45, label: _('XG2010G Blue (GPIO45)') }
+				] : [];
+				dom.content(ledPresetHost, presets.length ? [
+					E('span', { 'class': 'ah-field-label', style: 'margin-right:4px' }, [_('Quick Presets:')])
+				].concat(presets.map(function(pr) {
+					return ahui.button(pr.label, {
+						small: true,
+						onClick: function() { inLedGpio.value = String(pr.gpio); }
+					});
+				})) : []);
+
+				var gens = Array.isArray(br.gens) ? br.gens : [];
+				dom.content(ledTableHost, [
+					ahui.table([
+						{ key: 'gen', label: _('PWM Gen'), mono: true },
+						{ key: 'used', label: _('Used') },
+						{ key: 'breath', label: _('Breathing') },
+						{ key: 'period', label: _('Period Ticks'), numeric: true },
+						{ key: 'duty', label: _('Duty'), numeric: true },
+						{ key: 'step', label: _('Step / Amp'), mono: true }
+					], gens.map(function(g) {
+						return {
+							gen: 'gen' + g.gen,
+							used: ahui.pill(g.used ? _('In Use') : _('Idle'), g.used ? 'accent' : ''),
+							breath: ahui.pill(g.breath_en ? _('Active') : _('Off'), g.breath_en ? 'ok' : ''),
+							period: String(g.period_ticks || 0),
+							duty: String(g.duty || 0),
+							step: String(g.step || 0) + ' / ' + String(g.amp || 0)
+						};
+					}), { emptyText: _('No PWM breathing generators reported.') })
+				]);
+			} else {
+				dom.content(ledPresetHost, []);
+				dom.content(ledTableHost, [ahui.notice(_('Hardware PWM breathing sysfs node not present.'), '')]);
+			}
+		}
 
 		function renderSwitch() {
 			dom.content(switchHost, [
@@ -233,6 +374,8 @@ return view.extend({
 				])
 			]);
 
+			renderPeripherals(res.hw_peripherals || null);
+
 			if (!formLoaded && lastData) {
 				persistEnabled = !!cfg.enabled;
 				renderSwitch();
@@ -322,7 +465,27 @@ return view.extend({
 				]),
 				E('div', { 'class': 'ah-row' }, [saveBtn, formMsg]),
 				E('div', { 'class': 'ah-field-help' }, _('On fanless 10G builds, schedutil or a capped max frequency keeps sustained SoC temperatures below 75 °C.'))
-			], { icon: 'sliders' })
+			], { icon: 'sliders' }),
+			E('div', { 'class': 'ah-grid ah-grid-2' }, [
+				ahui.card(_('Dying Gasp Power-Loss Protection'), [
+					dgInfoHost,
+					E('div', { style: 'margin-top:10px' }, [dgSwitchHost]),
+					E('div', { 'class': 'ah-row', style: 'margin-top:8px' }, [dgMsg]),
+					E('div', { 'class': 'ah-field-help' }, _('When DC power drops, AN7581 raises IRQ dying-gasp so the kernel can immediately flush pending filesystem writes before hold-up capacitors discharge.'))
+				], { icon: 'shield', subtitle: 'dying-gasp' }),
+				ahui.card(_('Hardware Breathing RGB LED'), [
+					ledPresetHost,
+					E('div', { 'class': 'ah-form-grid ah-form-grid-2' }, [
+						ahui.field(_('GPIO Pin (0–51)'), inLedGpio),
+						ahui.field(_('Period (ms)'), inLedPeriod),
+						ahui.field(_('Step (0–65535)'), inLedStep),
+						ahui.field(_('Amplitude (0–255)'), inLedAmp)
+					]),
+					E('div', { 'class': 'ah-row', style: 'gap:8px;flex-wrap:wrap;margin:10px 0' }, [btnLedStart, btnLedStop, ledMsg]),
+					ledTableHost,
+					E('div', { 'class': 'ah-field-help' }, _('Autonomous AN7581 PWM waveform generator running at 0% CPU usage.'))
+				], { icon: 'zap', subtitle: 'pwmchip0 · 0% CPU' })
+			])
 		]);
 	},
 

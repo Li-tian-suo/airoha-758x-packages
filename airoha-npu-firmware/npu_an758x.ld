@@ -12,8 +12,9 @@ ENTRY(_npu_boot_entry)
 
 MEMORY
 {
-    NPU_CODE     (rwx) : ORIGIN = 0x84000000, LENGTH = 384K
-    SHARED_DSRAM (rw)  : ORIGIN = 0x1e900000, LENGTH = 64K
+    NPU_CODE      (rwx) : ORIGIN = 0x84000000, LENGTH = 384K
+    NPU_MAIN_SRAM (rw)  : ORIGIN = 0x3e800000, LENGTH = 480K
+    SHARED_DSRAM  (rw)  : ORIGIN = 0x3e900000, LENGTH = 32K
 }
 
 __stack_size_per_hart = 4096;
@@ -75,14 +76,14 @@ SECTIONS
 
     .shared_pool (NOLOAD) : ALIGN(64) {
         __shared_pool_start = .;
-        . = . + 0x6400;                 /* 16 * 1600 byte M2U copy pool */
+        . = . + 0x6400;                 /* 16 * 1600 byte M2U copy pool in 480 KiB main SRAM */
         __shared_pool_end = .;
-    } > SHARED_DSRAM
+    } > NPU_MAIN_SRAM
 
     /DISCARD/ : { *(.comment) *(.note.*) }
 }
 
 ASSERT(__stacks_top <= 0x84000000 + 384K, "NPU code overflow")
-ASSERT(__shared_dsram_end <= 0x1e900000 + 0x4000,
+ASSERT(__shared_dsram_end <= 0x3e900000 + 0x4000,
        "initialized shared table exceeds documented 16 KiB region")
-ASSERT(__shared_pool_end <= 0x1e900000 + 64K, "shared DSRAM overflow")
+ASSERT(__shared_pool_end <= 0x3e800000 + 480K, "NPU main SRAM overflow")

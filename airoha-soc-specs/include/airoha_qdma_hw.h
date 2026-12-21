@@ -28,6 +28,9 @@
 #define AIROHA_QDMA_IRQ_STATUS          0x005cU
 #define AIROHA_QDMA_IRQ_PTIME           0x0060U
 #define AIROHA_QDMA_INGRESS_TRTCM_CFG   0x0070U
+#define AIROHA_QDMA_INGRESS_TRTCM_PARAM 0x0074U
+#define AIROHA_QDMA_INGRESS_TRTCM_DATA_LO 0x0078U
+#define AIROHA_QDMA_INGRESS_TRTCM_DATA_HI 0x007cU
 #define AIROHA_QDMA_QUEUE_CLOSE_BASE    0x00a0U
 #define AIROHA_QDMA_FLOWCNT_GRP_CFG     0x00f0U /* Flow counter group status */
 /* Debug & SDN counters (qdma_reg_7583.h:263,285,1314-1410) */
@@ -47,6 +50,16 @@
 #define AIROHA_QDMA_DBG_CNTR_SRC_CPU_RX 2U
 #define AIROHA_QDMA_DBG_CNTR_SRC_FWD_RX 3U
 #define AIROHA_QDMA_DBG_CNTR_SRC_DROP   4U
+/* 32-channel x 8-queue indirect counter memory + aging drop counter */
+#define AIROHA_QDMA_DBG_CNTMEM_CFG      0x0600U
+#define AIROHA_QDMA_DBG_CNTMEM_RWCMD    (1U << 31)
+#define AIROHA_QDMA_DBG_CNTMEM_DONE     (1U << 30)
+#define AIROHA_QDMA_DBG_CNTMEM_TYPE_SHIFT 24U /* 0=CTX, 1=FTX, 2=FRX, 3=AGEOUT */
+#define AIROHA_QDMA_DBG_CNTMEM_CHNL_SHIFT 3U
+#define AIROHA_QDMA_DBG_CNTMEM_QUEUE_SHIFT 0U
+#define AIROHA_QDMA_DBG_CNTMEM_DATA_LO  0x0604U
+#define AIROHA_QDMA_DBG_CNTMEM_DATA_HI  0x0608U
+#define AIROHA_QDMA_DBG_AGING_DROP_NUM  0x0624U
 #define AIROHA_QDMA_SDN_CNTR_CFG        0x0800U
 /* QDMA0/QDMA1 64-bit group accounting indirect window (0x0800..0x080c) */
 #define AIROHA_QDMA_ACNT_CFG            0x0800U
@@ -120,6 +133,12 @@
 #define AIROHA_QDMA_TXQ_DYN_QUEUETHR    0x10acU
 #define AIROHA_QDMA_STATIC_THR_CFG      0x10b0U
 #define AIROHA_QDMA_STATIC_QUEUE_RATIO  0x10b4U
+/* Hardware Packet-Aging Head-Drop AQM (20 us ticks, 32ch x 8q masks) */
+#define AIROHA_QDMA_QOS_AGING_CFG       0x10bcU
+#define AIROHA_QDMA_QOS_AGING_EN        (1U << 31)
+#define AIROHA_QDMA_QOS_AGING_METHOD    (1U << 30)
+#define AIROHA_QDMA_QOS_AGING_FAST_REPL (1U << 29)
+#define AIROHA_QDMA_QOS_AGING_TIME_MASK 0xFFFFU
 #define AIROHA_QDMA_TXQ_DEI_TOTALTHR    0x10d4U
 #define AIROHA_QDMA_TXQ_DEI_CHNLTHR     0x10d8U
 #define AIROHA_QDMA_TXQ_DEI_QUEUETHR    0x10dcU
@@ -144,6 +163,17 @@
 #define AIROHA_QDMA_EGRESS_RATE_PARAM   0x11c4U
 #define AIROHA_QDMA_EGRESS_RATE_DATA_LO 0x11c8U
 #define AIROHA_QDMA_EGRESS_RATE_DATA_HI 0x11ccU
+/* AN7581 32-queue SLA per-queue CIR/PIR TRTCM (4 SLA channels x 8 queues) */
+#define AIROHA_QDMA_SLA_TRTCM_CFG       0x114cU
+#define AIROHA_QDMA_SLA_TRTCM_PARAM     0x1150U
+#define AIROHA_QDMA_SLA_TRTCM_DATA_LO   0x1154U
+#define AIROHA_QDMA_SLA_TRTCM_DATA_HI   0x1158U
+#define AIROHA_QDMA_SLA_CHNL_SEL        0x115cU
+#define AIROHA_QDMA_SLA_MAX_CHNLS       4U
+/* Per-channel x 8-queue packet-aging enable masks (0x1180..0x119c) */
+#define AIROHA_QDMA_QOS_AGING_QEN(n)    (0x1180U + ((uint32_t)(n) << 2))
+/* Hardware real-time per-channel egress data rates (16 regs x 2 ch = 32 ch) */
+#define AIROHA_QDMA_PERCHNL_DATARATE(n) (0x1200U + ((uint32_t)(n) << 2))
 #define AIROHA_QDMA_DBG_LMGR_STATUS     0x10f0U /* bits[16:0] = free descriptor count */
 #define AIROHA_QDMA_DBG_LMGR_USAGE      0x10f4U
 #define AIROHA_QDMA_DBG_MIN_LMGR_STATUS 0x110cU

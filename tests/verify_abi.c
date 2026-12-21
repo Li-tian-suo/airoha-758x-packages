@@ -64,7 +64,15 @@ _Static_assert(AIROHA_PPE_TB_ENTRY_SIZE_80B == 0U, "PPE 80B entry encoding must 
 _Static_assert(AIROHA_QDMA_DBG_CNTR_CFG(0) == 0x0400U, "QDMA dbg cntr");
 _Static_assert(AIROHA_QDMA_EGRESS_TRTCM_CFG == 0x1010U, "QDMA egress TRTCM");
 _Static_assert(AIROHA_QDMA_TXQ_CNGST_CFG == 0x10a0U, "QDMA txq cngst");
+_Static_assert(AIROHA_QDMA_QOS_AGING_CFG == 0x10bcU, "QDMA packet-aging AQM cfg");
+_Static_assert(AIROHA_QDMA_SLA_TRTCM_CFG == 0x114cU, "QDMA SLA TRTCM cfg");
+_Static_assert(AIROHA_QDMA_SLA_CHNL_SEL == 0x115cU, "QDMA SLA chnl sel");
+_Static_assert(AIROHA_QDMA_DBG_CNTMEM_CFG == 0x0600U, "QDMA DBG_CNTMEM cfg");
 _Static_assert(AIROHA_QDMA_EGRESS_RATE_CFG == 0x11c0U, "QDMA egress rate");
+_Static_assert(AIROHA_NPU_RV32_SRAM_BASE == 0x3e800000UL, "NPU RV32 main SRAM");
+_Static_assert(AIROHA_NPU_RV32_SHARED_BASE == 0x3e900000UL, "NPU RV32 DSRAM");
+_Static_assert(AIROHA_NPU_HW_MUTEX_BASE == 0x1ec03000UL, "NPU HW mutex base");
+_Static_assert(AIROHA_NPU_BRIDGE_BASE == 0x1ec12000UL, "NPU Bridge base");
 _Static_assert(AIROHA_GPON_MAC_TX_DONE_BITS == ((1U << 9) | (1U << 31)), "GPON TX done");
 _Static_assert(AIROHA_EPON_MAC_TX_DONE_BITS == ((1U << 26) | (1U << 28)), "EPON TX done");
 _Static_assert(AIROHA_XGPON_TX_DONE_BITS == ((1U << 15) | (1U << 31)), "XGPON TX done");
@@ -98,6 +106,18 @@ int main(void)
 	       sizeof(struct airoha_qdma_desc), sizeof(struct airoha_qdma_tx_msg));
 	printf("[PASS] NPU 256B Aligned Mailbox Slot = %zu B\n",
 	       sizeof(struct airoha_npu_mbox_slot));
+	{
+		union airoha_npu_mbox_arg marg = { .raw = 0 };
+		marg.bits.func_id = AIROHA_MFUNC_TR471;
+		marg.bits.block_mode = 1;
+		if (((marg.raw >> 11) & 0xfU) != AIROHA_MFUNC_TR471 ||
+		    (marg.raw & 0x1U) != 1U) {
+			fprintf(stderr, "[FAIL] NPU mbox_arg func_id bit position [14:11] (got 0x%04x)\n",
+				marg.raw);
+			return 1;
+		}
+	}
+	printf("[PASS] NPU mbox_arg func_id bits [14:11] silicon alignment\n");
 
 	/* Functional guard checks. */
 	if (airoha_pon_phy_dig_offset_valid(0x000) ||

@@ -21,6 +21,16 @@
 #define AIROHA_SOC_BUS_HAS_WFO_STUB 1
 #define AIROHA_SOC_BUS_HAS_ACNT 1
 #define AIROHA_ACNT_DP_ABI_VERSION 0x20261222U
+#define AIROHA_SOC_BUS_HAS_GDM2_RECOVERY 1
+
+struct airoha_gdm2_recovery_stats {
+	u32 p2_iq_pcnt;
+	u32 mbi_terminates;
+	u32 chn_retires;
+	u32 pse_soft_resets;
+	u32 iq_stall_events;
+	u8 watchdog_enabled;
+};
 
 #define AIROHA_ACNT_G0_DISABLED 0x3fU
 #define AIROHA_ACNT_G1_DISABLED 0x1fU
@@ -133,6 +143,11 @@ struct airoha_soc_bus_export {
 
 	/* RCU-protected QDMA hardware accounting callback. */
 	struct airoha_acnt_dp_ops __rcu *acnt_dp_ops;
+
+	/* GDM2/MBI bus unlock, channel retire, and PSE Port-2 IQ watchdog. */
+	int (*gdm2_mbi_quiesce)(bool retire_channels);
+	int (*gdm2_mbi_resume)(void);
+	int (*gdm2_get_recovery_stats)(struct airoha_gdm2_recovery_stats *out);
 };
 
 #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)

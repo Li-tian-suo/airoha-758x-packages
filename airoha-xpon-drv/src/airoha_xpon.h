@@ -97,16 +97,46 @@ struct airoha_xpon_dev {
 	atomic64_t tx_timeouts;
 	bool epon_admin_up;
 	bool epon_reopen_armed;
+	bool epon_force_reinit;
 	u32 epon_reopen_strikes;
 	u32 epon_reopen_count;
 	u32 epon_fe_reset_count;
 	unsigned long epon_stall_since;
-	/* XG(S)-PON O5 RX MBI overrun storm monitor */
+	/* EPON / 10G-EPON registered-state MAC error & FIFO wedge monitor */
+	u64 epon_mac_errs;
+	u64 epon_fifo_overruns;
+	u64 epon_window_base;
+	unsigned long epon_window_start;
+	unsigned long epon_last_mac_reset;
+	u32 epon_mac_resets;
+	u32 epon_wedge_consec_fails;
+	u32 epon_int_err_latched;
+	u32 epon_int2_err_latched;
+	u32 epon_exc_latched;
+	u32 epon_last_int2_err;
+	bool epon_err_seen;
+	u64 epon_wedge_err_base;
+	u64 epon_wedge_rx_base;
+	unsigned long epon_wedge_since;
+	unsigned long epon_healthy_since;
+	/* XG(S)-PON O5 RX MBI overrun storm & wedge monitor */
 	u64 xg_mbi_overruns;
 	u64 xg_mbi_window_base;
 	unsigned long xg_mbi_window_start;
 	unsigned long xg_mbi_last_reset;
 	u32 xg_mbi_resets;
+	u32 xg_mbi_reranges;
+	u32 xg_mbi_consec_fails;
+	u32 xg_tx_resyncs;
+	unsigned long xg_last_tx_resync;
+	u64 xg_mac_err_count;
+	u32 xg_fifo_err_latched;
+	u32 xg_last_fifo_err;
+	bool xg_mbi_overrun_seen;
+	u64 xg_mbi_stall_overrun_base;
+	u64 xg_mbi_stall_rx_base;
+	unsigned long xg_mbi_stall_since;
+	unsigned long xg_mbi_healthy_since;
 	bool los_active;
 	u8 factory_serial[AIROHA_NL_SERIAL_NUMBER_LEN];
 	u8 factory_mac[ETH_ALEN];

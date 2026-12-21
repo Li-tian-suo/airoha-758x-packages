@@ -19,7 +19,7 @@ function featBadge(val) {
 	return q.badge(_('Unavailable'), 'warn');
 }
 
-function renderLiveOffload(container, data) {
+function renderLiveOffload(container, data, onRefresh) {
 	var txOffload = (data && data.tx_offload) || {};
 	var ppe = (data && data.ppe) || txOffload.ppe || {};
 	var fw4Off = (data && data.fw4_offload) || {};
@@ -238,16 +238,174 @@ function renderLiveOffload(container, data) {
 		]
 	);
 
+	var sdp = (data && data.silicon_dp) || {};
+	var lro = sdp.lro || {};
+	var lroQdmas = Array.isArray(lro.qdmas) ? lro.qdmas : [];
+	var aqm = sdp.aqm || {};
+	var aqmQdmas = Array.isArray(aqm.qdmas) ? aqm.qdmas : [];
+	var erates = sdp.egress_rates || {};
+	var erChans = Array.isArray(erates.channels) ? erates.channels : [];
+	var tcpCc = sdp.tcp_cc || {};
+	var ccAvail = Array.isArray(tcpCc.available) ? tcpCc.available : [];
+	var canWrite = L.hasViewPermission();
+
+	function runSiliconAction(btn, action, qdma, enabled, timeUs, fastReplace, cc) {
+		if (btn) btn.disabled = true;
+		q.callSetSiliconTuning(action, qdma || 0, enabled ? 1 : 0, timeUs || 20000, fastReplace ? 1 : 0, cc || '').then(function(res) {
+			if (res && res.ok) {
+				if (onRefresh) onRefresh();
+			} else {
+				window.alert((res && res.error) ? res.error : _('Operation failed'));
+			}
+		}).catch(function(err) {
+			window.alert((err && err.message) ? err.message : _('RPC failed'));
+		}).finally(function() {
+			if (btn) btn.disabled = false;
+		});
+	}
+
+	var lroAnyOn = lroQdmas.some(function(x) { return x.enabled || x.force; });
+	var lroCard = q.card(
+		_('32 KiB Multi-GDM Hardware LRO & Live Egress Rates'),
+		q.badge(lro.available ? (lroAnyOn ? _('HW LRO Active') : _('Standby')) : _('Unavailable'), lroAnyOn ? 'good' : (lro.available ? '' : 'warn')),
+		[
+			E('div', { class: 'aq-table-wrap' }, [
+				E('table', { class: 'aq-table' }, [
+					E('thead', {}, [
+						E('tr', {}, [
+							E('th', {}, [_('QDMA')]),
+							E('th', {}, [_('State')]),
+							E('th', {}, [_('Agg Size / Num')]),
+							E('th', {}, [_('Coalesced / Avg Segs')]),
+							E('th', {}, [_('Control')])
+						])
+					]),
+					E('tbody', {}, lroQdmas.length ? lroQdmas.map(function(row) {
+						var active = row.enabled || row.force;
+						var togBtn = E('button', {
+							type: 'button',
+							class: 'btn cbi-button aq-btn-sm' + (active ? '' : ' cbi-button-action'),
+							disabled: !canWrite,
+							click: function() { runSiliconAction(togBtn, 'lro_toggle', row.id, !active, 0, 0, ''); }
+						}, [active ? _('Disable Force') : _('Force 32K On')]);
+						var aggBtn = E('button', {
+							type: 'button',
+							class: 'btn cbi-button aq-btn-sm',
+							disabled: !canWrite,
+							style: 'margin-left:6px',
+							click: function() { runSiliconAction(aggBtn, 'lro_agg_32k', row.id, 1, 0, 0, ''); }
+						}, [_('32K Preset')]);
+						return E('tr', {}, [
+							E('td', { class: 'aq-mono' }, [E('strong', {}, [row.id === 0 ? _('QDMA0 (LAN)') : _('QDMA1 (WAN)')])]),
+							E('td', {}, [
+								q.badge(active ? _('On') : _('Off'), active ? 'good' : ''),
+								' ',
+								E('span', { class: 'aq-mono aq-note' }, [row.en_hex || '0x00'])
+							]),
+							E('td', { class: 'aq-mono' }, [_('%s B / %d segs').format(fmtNum(row.agg_size), row.agg_num || 0)]),
+							E('td', { class: 'aq-mono' }, [_('%s pkts · %s avg').format(fmtNum(row.pkts), row.avg_segs || '0.00')]),
+							E('td', {}, [togBtn, aggBtn])
+						]);
+					}) : [
+						E('tr', {}, [E('td', { colspan: 5, class: 'aq-note' }, [_('Hardware LRO debugfs (/sys/kernel/debug/ppe/lro) unavailable.')])])
+					])
+				])
+			]),
+			lroQdmas.length ? E('div', { class: 'aq-actions-row', style: 'margin-top:8px' }, [
+				E('button', {
+					type: 'button',
+					class: 'btn cbi-button aq-btn-sm',
+					disabled: !canWrite,
+					click: function(ev) { runSiliconAction(ev.currentTarget, 'lro_reset', 0, 0, 0, 0, ''); }
+				}, [_('Reset LRO Counters')]),
+				E('span', { class: 'aq-note', style: 'margin-left:8px' }, [
+					erChans.length
+						? _('Active HW Egress Meters: %s').format(erChans.slice(0, 8).map(function(c) {
+							return (c.role === 'wan' ? 'WAN' : 'LAN') + ' ch' + c.ch + '=' + c.raw_rate;
+						}).join(' · '))
+						: _('Hardware egress rate meters idle')
+				])
+			]) : null
+		]
+	);
+
+	var aqmAnyOn = aqmQdmas.some(function(x) { return x.aging_en; });
+	var aqmCard = q.card(
+		_('QDMA Hardware Packet-Aging AQM & TCP Congestion (BBR)'),
+		q.badge(aqm.available ? (aqmAnyOn ? _('Aging AQM On') : _('WRED Only')) : _('Unavailable'), aqmAnyOn ? 'good' : (aqm.available ? 'info' : 'warn')),
+		[
+			E('div', { class: 'aq-table-wrap' }, [
+				E('table', { class: 'aq-table' }, [
+					E('thead', {}, [
+						E('tr', {}, [
+							E('th', {}, [_('Direction')]),
+							E('th', {}, [_('WRED')]),
+							E('th', {}, [_('Aging AQM')]),
+							E('th', {}, [_('Threshold / Drops')]),
+							E('th', {}, [_('Quick Policy')])
+						])
+					]),
+					E('tbody', {}, aqmQdmas.length ? aqmQdmas.map(function(row) {
+						var ms = Math.round((row.time_us || 0) / 1000);
+						var makePresetBtn = function(label, en, tus) {
+							var active = (en && row.aging_en && Math.abs((row.time_us || 0) - tus) < 1000) || (!en && !row.aging_en);
+							return E('button', {
+								type: 'button',
+								class: 'btn cbi-button aq-btn-sm' + (active ? ' cbi-button-action' : ''),
+								disabled: !canWrite,
+								style: 'margin-right:4px',
+								click: function(ev) { runSiliconAction(ev.currentTarget, 'aqm_set', row.id, en, tus, 1, ''); }
+							}, [label]);
+						};
+						return E('tr', {}, [
+							E('td', { class: 'aq-mono' }, [E('strong', {}, [row.id === 0 ? _('QDMA0 (LAN)') : _('QDMA1 (WAN)')])]),
+							E('td', {}, [row.wred_en != null ? featBadge(row.wred_en) : q.badge('—', '')]),
+							E('td', {}, [
+								featBadge(row.aging_en),
+								row.fast_replace ? E('span', { class: 'aq-note', style: 'margin-left:4px' }, ['fast-repl']) : null
+							]),
+							E('td', { class: 'aq-mono' }, [_('%d ms · %s drops').format(ms, fmtNum(row.drops))]),
+							E('td', {}, [
+								makePresetBtn(_('Off'), false, 20000),
+								makePresetBtn('10 ms', true, 10000),
+								makePresetBtn('20 ms', true, 20000),
+								makePresetBtn('50 ms', true, 50000)
+							])
+						]);
+					}) : [
+						E('tr', {}, [E('td', { colspan: 5, class: 'aq-note' }, [_('QDMA hardware AQM node unavailable.')])])
+					])
+				])
+			]),
+			E('div', { class: 'aq-actions-row', style: 'margin-top:12px;align-items:center' }, [
+				E('strong', { style: 'margin-right:8px' }, [_('TCP Congestion Control:')]),
+				ccAvail.length ? E('span', {}, ccAvail.map(function(cc) {
+					var isCur = cc === tcpCc.current;
+					return E('button', {
+						type: 'button',
+						class: 'btn cbi-button aq-btn-sm' + (isCur ? ' cbi-button-action' : ''),
+						disabled: !canWrite || isCur,
+						style: 'margin-right:6px',
+						click: function(ev) { runSiliconAction(ev.currentTarget, 'tcp_cc', 0, 0, 0, 0, cc); }
+					}, [cc.toUpperCase() + (isCur ? ' ✓' : '')]);
+				})) : E('span', { class: 'aq-note' }, [tcpCc.current || '—']),
+				tcpCc.default_qdisc ? E('span', { class: 'aq-note', style: 'margin-left:8px' }, [_('Default qdisc: %s').format(tcpCc.default_qdisc)]) : null
+			])
+		]
+	);
+
 	dom.content(container, [
 		q.guideCard(_('AN7581 Hardware Offload Telemetry Overview'), [
 			_('1. Displays live read-only telemetry from Airoha AN7581 PPE1/PPE2 flow tables (%s SRAM / %s DRAM entries), fw4 flowtable flags, and SRCMAC offload entries.').format(fmtNum(sramMax), fmtNum(dramMax)),
 			_('2. NIC offload flags reflect live ethtool -k state directly from the Ethernet driver rather than synthetic configuration switches.'),
-			_('3. PCS link telemetry, FE/QDMA descriptor pools, and RX IRQ/RPS/RFS affinity report actual hardware state for diagnosing throughput and packet drops.')
+			_('3. Hardware LRO, QDMA packet-aging AQM, WRED, and TCP BBR controls talk directly to the AN7581 kernel dataplane without CPU qdisc overhead.')
 		]),
 		E('div', { class: 'aq-grid' }, [
 			ppeCard,
 			nicCard
 		]),
+		lroCard,
+		aqmCard,
 		pcsCard,
 		steerCard
 	]);
@@ -264,12 +422,18 @@ return view.extend({
 		var refreshNpu = npuHook.mount(npuMount, [ 'sqm', 'sqm_dl', 'dpi', 'tunnel', 'tunnel_decap' ], _('OpenNPU Coprocessor Offload Summary'), true);
 		var combinedLive = E('div', {}, [ liveMount, npuMount ]);
 
+		function triggerRefresh() {
+			q.callStatus().then(function(next) {
+				if (next) renderLiveOffload(liveMount, next, triggerRefresh);
+			});
+		}
+
 		return q.setupLivePage(
 			_('Hardware Acceleration & Silicon Offload'),
-			_('Live Airoha AN7581 PPE1/PPE2 flow table, ethtool NIC offload features, 10G/2.5G PCS link, FE/QDMA descriptor waterline, and RX IRQ steering telemetry.'),
+			_('Live Airoha AN7581 PPE1/PPE2 flow table, ethtool NIC offload features, 32 KiB HW LRO, QDMA aging AQM, BBR, 10G/2.5G PCS link, and RX IRQ steering.'),
 			combinedLive,
 			function(next) {
-				renderLiveOffload(liveMount, next);
+				renderLiveOffload(liveMount, next, triggerRefresh);
 				refreshNpu();
 			},
 			null,

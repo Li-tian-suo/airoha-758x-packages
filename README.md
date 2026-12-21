@@ -30,7 +30,7 @@ that fixes known NPU/PPE/PCS defects and exports a read-only SoC bus handle.
 | --- | --- |
 | `airoha-soc-specs/` | C11 hardware truth headers, Generic Netlink UAPI, bus/PPE/PHY contracts |
 | `host-patches/` | Linux 6.18 thin patch series and `apply-host-patches.sh` |
-| `airoha-npu-firmware/` | RV32IMAC multi-hart microkernel and DBA / tunnel / M2U / SQM / WFO plugins |
+| `airoha-npu-firmware/` | RV32IMAC multi-hart microkernel and DBA / tunnel / M2U / SQM (DualPI2 L4S) / TR-471 / WFO plugins |
 | `airoha-npu-wfo/` | Kite/Eagle RRO/WED descriptor plugin and mt76-facing kernel glue |
 | `airoha-dataplane-core/` | `kmod-airoha-npu`, `kmod-airoha-ifc-qos`, `kmod-airoha-ppe-ext` |
 | `airoha-crypto-eip93/` | `kmod-airoha-eip93` Linux Crypto API driver |

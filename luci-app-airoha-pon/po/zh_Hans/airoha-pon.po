@@ -2732,3 +2732,522 @@ msgstr "WFO CDM4 %s"
 
 msgid "WFO/Ext %s (%s pkts)"
 msgstr "WFO/扩展 %s（%s 包）"
+
+msgid "HW IRQs %s · %d Algs"
+msgstr "硬件中断 %s · %d 算法"
+
+msgid "IRQs %s"
+msgstr "中断 %s"
+
+msgid "No 2D eye diagram captured yet"
+msgstr "尚未采集二维眼图"
+
+msgid "Step 8 (Fast · 16×16)"
+msgstr "步进 8（快速 · 16×16）"
+
+msgid "Step 4 (Standard · 32×32)"
+msgstr "步进 4（标准 · 32×32）"
+
+msgid "Step 2 (Fine · 64×64)"
+msgstr "步进 2（精细 · 64×64）"
+
+msgid "Run EO Scan"
+msgstr "运行 EO 扫描"
+
+msgid "Auto-Optimize RX Peaking"
+msgstr "自动优化 RX 均衡"
+
+msgid "Capture 2D Eye Diagram"
+msgstr "采集二维眼图"
+
+msgid "PRBS Status"
+msgstr "PRBS 状态"
+
+msgid "Software Free-Run (sw)"
+msgstr "软件自由振荡（sw）"
+
+msgid "PON OLT Sync (pon)"
+msgstr "PON OLT 同步（pon）"
+
+msgid "Probe OLT ToD (2s)"
+msgstr "探测 OLT ToD（2秒）"
+
+msgid "RX LEQ Peaking Auto-Optimize Result (%s · lane%d)"
+msgstr "RX LEQ 均衡自动优化结果（%s · lane%d）"
+
+msgid "EO Scan Result (%s · lane%d)"
+msgstr "EO 扫描结果（%s · lane%d）"
+
+msgid "EO Locked"
+msgstr "EO 已锁定"
+
+msgid "EO Not Locked"
+msgstr "EO 未锁定"
+
+msgid "HEO / VEO"
+msgstr "水平眼开度 / 垂直眼开度"
+
+msgid "Eye Width (el .. er)"
+msgstr "眼宽（左缘 .. 右缘）"
+
+msgid "Eye Height (eb .. eu)"
+msgstr "眼高（下缘 .. 上缘）"
+
+msgid "Active RX FE"
+msgstr "当前 RX 前端均衡"
+
+msgid "Slicer DAC"
+msgstr "判决器 DAC"
+
+msgid "PRBS Telemetry (%s · lane%d)"
+msgstr "PRBS 遥测状态（%s · lane%d）"
+
+msgid "TX Active"
+msgstr "发包测试中"
+
+msgid "Read-Only Idle"
+msgstr "只读空闲"
+
+msgid "Pattern"
+msgstr "码型"
+
+msgid "TX Gen / RX Check"
+msgstr "发送生成 / 接收校验"
+
+msgid "Compare / Done / Fail / Errors"
+msgstr "比对 / 完成 / 失败 / 误码数"
+
+msgid "0 err (Open)"
+msgstr "0 误码（眼图张开）"
+
+msgid "Timeout / No Lock"
+msgstr "超时 / 未锁定"
+
+msgid "Open Eye: %d/%d (%d%%)"
+msgstr "张开眼区：%d/%d（%d%%）"
+
+msgid "All %d eye-monitor points timed out (?): this lane either has no active locked 10G RX carrier or does not expose live eye-monitor samples in its current PHY mode."
+msgstr "全部 %d 个眼图采样点均超时（?）：该通道当前可能无已锁定的 10G RX 载波，或在当前 PHY 模式下不支持实时眼图采样。"
+
+msgid "Scanning 2D Eye…"
+msgstr "正在扫描二维眼图…"
+
+msgid "Optimizing RX Peaking…"
+msgstr "正在优化 RX 均衡…"
+
+msgid "Reading PRBS…"
+msgstr "正在读取 PRBS…"
+
+msgid "Running EO Scan…"
+msgstr "正在执行 EO 扫描…"
+
+msgid "SerDes scan RPC failed"
+msgstr "SerDes 扫描 RPC 失败"
+
+msgid "OLT PON ToD / 1PPS detected! (+%d PPS IRQs, +%d ToD IRQs in %ds). You can switch clock source to pon and pair /dev/ptp0 + /dev/pps0 with chronyd as a local Stratum-1 time server."
+msgstr "检测到 OLT PON ToD / 1PPS 脉冲！（%ds 内 +%d 次 PPS 中断，+%d 次 ToD 中断）。可切换时钟源至 pon 并配合 chronyd 与 /dev/ptp0 + /dev/pps0 搭建局域网 Stratum-1 授时服务器。"
+
+msgid "No OLT PON ToD / 1PPS pulses detected during the %ds window (pon0: %s, ΔPPS=%d, ΔIRQ=%d). This usually means PON is offline or the ISP OLT does not broadcast GPON/XGS-PON ToD; software free-run (sw) remains active."
+msgstr "在 %ds 探测窗口内未检测到 OLT PON ToD / 1PPS 脉冲（pon0：%s，ΔPPS=%d，ΔIRQ=%d）。通常表示光口未上线或运营商 OLT 未下发 GPON/XGS-PON ToD，系统保持软件自由振荡（sw）。"
+
+msgid "Probing OLT ToD (2s)…"
+msgstr "正在探测 OLT ToD（2秒）…"
+
+msgid "Updating ToD Source…"
+msgstr "正在切换 ToD 时钟源…"
+
+msgid "PTP control RPC failed"
+msgstr "PTP 控制 RPC 失败"
+
+msgid "Source set to %s"
+msgstr "时钟源已切换为 %s"
+
+msgid "10G SerDes PMA Diagnostics & 2D Eye Diagram"
+msgstr "10G SerDes PMA 诊断与二维眼图"
+
+msgid "Non-destructive PMA eye monitor & RX LEQ peaking optimizer. PRBS stays strictly read-only to avoid interrupting live traffic."
+msgstr "无损 PMA 眼图监测与 RX LEQ 均衡自动优化；PRBS 保持严格只读，绝不中断现网业务流量。"
+
+msgid "PBUS / RBUS Hardware Bus Health"
+msgstr "PBUS / RBUS 硬件总线健康监控"
+
+msgid "80-bit Central ToD PTP & OLT Time Probe"
+msgstr "80 位硬件 ToD PTP 时钟与 OLT 授时探测"
+
+msgid "Probing temporarily switches 1fbe2300.tod to pon for 2 seconds to check for OLT 1PPS/ToD pulses, then restores the previous source."
+msgstr "探测会临时将 1fbe2300.tod 切至 pon 监听 2 秒以检查 OLT 1PPS/ToD 脉冲，结束后自动恢复原时钟源。"
+
+msgid "IRQs"
+msgstr "次中断"
+
+msgid "EIP-93 Hardware Crypto & kTLS"
+msgstr "EIP-93 硬件加解密与 kTLS"
+
+msgid "GCM-AES Driver"
+msgstr "GCM-AES 驱动"
+
+msgid "GHASH Accelerator"
+msgstr "GHASH 加速器"
+
+msgid "4-Block ARMv8 NEON"
+msgstr "4 块并行 ARMv8 NEON"
+
+msgid "Kernel TLS (kTLS)"
+msgstr "内核态 TLS（kTLS）"
+
+msgid "Not Loaded"
+msgstr "未加载"
+
+msgid "Crypto HW IRQs / Algs"
+msgstr "加密硬件中断 / 注册算法数"
+
+msgid "Hardware TRNG"
+msgstr "硬件真随机数（TRNG）"
+
+msgid "Device Node"
+msgstr "设备节点"
+
+msgid "EIP-93 Crypto, kTLS & HW TRNG"
+msgstr "EIP-93 硬件加密、kTLS 与真随机数"
+
+msgid "EIP-93 crypto driver not present on this platform."
+msgstr "当前平台未检测到 EIP-93 加密驱动。"
+
+msgid "down"
+msgstr "断开"
+
+msgid "PCS / Lane"
+msgstr "PCS / 通道"
+
+msgid "SigDet / Lock"
+msgstr "信号检测 / 锁相"
+
+msgid "TX FIR"
+msgstr "TX 预加重（FIR）"
+
+msgid "RX FE (Peaking/Gain)"
+msgstr "RX 前端（均衡/增益）"
+
+msgid "No SerDes PMA lanes detected."
+msgstr "未检测到 SerDes PMA 通道。"
+
+msgid "SerDes PMA debugfs (/sys/kernel/debug/airoha-pcs) not present."
+msgstr "未检测到 SerDes PMA debugfs（/sys/kernel/debug/airoha-pcs）。"
+
+msgid "Bus Fault Count"
+msgstr "总线错误计数"
+
+msgid "Clean (0 faults)"
+msgstr "正常（0 错误）"
+
+msgid "Last Fault Addr / PRATIR"
+msgstr "最近错误地址 / PRATIR"
+
+msgid "Bus Timeout Timer"
+msgstr "总线超时计时器"
+
+msgid "Bus Monitor IRQs"
+msgstr "总线监控中断"
+
+msgid "PBUS / RBUS Counter"
+msgstr "PBUS / RBUS 硬件计数器"
+
+msgid "PBUS/RBUS bus monitor debugfs not present."
+msgstr "未检测到 PBUS/RBUS 总线监控 debugfs。"
+
+msgid "PTP Hardware Clock"
+msgstr "PTP 硬件时钟"
+
+msgid "Kernel Devices"
+msgstr "内核字符设备"
+
+msgid "PTP + 1PPS Ready"
+msgstr "PTP + 1PPS 就绪"
+
+msgid "Partial"
+msgstr "部分就绪"
+
+msgid "Active Clock Source"
+msgstr "当前时钟源"
+
+msgid "Max Frequency Adjust"
+msgstr "最大频偏调节范围"
+
+msgid "1PPS Pulse Width / IRQs"
+msgstr "1PPS 脉宽 / 中断计数"
+
+msgid "Slave Domain"
+msgstr "从时钟域"
+
+msgid "RX Offset"
+msgstr "接收偏移"
+
+msgid "TX Offset"
+msgstr "发送偏移"
+
+msgid "Raw Reg"
+msgstr "原始寄存器"
+
+msgid "80-bit Central ToD PTP subsystem not present."
+msgstr "未检测到 80 位硬件 ToD PTP 子系统。"
+
+msgid "Start Breathing"
+msgstr "开启硬件呼吸灯"
+
+msgid "Stop Breathing"
+msgstr "关闭呼吸灯"
+
+msgid "Breathing active on GPIO %d"
+msgstr "GPIO %d 硬件呼吸灯已开启"
+
+msgid "Stopped GPIO %d"
+msgstr "GPIO %d 呼吸灯已停止"
+
+msgid "Power Rail Status"
+msgstr "供电轨状态"
+
+msgid "Power Loss Alert"
+msgstr "掉电告警"
+
+msgid "Recorded Events / IRQs"
+msgstr "记录事件 / 中断数"
+
+msgid "Emergency sync enabled"
+msgstr "已启用掉电紧急同步"
+
+msgid "Emergency sync disabled"
+msgstr "已关闭掉电紧急同步"
+
+msgid "Trigger emergency filesystem sync on Dying Gasp interrupt"
+msgstr "触发 Dying Gasp 掉电中断时立即执行文件系统紧急落盘"
+
+msgid "Dying Gasp power-loss interrupt node not present."
+msgstr "未检测到 Dying Gasp 掉电检测节点。"
+
+msgid "XG2010G Red (GPIO43)"
+msgstr "XG2010G 红灯（GPIO43）"
+
+msgid "XG2010G Green (GPIO44)"
+msgstr "XG2010G 绿灯（GPIO44）"
+
+msgid "XG2010G Blue (GPIO45)"
+msgstr "XG2010G 蓝灯（GPIO45）"
+
+msgid "Quick Presets:"
+msgstr "快捷预设："
+
+msgid "PWM Gen"
+msgstr "PWM 发生器"
+
+msgid "Used"
+msgstr "占用状态"
+
+msgid "Breathing"
+msgstr "呼吸状态"
+
+msgid "Period Ticks"
+msgstr "周期计数值"
+
+msgid "Duty"
+msgstr "占空比"
+
+msgid "Step / Amp"
+msgstr "步进 / 幅度"
+
+msgid "In Use"
+msgstr "已占用"
+
+msgid "No PWM breathing generators reported."
+msgstr "未检测到 PWM 呼吸发生器。"
+
+msgid "Hardware PWM breathing sysfs node not present."
+msgstr "未检测到硬件 PWM 呼吸灯 sysfs 节点。"
+
+msgid "Dying Gasp Power-Loss Protection"
+msgstr "Dying Gasp 硬件掉电保护"
+
+msgid "When DC power drops, AN7581 raises IRQ dying-gasp so the kernel can immediately flush pending filesystem writes before hold-up capacitors discharge."
+msgstr "当直流供电跌落时，AN7581 硬件会触发 dying-gasp 中断，内核在储能电容放空前立即将缓存数据刷入闪存，降低突然断电导致配置损坏的风险。"
+
+msgid "Hardware Breathing RGB LED"
+msgstr "硬件零 CPU 呼吸灯（RGB LED）"
+
+msgid "GPIO Pin (0–51)"
+msgstr "GPIO 引脚（0–51）"
+
+msgid "Period (ms)"
+msgstr "PWM 周期（ms）"
+
+msgid "Step (0–65535)"
+msgstr "渐变步进（0–65535）"
+
+msgid "Amplitude (0–255)"
+msgstr "呼吸幅度（0–255）"
+
+msgid "Autonomous AN7581 PWM waveform generator running at 0% CPU usage."
+msgstr "由 AN7581 硬件 PWM 发生器自主生成平滑呼吸波形，稳态 0% CPU 占用。"
+
+msgid "Rate Adaptation"
+msgstr "速率适配"
+
+msgid "Digital Resets"
+msgstr "数字复位"
+
+msgid "On"
+msgstr "开启"
+
+msgid "No PCS ports reported."
+msgstr "未检测到 PCS 端口。"
+
+msgid "GDM2 IQ watchdog"
+msgstr "GDM2 IQ 看门狗"
+
+msgid "Kernel update required"
+msgstr "需更新内核"
+
+msgid "Persistent Fault Blackbox (Flash)"
+msgstr "闪存异常黑匣子"
+
+msgid "Capture Snapshot"
+msgstr "手动记录快照"
+
+msgid "Pause Recording"
+msgstr "暂停记录"
+
+msgid "Enable Recording"
+msgstr "启用记录"
+
+msgid "Download Blackbox JSONL"
+msgstr "下载黑匣子日志 (JSONL)"
+
+msgid "Clear History"
+msgstr "清空历史记录"
+
+msgid "Timestamp / Uptime"
+msgstr "时间 / 运行时长"
+
+msgid "Kernel"
+msgstr "内核版本"
+
+msgid "Trigger"
+msgstr "触发条件"
+
+msgid "Message"
+msgstr "异常摘要"
+
+msgid "Counter Deltas"
+msgstr "计数器增量"
+
+msgid "PON State"
+msgstr "PON 状态"
+
+msgid "Recovery Snapshot"
+msgstr "恢复状态快照"
+
+msgid "PBUS / RBUS Fault"
+msgstr "PBUS / RBUS 总线异常"
+
+msgid "Free RAM"
+msgstr "可用内存"
+
+msgid "Suppressed prior hits"
+msgstr "此前冷却抑制次数"
+
+msgid "System Context"
+msgstr "系统上下文"
+
+msgid "Incident #%d Detail"
+msgstr "异常记录 #%d 详情"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Captured Kernel Ring Context (%d lines)"
+msgstr "捕获的内核日志上下文（共 %d 行）"
+
+msgid "airoha-fault-logd is not installed yet. Install package airoha-fault-logd to persist PON/FE/kernel anomalies to flash."
+msgstr "尚未安装 airoha-fault-logd。安装该组件后可在闪存中持久化记录 PON/FE/内核异常。"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Daily Write Cap Reached"
+msgstr "已达每日写入上限"
+
+msgid "Recording (PID %d)"
+msgstr "监控记录中 (PID %d)"
+
+msgid "Blackbox Daemon"
+msgstr "黑匣子守护进程"
+
+msgid "Flash Ring Usage"
+msgstr "闪存环形区占用"
+
+msgid "%d / %d entries · %s / %s"
+msgstr "%d / %d 条 · %s / %s"
+
+msgid "NAND Wear Guard"
+msgstr "闪存磨损保护"
+
+msgid "%d / %d auto-writes today · %ds cooldown%s"
+msgstr "今日自动写入 %d / %d 次 · %d 秒冷却%s"
+
+msgid "suppressed"
+msgstr "次已抑制"
+
+msgid "Last Persisted Event"
+msgstr "最近持久化事件"
+
+msgid "None"
+msgstr "无"
+
+msgid "No hardware or PON anomalies persisted on flash yet. Events are recorded automatically with NAND wear protection."
+msgstr "闪存中尚无已持久化的硬件或 PON 异常记录。发生异常时将在闪存磨损保护下自动落盘。"
+
+msgid "Time / Boot"
+msgstr "时间 / 启动周期"
+
+msgid "Severity / Category"
+msgstr "级别 / 分类"
+
+msgid "Trigger & Summary"
+msgstr "触发项与摘要"
+
+msgid "Detail"
+msgstr "详情"
+
+msgid "Hide"
+msgstr "收起"
+
+msgid "Inspect"
+msgstr "查看"
+
+msgid "Writing snapshot to flash…"
+msgstr "正在向闪存写入快照…"
+
+msgid "Clearing flash history…"
+msgstr "正在清空闪存记录…"
+
+msgid "Updating blackbox service…"
+msgstr "正在更新黑匣子服务…"
+
+msgid "Blackbox RPC failed"
+msgstr "黑匣子 RPC 调用失败"
+
+msgid "Snapshot #%d persisted to flash."
+msgstr "快照 #%d 已持久化至闪存。"
+
+msgid "Persisted flash fault history cleared."
+msgstr "闪存异常历史记录已清空。"
+
+msgid "Fault blackbox recording enabled."
+msgstr "闪存异常黑匣子已启用。"
+
+msgid "Fault blackbox recording paused."
+msgstr "闪存异常黑匣子已暂停。"
+
+msgid "Clear all persisted anomaly records from flash?"
+msgstr "确定要清空闪存中所有已持久化的异常记录吗？"
+
+msgid "Automatically persists xPON/GDM2/FE recovery faults, PBUS/RBUS bus errors, active PON link drops, thermal trips, and kernel crashes to UBIFS flash across reboots. Excludes LOID, passwords, and factory secrets."
+msgstr "跨重启自动将 xPON/GDM2/FE 恢复异常、PBUS/RBUS 总线故障、在线 PON 掉线、过温告警与内核崩溃持久化至 UBIFS 闪存，不包含 LOID、密码和出厂密钥。"

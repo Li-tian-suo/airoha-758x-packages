@@ -17,8 +17,14 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define NPU_SHMEM_BASE              0x1E900000u
-#define NPU_SHMEM_SIZE              0x00010000u
+#define NPU_SHMEM_BASE_ARM          0x1E900000u
+#define NPU_SHMEM_BASE_NPU          0x3E900000u
+#ifdef __riscv
+#define NPU_SHMEM_BASE              NPU_SHMEM_BASE_NPU
+#else
+#define NPU_SHMEM_BASE              NPU_SHMEM_BASE_ARM
+#endif
+#define NPU_SHMEM_SIZE              0x00008000u /* 32 KiB Data SRAM on AN7581 */
 #define NPU_SHMEM_MAGIC             0x4F4E5055u /* "ONPU" */
 #define NPU_SHMEM_ABI_VERSION       1u
 #define NPU_BOOT_SYNC_MAGIC         0x424F4F54u /* "BOOT" */
@@ -218,8 +224,14 @@ _Static_assert(sizeof(struct npu_shared) == 0x4000, "shared ABI size");
 #define NPU_SHMEM_OFF_WFO_RX_RING   0x3680u
 #define NPU_SHMEM_OFF_WFO_CTRL      0x3E80u
 
-/* Linker-placed packet copy pool (NOLOAD, 16 * 1600 bytes at 0x1e904000). */
-#define NPU_M2U_POOL_PHYS           0x1E904000u
+/* Linker-placed packet copy pool (NOLOAD, 16 * 1600 bytes in 480 KiB main SRAM). */
+#define NPU_M2U_POOL_PHYS_ARM       0x1E800000u
+#define NPU_M2U_POOL_PHYS_NPU       0x3E800000u
+#ifdef __riscv
+#define NPU_M2U_POOL_PHYS           NPU_M2U_POOL_PHYS_NPU
+#else
+#define NPU_M2U_POOL_PHYS           NPU_M2U_POOL_PHYS_ARM
+#endif
 
 /* Role identifiers recorded in npu_shared.role_id[hart]. */
 enum npu_role_id { /* matches enum airoha_npu_role in airoha_netlink_uapi.h */
