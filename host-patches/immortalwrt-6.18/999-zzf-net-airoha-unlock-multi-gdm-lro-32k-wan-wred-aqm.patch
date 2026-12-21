@@ -1,0 +1,638 @@
+SPDX-License-Identifier: GPL-2.0-only
+net: airoha: unlock multi-GDM HW LRO (32KB), WAN WRED, HW aging AQM and egress rates
+
+Remove the qdma->users > 1 lockout that blocked hardware LRO on multi-GDM
+AN7581 boards (e.g. XG2010G), double LRO aggregation to 32KB, add refcount-safe
+LRO sync + WAN LRO force control, enable WAN WRED, and expose live HW LRO,
+packet-aging AQM (0x10bc), and 32-channel egress data rates via debugfs.
+
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -808,6 +808,8 @@
+ 
+ #define REG_CNTR_VAL(_n)		(0x0404 + ((_n) << 3))
+ 
++#define REG_QDMA_DBG_AGING_DROP_NUM	0x0624
++
+ #define REG_QDMA_ACNT_CFG		0x0800
+ #define QDMA_ACNT_EN			BIT(31)
+ #define QDMA_ACNT_CPU_RX_EN		BIT(3)
+@@ -908,12 +910,26 @@
+ #define TXQ_CNGST_MAX_THR_MASK		GENMASK(31, 16)
+ #define TXQ_CNGST_MIN_THR_MASK		GENMASK(15, 0)
+ 
++#define REG_QDMA_QOS_AGING_CFG		0x10bc
++#define QOS_AGING_EN_MASK		BIT(31)
++#define QOS_AGING_METHOD_MASK		BIT(30)
++#define QOS_AGING_FAST_REPLACE_MASK	BIT(29)
++#define QOS_AGING_TIME_MASK		GENMASK(15, 0)
++
+ #define REG_SLA_TRTCM_CFG		0x1150
+ #define SLA_TRTCM_EN_MASK		BIT(31)
+ #define SLA_TRTCM_MODE_MASK		BIT(30)
+ #define SLA_SLOW_TICK_RATIO_MASK	GENMASK(29, 16)
+ #define SLA_FAST_TICK_MASK		GENMASK(15, 0)
+ 
++#define REG_QDMA_QOS_AGING_QUEUE_EN(_n)	(0x1180 + (((_n) >> 2) << 2))
++#define QOS_AGING_CHAN_SHIFT(_n)	(((_n) & 0x3) << 3)
++#define QOS_AGING_CHAN_MASK(_n)		(0xffU << QOS_AGING_CHAN_SHIFT(_n))
++
++#define REG_QDMA_PERCHNL_DATARATE(_n)	(0x1200 + (((_n) >> 1) << 2))
++#define PERCHNL_DATARATE_SHIFT(_n)	(((_n) & 0x1) << 4)
++#define PERCHNL_DATARATE_MASK(_n)	(0xffffU << PERCHNL_DATARATE_SHIFT(_n))
++
+ /* CTRL */
+ #define QDMA_DESC_DONE_MASK		BIT(31)
+ #define QDMA_DESC_DROP_MASK		BIT(30) /* tx: drop - rx: overflow */
+@@ -959,6 +975,7 @@
+ #define QDMA_ETH_RXMSG_PPE_ENTRY_MASK	GENMASK(15, 0)
+ /* RX MSG2 */
+ #define QDMA_ETH_RXMSG_AGG_COUNT_MASK	GENMASK(31, 24)
++#define QDMA_ETH_RXMSG_FLUSH_RSN_MASK	GENMASK(23, 20)
+ #define QDMA_ETH_RXMSG_L2_LEN_MASK	GENMASK(6, 0)
+ /* RX MSG3 */
+ /* max aggregated size in bytes */
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -47,7 +47,9 @@
+ 	 (_n) == 15 ? 128 :		\
+ 	 (_n) ==  0 ? 1024 : 32)
+ 
+-#define AIROHA_LRO_PAGE_ORDER		get_order(SZ_16K)
++#define AIROHA_LRO_PAGE_ORDER		get_order(SZ_32K)
++#define AIROHA_LRO_MAX_RX_SIZE		32256
++#define AIROHA_LRO_FLUSH_RSN_MAX	9
+ #define AIROHA_MAX_NUM_LRO_QUEUES	8
+ #define AIROHA_RXQ_LRO_EN_MASK		GENMASK(31, 24)
+ #define AIROHA_RXQ_LRO_MAX_AGG_COUNT	64
+@@ -642,6 +644,17 @@
+ 	u16 acnt_g0_slots;
+ 	u16 acnt_g1_slots;
+ 	u16 acnt_g2_slots;
++
++	/* multi-GDM hardware LRO state, live tuning, and stats */
++	struct mutex lro_lock;
++	bool lro_force;
++	u16 lro_agg_size;
++	u8 lro_agg_num;
++	u16 lro_agg_time;
++	u16 lro_age_time;
++	u64 lro_pkts;
++	u64 lro_segs;
++	u64 lro_flush_rsn[AIROHA_LRO_FLUSH_RSN_MAX];
+ };
+ 
+ enum airoha_dev_flags {
+@@ -819,6 +832,8 @@
+ int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+ 			     struct airoha_gdm_dev *dev);
++bool airoha_fe_lro_is_enabled(struct airoha_eth *eth, int qdma_id);
++void airoha_qdma_sync_lro(struct airoha_qdma *qdma, bool force_reconfig);
+ 
+ extern struct mutex flow_offload_mutex;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -507,19 +507,17 @@
+ 				     int lro_queue_index, int qid,
+ 				     int buf_size)
+ {
++	struct airoha_qdma *qdma = &eth->qdma[qdma_id];
+ 	int id = qdma_id + 1;
+ 
+ 	airoha_fe_rmw(eth, REG_CDM_LRO_LIMIT(id),
+ 		      CDM_LRO_AGG_NUM_MASK | CDM_LRO_AGG_SIZE_MASK,
+ 		      FIELD_PREP(CDM_LRO_AGG_SIZE_MASK, buf_size) |
+-		      FIELD_PREP(CDM_LRO_AGG_NUM_MASK,
+-				 AIROHA_RXQ_LRO_MAX_AGG_COUNT));
++		      FIELD_PREP(CDM_LRO_AGG_NUM_MASK, qdma->lro_agg_num));
+ 	airoha_fe_rmw(eth, REG_CDM_LRO_AGE_TIME(id),
+ 		      CDM_LRO_AGE_TIME_MASK | CDM_LRO_AGG_TIME_MASK,
+-		      FIELD_PREP(CDM_LRO_AGE_TIME_MASK,
+-				 AIROHA_RXQ_LRO_MAX_AGE_TIME) |
+-		      FIELD_PREP(CDM_LRO_AGG_TIME_MASK,
+-				 AIROHA_RXQ_LRO_MAX_AGG_TIME));
++		      FIELD_PREP(CDM_LRO_AGE_TIME_MASK, qdma->lro_age_time) |
++		      FIELD_PREP(CDM_LRO_AGG_TIME_MASK, qdma->lro_agg_time));
+ 	airoha_fe_rmw(eth, REG_CDM_LRO_RXQ(id, lro_queue_index),
+ 		      LRO_RXQ_MASK(lro_queue_index),
+ 		      __field_prep(LRO_RXQ_MASK(lro_queue_index), qid));
+@@ -539,20 +537,20 @@
+ 		airoha_fe_clear(eth, REG_CDM_LRO_RXQ(id, i), LRO_RXQ_MASK(i));
+ }
+ 
+-static bool airoha_fe_lro_is_enabled(struct airoha_eth *eth, int qdma_id)
++bool airoha_fe_lro_is_enabled(struct airoha_eth *eth, int qdma_id)
+ {
+ 	return airoha_fe_get(eth, REG_CDM_LRO_EN(qdma_id + 1),
+ 			     LRO_RXQ_EN_MASK);
+ }
+ 
+-static void airoha_dev_lro_enable(struct airoha_gdm_dev *dev)
++static void airoha_qdma_lro_enable_locked(struct airoha_qdma *qdma,
++					  bool force_reconfig)
+ {
+-	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qdma_id = qdma - &eth->qdma[0];
+ 	int i, lro_queue_index = 0;
+ 
+-	if (airoha_fe_lro_is_enabled(eth, qdma_id))
++	if (!force_reconfig && airoha_fe_lro_is_enabled(eth, qdma_id))
+ 		return;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+@@ -566,23 +564,61 @@
+ 			continue;
+ 
+ 		size = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
+-		size = min_t(u32, size, AIROHA_MAX_RX_SIZE);
++		size = min_t(u32, size, qdma->lro_agg_size);
+ 		airoha_fe_lro_rxq_enable(eth, qdma_id, lro_queue_index, i,
+ 					 size);
+ 		lro_queue_index++;
+ 	}
+ }
+ 
+-static void airoha_dev_lro_disable(struct airoha_gdm_dev *dev)
++static void airoha_qdma_sync_lro_except(struct airoha_qdma *qdma,
++					struct airoha_gdm_dev *exclude,
++					bool force_reconfig)
+ {
+-	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qdma_id = qdma - &eth->qdma[0];
++	bool want;
++	int i, j;
+ 
+-	if (!airoha_fe_lro_is_enabled(eth, qdma_id))
+-		return;
++	mutex_lock(&qdma->lro_lock);
++	want = qdma->lro_force;
++	if (!want) {
++		rcu_read_lock();
++		for (i = 0; i < ARRAY_SIZE(eth->ports) && !want; i++) {
++			struct airoha_gdm_port *port = eth->ports[i];
++
++			if (!port)
++				continue;
++
++			for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++				struct airoha_gdm_dev *d = port->devs[j];
++				struct net_device *nd;
++
++				if (!d || d == exclude)
++					continue;
++				if (rcu_dereference(d->qdma) != qdma)
++					continue;
++				nd = netdev_from_priv(d);
++				if (netif_running(nd) &&
++				    (nd->features & NETIF_F_LRO)) {
++					want = true;
++					break;
++				}
++			}
++		}
++		rcu_read_unlock();
++	}
+ 
+-	airoha_fe_lro_disable(eth, qdma_id);
++	if (want)
++		airoha_qdma_lro_enable_locked(qdma, force_reconfig);
++	else if (airoha_fe_lro_is_enabled(eth, qdma_id))
++		airoha_fe_lro_disable(eth, qdma_id);
++	mutex_unlock(&qdma->lro_lock);
++}
++
++void airoha_qdma_sync_lro(struct airoha_qdma *qdma, bool force_reconfig)
++{
++	airoha_qdma_sync_lro_except(qdma, NULL, force_reconfig);
+ }
+ 
+ static int airoha_fe_init(struct airoha_eth *eth)
+@@ -888,6 +924,15 @@
+ 	skb->csum_offset = offsetof(struct tcphdr, check);
+ 	skb->ip_summed = CHECKSUM_PARTIAL;
+ 
++	q->qdma->lro_pkts++;
++	q->qdma->lro_segs += agg_count;
++	{
++		u32 flush_rsn = FIELD_GET(QDMA_ETH_RXMSG_FLUSH_RSN_MASK, msg2);
++
++		if (flush_rsn < AIROHA_LRO_FLUSH_RSN_MAX)
++			q->qdma->lro_flush_rsn[flush_rsn]++;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1808,11 +1853,17 @@
+ 			       FIELD_PREP(TXQ_CNGST_MIN_THR_MASK, thresholds[i].min >> 1));
+ 	}
+ 
++	/* Stage WAN WRED bands and probabilities before enabling congestion WRED. */
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_CFG, 0x00c398a4);
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_CFG, 0x00c398a4);
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_NORM_PROB, 0x260d0502);
++	airoha_qdma_wr(qdma, REG_TXQ_WRED_DEI_PROB, 0x260d0502);
++
+ 	/* Recalculate on configuration, packet arrival and every 250 us. */
+-	mask = TXQ_CNGST_DYN_EN | TXQ_CNGST_CFG_TRIGGER |
++	mask = TXQ_CNGST_DYN_EN | TXQ_CNGST_WRED_EN | TXQ_CNGST_CFG_TRIGGER |
+ 	       TXQ_CNGST_PACKET_TRIGGER | TXQ_CNGST_TIME_TRIGGER |
+ 	       TXQ_CNGST_TICKSEL_MASK;
+-	cfg = TXQ_CNGST_DYN_EN | TXQ_CNGST_CFG_TRIGGER |
++	cfg = TXQ_CNGST_DYN_EN | TXQ_CNGST_WRED_EN | TXQ_CNGST_CFG_TRIGGER |
+ 	      TXQ_CNGST_PACKET_TRIGGER | TXQ_CNGST_TIME_TRIGGER |
+ 	      FIELD_PREP(TXQ_CNGST_TICKSEL_MASK, 250);
+ 	airoha_qdma_rmw(qdma, REG_TXQ_CNGST_CFG, mask, cfg);
+@@ -2283,6 +2334,11 @@
+ 	const char *res;
+ 
+ 	qdma->eth = eth;
++	mutex_init(&qdma->lro_lock);
++	qdma->lro_agg_size = AIROHA_LRO_MAX_RX_SIZE;
++	qdma->lro_agg_num = AIROHA_RXQ_LRO_MAX_AGG_COUNT;
++	qdma->lro_agg_time = AIROHA_RXQ_LRO_MAX_AGG_TIME;
++	qdma->lro_age_time = AIROHA_RXQ_LRO_MAX_AGE_TIME;
+ 	res = devm_kasprintf(eth->dev, GFP_KERNEL, "qdma%d", id);
+ 	if (!res)
+ 		return -ENOMEM;
+@@ -2680,22 +2736,9 @@
+ 	struct airoha_gdm_port *port = dev->port;
+ 	u32 pse_port = FE_PSE_PORT_PPE1;
+ 	struct airoha_qdma *qdma;
+-	int qdma_id, err;
++	int err;
+ 
+-	/* LRO is configured on the QDMA and it is shared between all
+-	 * the devices using it. Refuse to open a second device on the
+-	 * same QDMA if LRO is enabled on any device sharing it or if
+-	 * this device has LRO enabled in its feature set.
+-	 */
+ 	qdma = airoha_qdma_deref(dev);
+-	qdma_id = qdma - &qdma->eth->qdma[0];
+-
+-	if (qdma->users > 1 && (airoha_fe_lro_is_enabled(qdma->eth, qdma_id) ||
+-				(netdev->features & NETIF_F_LRO))) {
+-		netdev_warn(netdev, "required to disable LRO on QDMA%d\n",
+-			    qdma_id);
+-		return -EBUSY;
+-	}
+ 
+ 	err = phylink_of_phy_connect(dev->phylink, netdev->dev.of_node, 0);
+ 	if (err) {
+@@ -2726,8 +2769,7 @@
+ 	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
+ 				    pse_port);
+ 
+-	if (netdev->features & NETIF_F_LRO)
+-		airoha_dev_lro_enable(dev);
++	airoha_qdma_sync_lro(qdma, false);
+ 
+ 	netif_tx_start_all_queues(netdev);
+ 	phylink_start(dev->phylink);
+@@ -2751,8 +2793,7 @@
+ 					    REG_GDM_FWD_CFG(port->id),
+ 					    FE_PSE_PORT_DROP);
+ 
+-	if (netdev->features & NETIF_F_LRO)
+-		airoha_dev_lro_disable(dev);
++	airoha_qdma_sync_lro_except(airoha_qdma_deref(dev), dev, false);
+ 
+ 	phylink_stop(dev->phylink);
+ 	phylink_disconnect_phy(dev->phylink);
+@@ -2920,7 +2961,7 @@
+ 
+ 	if (cur_qdma) {
+ 		netif_tx_stop_all_queues(netdev);
+-		airoha_dev_lro_disable(dev);
++		airoha_qdma_sync_lro_except(cur_qdma, dev, false);
+ 	}
+ 
+ 	rcu_assign_pointer(dev->qdma, qdma);
+@@ -2948,8 +2989,7 @@
+ 	}
+ 
+ 	airoha_update_netdev_features(dev);
+-	if (netdev->features & NETIF_F_LRO)
+-		airoha_dev_lro_enable(dev);
++	airoha_qdma_sync_lro(qdma, false);
+ }
+ 
+ static bool airoha_xpon_owns_gdm2(struct airoha_eth *eth)
+@@ -3121,13 +3161,6 @@
+ static netdev_features_t airoha_dev_fix_features(struct net_device *netdev,
+ 						 netdev_features_t features)
+ {
+-	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	struct airoha_qdma *qdma;
+-
+-	qdma = airoha_qdma_deref(dev);
+-	if (qdma->users > 1)
+-		features &= ~NETIF_F_LRO;
+-
+ 	return features;
+ }
+ 
+@@ -3140,10 +3173,11 @@
+ 	int i;
+ 
+ 	if (diff & NETIF_F_LRO) {
+-		if (features & NETIF_F_LRO)
+-			airoha_dev_lro_enable(dev);
+-		else
+-			airoha_dev_lro_disable(dev);
++		struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++
++		netdev->features = (netdev->features & ~NETIF_F_LRO) |
++				   (features & NETIF_F_LRO);
++		airoha_qdma_sync_lro(qdma, false);
+ 	}
+ 
+ 	if (diff & NETIF_F_RXCSUM) {
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -239,6 +239,268 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_acnt);
+ 
++static int airoha_ppe_debugfs_lro_show(struct seq_file *m, void *private)
++{
++	static const char *const flush_rsn_names[AIROHA_LRO_FLUSH_RSN_MAX] = {
++		"agg_timeout", "age_timeout", "agg_len", "agg_cnt",
++		"tcp_ooo", "ts_ooo", "next_non_rule", "cur_non_rule",
++		"qdma_drop",
++	};
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	int q, r;
++
++	for (q = 0; q < AIROHA_MAX_NUM_QDMA; q++) {
++		struct airoha_qdma *qdma = &eth->qdma[q];
++		u32 en = airoha_fe_rr(eth, REG_CDM_LRO_EN(q + 1));
++		u32 lim = airoha_fe_rr(eth, REG_CDM_LRO_LIMIT(q + 1));
++		u32 age = airoha_fe_rr(eth, REG_CDM_LRO_AGE_TIME(q + 1));
++		u64 avg = qdma->lro_pkts ?
++			  div64_u64(qdma->lro_segs * 100, qdma->lro_pkts) : 0;
++
++		seq_printf(m,
++			   "qdma%d en=0x%02x force=%u users=%d agg_size=%u agg_num=%u agg_time=%u age_time=%u pkts=%llu segs=%llu avg_segs=%llu.%02llu\n",
++			   q, en & 0xff, qdma->lro_force ? 1 : 0, qdma->users,
++			   (u32)FIELD_GET(CDM_LRO_AGG_SIZE_MASK, lim),
++			   (u32)FIELD_GET(CDM_LRO_AGG_NUM_MASK, lim),
++			   (u32)FIELD_GET(CDM_LRO_AGG_TIME_MASK, age),
++			   (u32)FIELD_GET(CDM_LRO_AGE_TIME_MASK, age),
++			   qdma->lro_pkts, qdma->lro_segs,
++			   avg / 100, avg % 100);
++		seq_printf(m, "qdma%d flush:", q);
++		for (r = 0; r < AIROHA_LRO_FLUSH_RSN_MAX; r++)
++			seq_printf(m, " %s=%llu", flush_rsn_names[r],
++				   qdma->lro_flush_rsn[r]);
++		seq_puts(m, "\n");
++	}
++	seq_puts(m, "usage: qdma <0|1> <on|off> | agg <0|1> <size> <num> <agg_time> <age_time> | reset\n");
++	return 0;
++}
++
++static int airoha_ppe_debugfs_lro_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_lro_show, inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_lro_write(struct file *file,
++					    const char __user *ubuf,
++					    size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	char buf[96];
++	u32 qid, size, num, agg_t, age_t;
++	char action[16];
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (!strncmp(buf, "reset", 5)) {
++		int q;
++
++		for (q = 0; q < AIROHA_MAX_NUM_QDMA; q++) {
++			eth->qdma[q].lro_pkts = 0;
++			eth->qdma[q].lro_segs = 0;
++			memset(eth->qdma[q].lro_flush_rsn, 0,
++			       sizeof(eth->qdma[q].lro_flush_rsn));
++		}
++		return count;
++	}
++
++	if (sscanf(buf, "qdma %u %15s", &qid, action) == 2) {
++		if (qid >= AIROHA_MAX_NUM_QDMA)
++			return -EINVAL;
++		if (!strcmp(action, "on") || !strcmp(action, "1"))
++			eth->qdma[qid].lro_force = true;
++		else if (!strcmp(action, "off") || !strcmp(action, "0"))
++			eth->qdma[qid].lro_force = false;
++		else
++			return -EINVAL;
++		airoha_qdma_sync_lro(&eth->qdma[qid], true);
++		return count;
++	}
++
++	if (sscanf(buf, "agg %u %u %u %u %u",
++		   &qid, &size, &num, &agg_t, &age_t) == 5) {
++		struct airoha_qdma *qdma;
++
++		if (qid >= AIROHA_MAX_NUM_QDMA)
++			return -EINVAL;
++		qdma = &eth->qdma[qid];
++		mutex_lock(&qdma->lro_lock);
++		qdma->lro_agg_size = clamp_t(u32, size, 1536,
++					     AIROHA_LRO_MAX_RX_SIZE);
++		qdma->lro_agg_num = clamp_t(u32, num, 2,
++					    AIROHA_RXQ_LRO_MAX_AGG_COUNT);
++		qdma->lro_agg_time = clamp_t(u32, agg_t, 1, 65535);
++		qdma->lro_age_time = clamp_t(u32, age_t, 1, 65535);
++		mutex_unlock(&qdma->lro_lock);
++		airoha_qdma_sync_lro(qdma, true);
++		return count;
++	}
++
++	return -EINVAL;
++}
++
++static const struct file_operations airoha_ppe_debugfs_lro_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_lro_open,
++	.read = seq_read,
++	.write = airoha_ppe_debugfs_lro_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int airoha_ppe_debugfs_aqm_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	int q, r;
++
++	for (q = 0; q < AIROHA_MAX_NUM_QDMA; q++) {
++		struct airoha_qdma *qdma = &eth->qdma[q];
++		u32 cfg, drops, cngst, wred_cfg, wred_prob;
++
++		if (!qdma->regs)
++			continue;
++		cfg = airoha_qdma_rr(qdma, REG_QDMA_QOS_AGING_CFG);
++		drops = airoha_qdma_rr(qdma, REG_QDMA_DBG_AGING_DROP_NUM);
++		cngst = airoha_qdma_rr(qdma, REG_TXQ_CNGST_CFG);
++		wred_cfg = airoha_qdma_rr(qdma, REG_TXQ_WRED_NORM_CFG);
++		wred_prob = airoha_qdma_rr(qdma, REG_TXQ_WRED_NORM_PROB);
++
++		seq_printf(m,
++			   "qdma%d aging_en=%u method=%u fast_replace=%u time_us=%u ageout_drops=%u cngst=0x%08x wred_cfg=0x%08x wred_prob=0x%08x\n",
++			   q, !!(cfg & QOS_AGING_EN_MASK),
++			   !!(cfg & QOS_AGING_METHOD_MASK),
++			   !!(cfg & QOS_AGING_FAST_REPLACE_MASK),
++			   (u32)FIELD_GET(QOS_AGING_TIME_MASK, cfg) * 20U,
++			   drops, cngst, wred_cfg, wred_prob);
++		seq_printf(m, "qdma%d aging_qmask:", q);
++		for (r = 0; r < 8; r++)
++			seq_printf(m, " [%d..%d]=0x%08x", r * 4, r * 4 + 3,
++				   airoha_qdma_rr(qdma,
++						  REG_QDMA_QOS_AGING_QUEUE_EN(r * 4)));
++		seq_puts(m, "\n");
++	}
++	seq_puts(m, "usage: aging <0|1> <en 0|1> <time_us> [fast_replace 0|1] | queue <0|1> <ch 0..31> <qmask_hex>\n");
++	return 0;
++}
++
++static int airoha_ppe_debugfs_aqm_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, airoha_ppe_debugfs_aqm_show, inode->i_private);
++}
++
++static ssize_t airoha_ppe_debugfs_aqm_write(struct file *file,
++					    const char __user *ubuf,
++					    size_t count, loff_t *ppos)
++{
++	struct seq_file *m = file->private_data;
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	char buf[96];
++	u32 qid, en, time_us, fast_rep = 0, ch, qmask;
++	int n;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	n = sscanf(buf, "aging %u %u %u %u", &qid, &en, &time_us, &fast_rep);
++	if (n >= 3) {
++		struct airoha_qdma *qdma;
++		u32 ticks, val;
++		int r;
++
++		if (qid >= AIROHA_MAX_NUM_QDMA || !eth->qdma[qid].regs)
++			return -EINVAL;
++		qdma = &eth->qdma[qid];
++		ticks = clamp_t(u32, DIV_ROUND_UP(time_us, 20U), 1, 0xffff);
++		val = FIELD_PREP(QOS_AGING_TIME_MASK, ticks);
++		if (en)
++			val |= QOS_AGING_EN_MASK;
++		if (fast_rep)
++			val |= QOS_AGING_FAST_REPLACE_MASK;
++		airoha_qdma_wr(qdma, REG_QDMA_QOS_AGING_CFG, val);
++		/* Enable all 32x8 queues by default when turning on if unset */
++		if (en) {
++			bool any = false;
++
++			for (r = 0; r < 8; r++)
++				if (airoha_qdma_rr(qdma,
++						   REG_QDMA_QOS_AGING_QUEUE_EN(r * 4)))
++					any = true;
++			if (!any) {
++				for (r = 0; r < 8; r++)
++					airoha_qdma_wr(qdma,
++						       REG_QDMA_QOS_AGING_QUEUE_EN(r * 4),
++						       0xffffffffU);
++			}
++		}
++		return count;
++	}
++
++	if (sscanf(buf, "queue %u %u %x", &qid, &ch, &qmask) == 3) {
++		struct airoha_qdma *qdma;
++
++		if (qid >= AIROHA_MAX_NUM_QDMA || ch >= 32 ||
++		    !eth->qdma[qid].regs)
++			return -EINVAL;
++		qdma = &eth->qdma[qid];
++		airoha_qdma_rmw(qdma, REG_QDMA_QOS_AGING_QUEUE_EN(ch),
++				QOS_AGING_CHAN_MASK(ch),
++				(qmask & 0xffU) << QOS_AGING_CHAN_SHIFT(ch));
++		return count;
++	}
++
++	return -EINVAL;
++}
++
++static const struct file_operations airoha_ppe_debugfs_aqm_fops = {
++	.owner = THIS_MODULE,
++	.open = airoha_ppe_debugfs_aqm_open,
++	.read = seq_read,
++	.write = airoha_ppe_debugfs_aqm_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int airoha_ppe_debugfs_rates_show(struct seq_file *m, void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	int q, ch;
++
++	for (q = 0; q < AIROHA_MAX_NUM_QDMA; q++) {
++		struct airoha_qdma *qdma = &eth->qdma[q];
++		u32 cfg;
++
++		if (!qdma->regs)
++			continue;
++		cfg = airoha_qdma_rr(qdma, REG_EGRESS_RATE_METER_CFG);
++		seq_printf(m, "qdma%d meter_cfg=0x%08x\n", q, cfg);
++		for (ch = 0; ch < 32; ch++) {
++			u32 raw = airoha_qdma_rr(qdma,
++						 REG_QDMA_PERCHNL_DATARATE(ch));
++			u32 rate = (raw & PERCHNL_DATARATE_MASK(ch)) >>
++				   PERCHNL_DATARATE_SHIFT(ch);
++
++			if (rate)
++				seq_printf(m, "qdma%d ch%02d raw_rate=%u\n",
++					   q, ch, rate);
++		}
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_rates);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -248,6 +510,12 @@
+ 			    &airoha_ppe_debugfs_foe_bind_fops);
+ 	debugfs_create_file("acnt", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_acnt_fops);
++	debugfs_create_file("lro", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_lro_fops);
++	debugfs_create_file("qdma_aqm", 0644, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_aqm_fops);
++	debugfs_create_file("egress_rates", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_rates_fops);
+ 
+ 	return 0;
+ }

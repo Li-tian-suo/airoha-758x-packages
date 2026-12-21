@@ -27,7 +27,7 @@ ifeq ($(WIFI),NOWIFI)
 WFO_PLUGIN := stub
 SRC_C += src/app_wfo_stub.c
 else
-WFO_DIR ?= $(firstword $(wildcard ../../airoha-758x-wfo ../airoha-758x-wfo ../airoha-npu-wfo))
+WFO_DIR ?= $(firstword $(wildcard ../../airoha-758x-wfo ../airoha-758x-wfo))
 INCLUDES += -I$(WFO_DIR)/include -I$(WFO_DIR)/firmware
 SRC_C += $(WFO_DIR)/firmware/airoha_wfo_app.c $(if $(wildcard $(WFO_DIR)/firmware/algo_wfo.c),$(WFO_DIR)/firmware/algo_wfo.c,src/algo_wfo.c)
 WFO_BACKENDS := $(wildcard $(WFO_DIR)/firmware/backend_*.c)

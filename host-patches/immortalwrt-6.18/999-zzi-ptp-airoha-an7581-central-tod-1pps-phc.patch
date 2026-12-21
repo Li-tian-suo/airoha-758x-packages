@@ -1,0 +1,532 @@
+SPDX-License-Identifier: GPL-2.0-only
+ptp: airoha: add clean-room AN7581 80-bit Central ToD / 1PPS PHC driver
+
+Add IEEE 1588v2 PTP Hardware Clock driver for the Airoha AN7581/EN7581
+80-bit Central ToD generator (0x1fbe2300, GIC SPI 78) with fractional
+frequency steering, atomic offset adjust, 1PPS IRQ/output, PON/SW source
+switching, and 4-slave sync offset control.
+
+--- a/drivers/ptp/Kconfig
++++ b/drivers/ptp/Kconfig
+@@ -263,4 +263,19 @@
+ 	  synchronization. It also supports periodic output signal (e.g. PPS)
+ 	  and external trigger timestamping.
+ 
++config PTP_1588_CLOCK_AIROHA
++	tristate "Airoha AN7581/EN7581 Central ToD as PTP clock"
++	depends on PTP_1588_CLOCK
++	depends on HAS_IOMEM
++	depends on ARCH_AIROHA || COMPILE_TEST
++	default y if ARCH_AIROHA
++	help
++	  This driver adds IEEE 1588v2 PTP Hardware Clock (PHC) and 1PPS
++	  support for the 80-bit Central Time-of-Day (ToD) generator on
++	  Airoha AN7581/EN7581 SoCs, including software/PON clock-source
++	  switching and slave sync offset configuration.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ptp_airoha.
++
+ endmenu
+--- a/drivers/ptp/Makefile
++++ b/drivers/ptp/Makefile
+@@ -22,3 +22,4 @@
+ obj-$(CONFIG_PTP_DFL_TOD)		+= ptp_dfl_tod.o
+ obj-$(CONFIG_PTP_S390)			+= ptp_s390.o
+ obj-$(CONFIG_PTP_NETC_V4_TIMER)		+= ptp_netc.o
++obj-$(CONFIG_PTP_1588_CLOCK_AIROHA)	+= ptp_airoha.o
+--- /dev/null
++++ b/drivers/ptp/ptp_airoha.c
+@@ -0,0 +1,492 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Clean-room IEEE 1588v2 PTP Hardware Clock (PHC) and 80-bit Central
++ * Time-of-Day (ToD) / 1PPS driver for Airoha AN7581 / EN7581.
++ *
++ * Hardware block: Central ToD generator at 0x1fbe2300 (size 0xd4, GIC SPI 78).
++ * Supports 48-bit seconds + 32-bit nanoseconds, fractional frequency steering,
++ * atomic signed phase offset adjustment, 1PPS IRQ/pulse output, PON vs SW
++ * clock-source switching, and 4 slave ToD sync channels (GSW, XFI-ETH,
++ * XFI-PON, SLV3).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/ptp_clock_kernel.h>
++#include <linux/spinlock.h>
++#include <linux/sysfs.h>
++
++#define AIROHA_TOD_CTRL			0x0000
++#define   AIROHA_TOD_CTRL_LOAD_NEW	BIT(0)
++#define   AIROHA_TOD_CTRL_SRC_SEL_SW	BIT(1)
++#define   AIROHA_TOD_CTRL_ADJ_OFS	BIT(8)
++
++#define AIROHA_TOD_NEW_SEC_H16		0x0004
++#define AIROHA_TOD_NEW_SEC_L32		0x0008
++#define AIROHA_TOD_NEW_NSEC32		0x000c
++
++#define AIROHA_TOD_OFS_SEC_H16		0x0010
++#define   AIROHA_TOD_OFS_IS_NEG		BIT(31)
++#define   AIROHA_TOD_OFS_SEC_H16_MASK	GENMASK(15, 0)
++#define AIROHA_TOD_OFS_SEC_L32		0x0014
++#define AIROHA_TOD_OFS_NSEC		0x0018
++
++#define AIROHA_TOD_ADD_UNIT_INT		0x0030
++#define   AIROHA_TOD_ADD_UNIT_INT_MASK	GENMASK(7, 0)
++#define AIROHA_TOD_ADD_UNIT_FRAC_NUME	0x0034
++#define AIROHA_TOD_ADD_UNIT_FRAC_DENO	0x0038
++
++#define AIROHA_TOD_FREQ_ADJ_NUME	0x0040
++#define AIROHA_TOD_FREQ_ADJ_DENO	0x0044
++#define AIROHA_TOD_FREQ_ADJ_CTRL	0x0048
++#define   AIROHA_TOD_FREQ_ADJ_RESTART	BIT(0)
++#define   AIROHA_TOD_FREQ_ADJ_MODE	BIT(1)
++
++#define AIROHA_TOD_1PPS_WD_CTRL		0x0050
++
++#define AIROHA_TOD_CUR_SEC_H16		0x0054
++#define AIROHA_TOD_CUR_SEC_L32		0x0058
++#define AIROHA_TOD_CUR_NSEC32		0x005c
++
++#define AIROHA_TOD_INT_ENABLE		0x0060
++#define AIROHA_TOD_INT_STATUS		0x0064
++#define   AIROHA_TOD_INT_LOAD_DONE	BIT(0)
++#define   AIROHA_TOD_INT_1PPS		BIT(1)
++#define   AIROHA_TOD_INT_FREQ_ADJ_DONE	BIT(2)
++
++#define AIROHA_TOD_SLV_SYNC_OFS(n)	(0x0080 + 4 * (n))
++#define AIROHA_TOD_NUM_SLAVES		4
++
++/* SW/PTP clock base: 400 MHz / 2 -> 5 ns/tick, nominal freq ratio 1e9 / 2e9 */
++#define AIROHA_TOD_SW_ADD_INT		5
++#define AIROHA_TOD_SW_ADD_NUME		0
++#define AIROHA_TOD_SW_ADD_DENO		1
++
++/* PON 155.52 MHz clock base: 6 + 209/486 ns/tick = 6.43004115 ns */
++#define AIROHA_TOD_PON_ADD_INT		6
++#define AIROHA_TOD_PON_ADD_NUME		209
++#define AIROHA_TOD_PON_ADD_DENO		486
++
++#define AIROHA_TOD_FREQ_BASE_NUME	1000000000ULL
++#define AIROHA_TOD_FREQ_BASE_DENO	2000000000U
++#define AIROHA_TOD_MAX_ADJ_PPB		200000000
++/* Default 1PPS pulse width: 50 ms at 400 MHz */
++#define AIROHA_TOD_DEFAULT_1PPS_WIDTH	20000000U
++
++struct airoha_ptp {
++	struct device *dev;
++	void __iomem *base;
++	int irq;
++	spinlock_t lock;
++	struct ptp_clock *ptp_clock;
++	struct ptp_clock_info caps;
++	bool src_pon;
++	bool pps_enabled;
++	u32 pps_width;
++	u64 pps_irqs;
++};
++
++static inline u32 airoha_tod_rr(struct airoha_ptp *priv, u32 reg)
++{
++	return readl(priv->base + reg);
++}
++
++static inline void airoha_tod_wr(struct airoha_ptp *priv, u32 reg, u32 val)
++{
++	writel(val, priv->base + reg);
++}
++
++static void airoha_tod_configure_source_locked(struct airoha_ptp *priv, bool pon)
++{
++	u32 ctrl = airoha_tod_rr(priv, AIROHA_TOD_CTRL);
++
++	ctrl &= ~(AIROHA_TOD_CTRL_LOAD_NEW | AIROHA_TOD_CTRL_ADJ_OFS);
++	if (pon) {
++		ctrl &= ~AIROHA_TOD_CTRL_SRC_SEL_SW;
++		airoha_tod_wr(priv, AIROHA_TOD_ADD_UNIT_INT, AIROHA_TOD_PON_ADD_INT);
++		airoha_tod_wr(priv, AIROHA_TOD_ADD_UNIT_FRAC_NUME, AIROHA_TOD_PON_ADD_NUME);
++		airoha_tod_wr(priv, AIROHA_TOD_ADD_UNIT_FRAC_DENO, AIROHA_TOD_PON_ADD_DENO);
++	} else {
++		ctrl |= AIROHA_TOD_CTRL_SRC_SEL_SW;
++		airoha_tod_wr(priv, AIROHA_TOD_ADD_UNIT_INT, AIROHA_TOD_SW_ADD_INT);
++		airoha_tod_wr(priv, AIROHA_TOD_ADD_UNIT_FRAC_NUME, AIROHA_TOD_SW_ADD_NUME);
++		airoha_tod_wr(priv, AIROHA_TOD_ADD_UNIT_FRAC_DENO, AIROHA_TOD_SW_ADD_DENO);
++	}
++	airoha_tod_wr(priv, AIROHA_TOD_CTRL, ctrl);
++	priv->src_pon = pon;
++}
++
++static int airoha_ptp_gettime64(struct ptp_clock_info *ptp,
++				struct timespec64 *ts)
++{
++	struct airoha_ptp *priv = container_of(ptp, struct airoha_ptp, caps);
++	u32 sec_h1, sec_l1, nsec, sec_h2, sec_l2;
++	unsigned long flags;
++	int tries = 0;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	do {
++		sec_h1 = airoha_tod_rr(priv, AIROHA_TOD_CUR_SEC_H16) & 0xffff;
++		sec_l1 = airoha_tod_rr(priv, AIROHA_TOD_CUR_SEC_L32);
++		nsec = airoha_tod_rr(priv, AIROHA_TOD_CUR_NSEC32);
++		sec_l2 = airoha_tod_rr(priv, AIROHA_TOD_CUR_SEC_L32);
++		sec_h2 = airoha_tod_rr(priv, AIROHA_TOD_CUR_SEC_H16) & 0xffff;
++	} while ((sec_l1 != sec_l2 || sec_h1 != sec_h2) && ++tries < 4);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	ts->tv_sec = ((u64)sec_h2 << 32) | sec_l2;
++	ts->tv_nsec = nsec;
++	return 0;
++}
++
++static int airoha_ptp_settime64(struct ptp_clock_info *ptp,
++				const struct timespec64 *ts)
++{
++	struct airoha_ptp *priv = container_of(ptp, struct airoha_ptp, caps);
++	unsigned long flags;
++	u64 sec = (u64)max_t(s64, ts->tv_sec, 0);
++	u32 ctrl;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	airoha_tod_wr(priv, AIROHA_TOD_NEW_SEC_H16, (u32)((sec >> 32) & 0xffff));
++	airoha_tod_wr(priv, AIROHA_TOD_NEW_SEC_L32, (u32)(sec & 0xffffffffU));
++	airoha_tod_wr(priv, AIROHA_TOD_NEW_NSEC32, (u32)ts->tv_nsec);
++	airoha_tod_wr(priv, AIROHA_TOD_1PPS_WD_CTRL, priv->pps_width);
++
++	ctrl = airoha_tod_rr(priv, AIROHA_TOD_CTRL);
++	ctrl &= ~AIROHA_TOD_CTRL_ADJ_OFS;
++	ctrl |= AIROHA_TOD_CTRL_LOAD_NEW;
++	airoha_tod_wr(priv, AIROHA_TOD_CTRL, ctrl);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return 0;
++}
++
++static int airoha_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
++{
++	struct airoha_ptp *priv = container_of(ptp, struct airoha_ptp, caps);
++	bool neg = delta < 0;
++	u64 abs_ns = neg ? (u64)(-delta) : (u64)delta;
++	u64 sec;
++	u32 nsec, sec_h, ctrl;
++	unsigned long flags;
++
++	if (!delta)
++		return 0;
++
++	sec = div_u64_rem(abs_ns, NSEC_PER_SEC, &nsec);
++	if (sec > 0xffffffffffffULL)
++		return -ERANGE;
++
++	sec_h = (u32)((sec >> 32) & 0xffff);
++	if (neg)
++		sec_h |= AIROHA_TOD_OFS_IS_NEG;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	airoha_tod_wr(priv, AIROHA_TOD_OFS_SEC_H16, sec_h);
++	airoha_tod_wr(priv, AIROHA_TOD_OFS_SEC_L32, (u32)(sec & 0xffffffffU));
++	airoha_tod_wr(priv, AIROHA_TOD_OFS_NSEC, nsec);
++
++	ctrl = airoha_tod_rr(priv, AIROHA_TOD_CTRL);
++	ctrl &= ~AIROHA_TOD_CTRL_LOAD_NEW;
++	ctrl |= AIROHA_TOD_CTRL_ADJ_OFS;
++	airoha_tod_wr(priv, AIROHA_TOD_CTRL, ctrl);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return 0;
++}
++
++static int airoha_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
++{
++	struct airoha_ptp *priv = container_of(ptp, struct airoha_ptp, caps);
++	s64 ppb = scaled_ppm_to_ppb(scaled_ppm);
++	u64 nume;
++	unsigned long flags;
++
++	ppb = clamp_t(s64, ppb, -AIROHA_TOD_MAX_ADJ_PPB, AIROHA_TOD_MAX_ADJ_PPB);
++	nume = (u64)((s64)AIROHA_TOD_FREQ_BASE_NUME + ppb);
++
++	spin_lock_irqsave(&priv->lock, flags);
++	airoha_tod_wr(priv, AIROHA_TOD_FREQ_ADJ_NUME, (u32)nume);
++	airoha_tod_wr(priv, AIROHA_TOD_FREQ_ADJ_DENO, AIROHA_TOD_FREQ_BASE_DENO);
++	airoha_tod_wr(priv, AIROHA_TOD_FREQ_ADJ_CTRL,
++		      AIROHA_TOD_FREQ_ADJ_RESTART | AIROHA_TOD_FREQ_ADJ_MODE);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return 0;
++}
++
++static int airoha_ptp_enable(struct ptp_clock_info *ptp,
++			     struct ptp_clock_request *rq, int on)
++{
++	struct airoha_ptp *priv = container_of(ptp, struct airoha_ptp, caps);
++	unsigned long flags;
++	u32 int_en;
++
++	if (rq->type != PTP_CLK_REQ_PPS)
++		return -EOPNOTSUPP;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	int_en = airoha_tod_rr(priv, AIROHA_TOD_INT_ENABLE);
++	if (on) {
++		airoha_tod_wr(priv, AIROHA_TOD_1PPS_WD_CTRL, priv->pps_width);
++		airoha_tod_wr(priv, AIROHA_TOD_INT_STATUS, AIROHA_TOD_INT_1PPS);
++		int_en |= AIROHA_TOD_INT_1PPS;
++	} else {
++		int_en &= ~AIROHA_TOD_INT_1PPS;
++	}
++	airoha_tod_wr(priv, AIROHA_TOD_INT_ENABLE, int_en);
++	priv->pps_enabled = !!on;
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return 0;
++}
++
++static irqreturn_t airoha_ptp_irq(int irq, void *data)
++{
++	struct airoha_ptp *priv = data;
++	u32 sts;
++
++	sts = airoha_tod_rr(priv, AIROHA_TOD_INT_STATUS);
++	if (!sts)
++		return IRQ_NONE;
++
++	airoha_tod_wr(priv, AIROHA_TOD_INT_STATUS, sts);
++
++	if (sts & AIROHA_TOD_INT_1PPS) {
++		struct ptp_clock_event ev = {
++			.type = PTP_CLOCK_PPS,
++		};
++
++		priv->pps_irqs++;
++		if (priv->ptp_clock)
++			ptp_clock_event(priv->ptp_clock, &ev);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static ssize_t source_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct airoha_ptp *priv = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", priv->src_pon ? "pon" : "sw");
++}
++
++static ssize_t source_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct airoha_ptp *priv = dev_get_drvdata(dev);
++	unsigned long flags;
++	bool pon;
++
++	if (sysfs_streq(buf, "pon"))
++		pon = true;
++	else if (sysfs_streq(buf, "sw") || sysfs_streq(buf, "ptp"))
++		pon = false;
++	else
++		return -EINVAL;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	airoha_tod_configure_source_locked(priv, pon);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return count;
++}
++static DEVICE_ATTR_RW(source);
++
++static ssize_t pps_width_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	struct airoha_ptp *priv = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", priv->pps_width);
++}
++
++static ssize_t pps_width_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct airoha_ptp *priv = dev_get_drvdata(dev);
++	unsigned long flags;
++	u32 val;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	spin_lock_irqsave(&priv->lock, flags);
++	priv->pps_width = val;
++	airoha_tod_wr(priv, AIROHA_TOD_1PPS_WD_CTRL, val);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return count;
++}
++static DEVICE_ATTR_RW(pps_width);
++
++static ssize_t slave_sync_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct airoha_ptp *priv = dev_get_drvdata(dev);
++	static const char * const names[AIROHA_TOD_NUM_SLAVES] = {
++		"gsw", "xfi_eth", "xfi_pon", "slv3",
++	};
++	int i, len = 0;
++
++	for (i = 0; i < AIROHA_TOD_NUM_SLAVES; i++) {
++		u32 v = airoha_tod_rr(priv, AIROHA_TOD_SLV_SYNC_OFS(i));
++		s32 rx = (s32)(v & 0x7fff);
++		s32 tx = (s32)((v >> 16) & 0x7fff);
++
++		if (v & BIT(15))
++			rx = -rx;
++		if (v & BIT(31))
++			tx = -tx;
++		len += sysfs_emit_at(buf, len, "slv%d(%s): rx_ofs=%d tx_ofs=%d raw=0x%08x\n",
++				     i, names[i], rx, tx, v);
++	}
++	len += sysfs_emit_at(buf, len, "pps_irqs: %llu\n", priv->pps_irqs);
++	return len;
++}
++
++static ssize_t slave_sync_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct airoha_ptp *priv = dev_get_drvdata(dev);
++	unsigned int idx;
++	int rx_ofs, tx_ofs;
++	unsigned long flags;
++	u32 val;
++
++	if (sscanf(buf, "%u %d %d", &idx, &rx_ofs, &tx_ofs) != 3)
++		return -EINVAL;
++	if (idx >= AIROHA_TOD_NUM_SLAVES ||
++	    abs(rx_ofs) > 0x7fff || abs(tx_ofs) > 0x7fff)
++		return -EINVAL;
++
++	val = ((u32)abs(rx_ofs) & 0x7fff) |
++	      (rx_ofs < 0 ? BIT(15) : 0) |
++	      (((u32)abs(tx_ofs) & 0x7fff) << 16) |
++	      (tx_ofs < 0 ? BIT(31) : 0);
++
++	spin_lock_irqsave(&priv->lock, flags);
++	airoha_tod_wr(priv, AIROHA_TOD_SLV_SYNC_OFS(idx), val);
++	spin_unlock_irqrestore(&priv->lock, flags);
++
++	return count;
++}
++static DEVICE_ATTR_RW(slave_sync);
++
++static struct attribute *airoha_ptp_attrs[] = {
++	&dev_attr_source.attr,
++	&dev_attr_pps_width.attr,
++	&dev_attr_slave_sync.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(airoha_ptp);
++
++static int airoha_ptp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct airoha_ptp *priv;
++	struct timespec64 now;
++	int ret;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->dev = dev;
++	priv->pps_width = AIROHA_TOD_DEFAULT_1PPS_WIDTH;
++	spin_lock_init(&priv->lock);
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	priv->irq = platform_get_irq_optional(pdev, 0);
++
++	/* Initialize central ToD in SW/PTP 400 MHz mode and seed from host time. */
++	airoha_tod_wr(priv, AIROHA_TOD_INT_ENABLE, 0);
++	airoha_tod_wr(priv, AIROHA_TOD_INT_STATUS,
++		      AIROHA_TOD_INT_LOAD_DONE | AIROHA_TOD_INT_1PPS |
++		      AIROHA_TOD_INT_FREQ_ADJ_DONE);
++	airoha_tod_configure_source_locked(priv, false);
++	airoha_tod_wr(priv, AIROHA_TOD_FREQ_ADJ_NUME, (u32)AIROHA_TOD_FREQ_BASE_NUME);
++	airoha_tod_wr(priv, AIROHA_TOD_FREQ_ADJ_DENO, AIROHA_TOD_FREQ_BASE_DENO);
++	airoha_tod_wr(priv, AIROHA_TOD_FREQ_ADJ_CTRL,
++		      AIROHA_TOD_FREQ_ADJ_RESTART | AIROHA_TOD_FREQ_ADJ_MODE);
++
++	ktime_get_real_ts64(&now);
++	airoha_ptp_settime64(&priv->caps, &now);
++
++	priv->caps.owner = THIS_MODULE;
++	strscpy(priv->caps.name, "airoha-an7581-tod", sizeof(priv->caps.name));
++	priv->caps.max_adj = AIROHA_TOD_MAX_ADJ_PPB;
++	priv->caps.pps = (priv->irq > 0) ? 1 : 0;
++	priv->caps.adjfine = airoha_ptp_adjfine;
++	priv->caps.adjtime = airoha_ptp_adjtime;
++	priv->caps.gettime64 = airoha_ptp_gettime64;
++	priv->caps.settime64 = airoha_ptp_settime64;
++	priv->caps.enable = airoha_ptp_enable;
++
++	platform_set_drvdata(pdev, priv);
++
++	priv->ptp_clock = ptp_clock_register(&priv->caps, dev);
++	if (IS_ERR(priv->ptp_clock))
++		return dev_err_probe(dev, PTR_ERR(priv->ptp_clock),
++				     "failed to register Airoha PTP clock\n");
++
++	if (priv->irq > 0) {
++		ret = devm_request_irq(dev, priv->irq, airoha_ptp_irq, 0,
++				       dev_name(dev), priv);
++		if (ret) {
++			ptp_clock_unregister(priv->ptp_clock);
++			return dev_err_probe(dev, ret, "failed to request ToD IRQ\n");
++		}
++	}
++
++	dev_info(dev, "Airoha 80-bit Central ToD PHC registered (ptp%d, irq=%d)\n",
++		 ptp_clock_index(priv->ptp_clock), priv->irq);
++	return 0;
++}
++
++static void airoha_ptp_remove(struct platform_device *pdev)
++{
++	struct airoha_ptp *priv = platform_get_drvdata(pdev);
++
++	airoha_tod_wr(priv, AIROHA_TOD_INT_ENABLE, 0);
++	if (priv->ptp_clock)
++		ptp_clock_unregister(priv->ptp_clock);
++}
++
++static const struct of_device_id airoha_ptp_of_match[] = {
++	{ .compatible = "airoha,an7581-tod" },
++	{ .compatible = "airoha,en7581-tod" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, airoha_ptp_of_match);
++
++static struct platform_driver airoha_ptp_driver = {
++	.driver = {
++		.name = "ptp-airoha",
++		.of_match_table = airoha_ptp_of_match,
++		.dev_groups = airoha_ptp_groups,
++	},
++	.probe = airoha_ptp_probe,
++	.remove = airoha_ptp_remove,
++};
++module_platform_driver(airoha_ptp_driver);
++
++MODULE_AUTHOR("Clean-Room AN7581 Contributors");
++MODULE_DESCRIPTION("Airoha AN7581/EN7581 IEEE 1588v2 Central ToD PHC Driver");
++MODULE_LICENSE("GPL");

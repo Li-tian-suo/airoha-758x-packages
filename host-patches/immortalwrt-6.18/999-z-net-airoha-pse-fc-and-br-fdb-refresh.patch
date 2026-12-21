@@ -1,0 +1,179 @@
+SPDX-License-Identifier: GPL-2.0-only
+Subject: [PATCH] net: airoha: enable PSE Port 7 shared pool and refresh bridge FDB on PPE stats
+
+1. Define REG_FE_PSE_FC_CFG (0x0098) and PSE_FC_P7_SHARE_DIS_MASK (BIT(23))
+   and clear BIT(23) during airoha_fe_init() so Port 7 (FE_PSE_PORT_CDM4 /
+   TDMA / NPU path) can allocate from the shared PSE buffer pool.
+2. Record resolved bridge port metadata (egress_dev_idx, source/dest MAC,
+   VLAN ID when VLAN filtering is enabled) on airoha_flow_table_entry
+   during airoha_ppe_flow_offload_replace() for init_net bridge ports, and
+   invoke lockless RCU br_fdb_refresh_offload() during
+   airoha_ppe_flow_offload_stats() when active hardware-offloaded flows
+   report idle < 5s so dynamic bridge FDB entries do not age out.
+
+---
+ drivers/net/ethernet/airoha/airoha_eth.c  |  3 ++
+ drivers/net/ethernet/airoha/airoha_eth.h  |  6 +++
+ drivers/net/ethernet/airoha/airoha_ppe.c  | 60 ++++++++++++++++++++++-
+ drivers/net/ethernet/airoha/airoha_regs.h |  3 ++
+ 4 files changed, 70 insertions(+), 2 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -626,7 +626,9 @@ static int airoha_fe_init(struct airoha_
+ 
+ 	airoha_fe_vip_setup(eth);
+ 	airoha_fe_pse_ports_init(eth);
++	/* Clear Port 7 (FE_PSE_PORT_CDM4) share-disable to unblock shared pool. */
++	airoha_fe_clear(eth, REG_FE_PSE_FC_CFG, PSE_FC_P7_SHARE_DIS_MASK);
+ 
+ 	airoha_fe_set(eth, REG_GDM_MISC_CFG,
+ 		      GDM2_RDM_ACK_WAIT_PREF_MASK |
+ 		      GDM2_CHN_VLD_MODE_MASK);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -566,6 +566,12 @@ struct airoha_flow_table_entry {
+ 	struct airoha_foe_stats64 stats;
+ 	enum airoha_flow_entry_type type;
+ 	u32 ingress_dev_idx;
++	u32 egress_dev_idx;
++	u8 br_h_source[ETH_ALEN];
++	u8 br_h_dest[ETH_ALEN];
++	u16 br_vid;
++	bool br_refresh_src;
++	bool br_refresh_dst;
+ 	unsigned long ingress_stamp;
+ 	unsigned long no_hw_since;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/if_bridge.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+@@ -1372,6 +1373,9 @@ static int airoha_ppe_flow_offload_repla
+ 	u8 dsfield = 0, l4proto = 0;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
++	u32 egress_dev_idx = 0;
++	bool br_refresh_src = false, br_refresh_dst = false;
++	u16 br_vid = 0;
+ 	u16 addr_type = 0;
+ 
+ 	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+@@ -1481,20 +1485,51 @@ static int airoha_ppe_flow_offload_repla
+ 	if (err)
+ 		return err;
+ 
+-	/* Preserve IP TTL / hop limit on L2-bridged 5T flowtable offloads. */
+-	if (offload_type != PPE_PKT_TYPE_BRIDGE && odev) {
++	if (odev) {
++		struct net *net = dev_net(odev);
++		struct net_device *br_slave = NULL;
+ 		struct net_device *idev, *in_br, *out_br;
+ 
++		if (net_eq(net, &init_net) && netif_is_bridge_master(odev))
++			br_slave = airoha_ppe_resolve_bridge_port(odev, &data);
++		egress_dev_idx = br_slave ? br_slave->ifindex : odev->ifindex;
++
+ 		rcu_read_lock();
+-		idev = dev_get_by_index_rcu(dev_net(odev),
++		idev = dev_get_by_index_rcu(net,
+ 					    meta.key->ingress_ifindex);
+ 		in_br = idev ? netdev_master_upper_dev_get_rcu(idev) : NULL;
+ 		out_br = netif_is_bridge_master(odev) ?
+ 			 odev : netdev_master_upper_dev_get_rcu(odev);
+-		if (in_br && in_br == out_br && netif_is_bridge_master(in_br) &&
++		if (in_br && !netif_is_bridge_master(in_br))
++			in_br = NULL;
++		if (out_br && !netif_is_bridge_master(out_br))
++			out_br = NULL;
++		/* Preserve IP TTL / hop limit on L2-bridged 5T flowtable offloads. */
++		if (offload_type != PPE_PKT_TYPE_BRIDGE &&
++		    in_br && in_br == out_br &&
+ 		    !ether_addr_equal(data.eth.h_source, in_br->dev_addr))
+ 			hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++		if (net_eq(net, &init_net)) {
++			if (in_br && (offload_type == PPE_PKT_TYPE_BRIDGE ||
++				      (in_br == out_br &&
++				       !ether_addr_equal(data.eth.h_source,
++							 in_br->dev_addr)))) {
++				br_refresh_src = true;
++				if (br_vlan_enabled(in_br) && data.vlan.num)
++					br_vid = data.vlan.hdr[data.vlan.num - 1].id;
++			}
++			if (out_br &&
++			    !ether_addr_equal(data.eth.h_dest, out_br->dev_addr)) {
++				br_refresh_dst = true;
++				if (!br_vid && br_vlan_enabled(out_br) &&
++				    data.vlan.num)
++					br_vid = data.vlan.hdr[data.vlan.num - 1].id;
++			}
++		}
+ 		rcu_read_unlock();
++
++		if (br_slave)
++			dev_put(br_slave);
+ 	}
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+@@ -1567,6 +1602,14 @@ static int airoha_ppe_flow_offload_repla
+ 
+ 	e->cookie = f->cookie;
+ 	e->ingress_dev_idx = meta.key->ingress_ifindex;
++	e->egress_dev_idx = egress_dev_idx;
++	e->br_vid = br_vid;
++	e->br_refresh_src = br_refresh_src;
++	e->br_refresh_dst = br_refresh_dst;
++	if (br_refresh_src)
++		ether_addr_copy(e->br_h_source, data.eth.h_source);
++	if (br_refresh_dst)
++		ether_addr_copy(e->br_h_dest, data.eth.h_dest);
+ 	e->ingress_stamp = jiffies;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+@@ -1664,6 +1707,28 @@ static int airoha_ppe_flow_offload_stats
+ 
+ 	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
+ 	f->stats.lastused = jiffies - idle * HZ;
++
++	if ((e->hash != 0xffff || e->type == FLOW_TYPE_L2) && idle < 5 &&
++	    (e->br_refresh_src || e->br_refresh_dst)) {
++		struct net_device *br_dev;
++
++		rcu_read_lock();
++		if (e->br_refresh_src) {
++			br_dev = dev_get_by_index_rcu(&init_net,
++						      e->ingress_dev_idx);
++			if (br_dev)
++				br_fdb_refresh_offload(br_dev, e->br_h_source,
++						       e->br_vid, true);
++		}
++		if (e->br_refresh_dst) {
++			br_dev = dev_get_by_index_rcu(&init_net,
++						      e->egress_dev_idx);
++			if (br_dev)
++				br_fdb_refresh_offload(br_dev, e->br_h_dest,
++						       e->br_vid, false);
++		}
++		rcu_read_unlock();
++	}
+ 
+ 	if (e->hash != 0xffff) {
+ 		struct airoha_foe_stats64 stats = {};
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -82,6 +82,9 @@
+ #define PSE_SHARE_USED_MTHD_MASK	GENMASK(31, 16)
+ #define PSE_SHARE_USED_HTHD_MASK	GENMASK(15, 0)
+ 
++#define REG_FE_PSE_FC_CFG		0x0098
++#define PSE_FC_P7_SHARE_DIS_MASK	BIT(23)
++
+ #define REG_GDM_MISC_CFG		0x0148
+ #define GDM2_RDM_ACK_WAIT_PREF_MASK	BIT(9)
+ #define GDM2_CHN_VLD_MODE_MASK		BIT(5)

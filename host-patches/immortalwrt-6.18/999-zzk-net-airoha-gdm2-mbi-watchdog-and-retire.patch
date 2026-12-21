@@ -1,0 +1,631 @@
+SPDX-License-Identifier: GPL-2.0-only
+Subject: [PATCH] net: airoha: add GDM2 PAD_EN, MBI terminate/channel retire hooks, and AN7581 PSE IQ stall watchdog
+
+Align Airoha AN7581/AN7583 GDM2 (xPON) Frame Engine handling with hardware
+recovery requirements:
+- Enable GDM_PAD_EN_MASK alongside GDM_STRIP_CRC_MASK on GDM2 when xPON RX is
+  enabled so short frames are padded cleanly before PON ingress/egress.
+- Export gdm2_mbi_quiesce(), gdm2_mbi_resume(), and gdm2_get_recovery_stats()
+  on airoha_soc_bus_export so out-of-tree xPON drivers can coordinate GDM2/CDM2
+  channel stop, MBI_RX/TX_TERMINATE bus unlock, and GDMA2_CHN_RLS channel
+  retire across MAC resets while preserving MBI auto-aging bits.
+- Add a 1-second AN7581/AN7583 GDM2 PSE Port-2 IQ stall watchdog (enabled only
+  while xPON RX is active, tunable via gdm2_iq_threshold and gdm2_iq_drop_sec):
+  when P2_IQ_PCNT >= threshold, GDM2 RX OK stops advancing, and RX overflow
+  drops climb consecutively, first attempt MBI_RX/TX_TERMINATE and escalate to
+  a bounded FE PSE soft-reset (REG_FE_RST_GLO_CFG = FE_RST_CORE_MASK) without
+  tearing down the optical link.
+
+---
+--- a/include/linux/airoha_soc_bus.h
++++ b/include/linux/airoha_soc_bus.h
+@@ -46,6 +46,16 @@
+ 
+ #define AIROHA_SOC_BUS_HAS_ACNT 1
+ #define AIROHA_ACNT_DP_ABI_VERSION 0x20261222U
++#define AIROHA_SOC_BUS_HAS_GDM2_RECOVERY 1
++
++struct airoha_gdm2_recovery_stats {
++	u32 p2_iq_pcnt;
++	u32 mbi_terminates;
++	u32 chn_retires;
++	u32 pse_soft_resets;
++	u32 iq_stall_events;
++	u8 watchdog_enabled;
++};
+ 
+ #define AIROHA_ACNT_G0_DISABLED 0x3fU
+ #define AIROHA_ACNT_G1_DISABLED 0x1fU
+@@ -186,6 +196,11 @@
+ 
+ 	/* RCU-protected QDMA hardware accounting callback. */
+ 	struct airoha_acnt_dp_ops __rcu *acnt_dp_ops;
++
++	/* GDM2/MBI bus unlock, channel retire, and PSE Port-2 IQ watchdog. */
++	int (*gdm2_mbi_quiesce)(bool retire_channels);
++	int (*gdm2_mbi_resume)(void);
++	int (*gdm2_get_recovery_stats)(struct airoha_gdm2_recovery_stats *out);
+ };
+ 
+ #if IS_ENABLED(CONFIG_AIROHA_SOC_BUS_EXPORT) || defined(AIROHA_SOC_BUS_INTERNAL)
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -89,6 +89,10 @@
+ #define GDM2_RDM_ACK_WAIT_PREF_MASK	BIT(9)
+ #define GDM2_CHN_VLD_MODE_MASK		BIT(5)
+ 
++#define REG_FE_PSE_PORT_Q_USE_STA(_n)	(0x0150 + ((_n) << 2))
++#define PSE_PORT_IQ_PCNT_MASK		GENMASK(30, 16)
++#define PSE_PORT_OQ_PCNT_MASK		GENMASK(14, 0)
++
+ #define REG_FE_CSR_IFC_CFG		CSR_IFC_BASE
+ #define FE_IFC_EN_MASK			BIT(0)
+ 
+@@ -121,6 +125,8 @@
+ #define CDM_OAM_QSEL_MASK		GENMASK(31, 27)
+ #define CDM_VIP_QSEL_MASK		GENMASK(24, 20)
+ 
++#define REG_CDM_HWF_CHN_EN(_n)		(CDM_BASE(_n) + 0x0c)
++
+ #define REG_CDM_CRSN_QSEL(_n, _m)	(CDM_BASE(_n) + 0x10 + ((_m) << 2))
+ #define CDM_CRSN_QSEL_REASON_MASK(_n)	\
+ 	GENMASK(4 + (((_n) % 4) << 3),	(((_n) % 4) << 3))
+@@ -170,11 +176,20 @@
+ #define LPBK_EN_MASK			BIT(0)
+ 
+ #define REG_GDM_CHN_RLS(_n)		(GDM_BASE(_n) + 0x20)
++#define MBI_RX_BUSY_MASK		BIT(27)
+ #define MBI_RX_AGE_SEL_MASK		GENMASK(26, 25)
++#define MBI_RX_TERMINATE_MASK		BIT(24)
++#define MBI_TX_BUSY_MASK		BIT(19)
+ #define MBI_TX_AGE_SEL_MASK		GENMASK(18, 17)
++#define MBI_TX_TERMINATE_MASK		BIT(16)
++#define GDM_CHN_RLS_CHN_MASK		GENMASK(8, 4)
++#define GDM_CHN_RLS_STAT_MASK		BIT(1)
++#define GDM_CHN_RLS_EN_MASK		BIT(0)
+ 
+ #define REG_GDM_TXCHN_EN(_n)		(GDM_BASE(_n) + 0x24)
+ #define REG_GDM_RXCHN_EN(_n)		(GDM_BASE(_n) + 0x28)
++#define REG_GDM_TX_CHN_VLD(_n)		(GDM_BASE(_n) + 0x70)
++#define REG_GDM_RX_CHN_VLD(_n)		(GDM_BASE(_n) + 0x74)
+ 
+ #define REG_FE_CPORT_CFG		(GDM1_BASE + 0x40)
+ #define FE_CPORT_PAD			BIT(26)
+@@ -793,6 +808,9 @@
+ #define REG_QUEUE_CLOSE_CFG(_n)		(0x00a0 + ((_n) & 0xfc))
+ #define TXQ_DISABLE_CHAN_QUEUE_MASK(_n, _m)	BIT((_m) + (((_n) & 0x3) << 3))
+ 
++#define REG_QDMA_CHN_VLD(_n)		(0x1280 + ((_n) & 0xfc))
++#define QDMA_CHN_VLD_MASK(_n)		(0xffU << (((_n) & 0x3) << 3))
++
+ #define REG_TXQ_DIS_CFG_BASE(_n)	((_n) ? 0x20a0 : 0x00a0)
+ #define REG_TXQ_DIS_CFG(_n, _m)		(REG_TXQ_DIS_CFG_BASE((_n)) + (_m) << 2)
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -11,12 +11,16 @@
+ #include <linux/etherdevice.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
++#include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <linux/timer.h>
++#include <linux/workqueue.h>
+ #include <net/dsa.h>
+ 
++struct airoha_gdm2_recovery_stats;
++
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+ #define AIROHA_MAX_NUM_GDM_DEVS		2
+ #define AIROHA_MAX_NUM_QDMA		2
+@@ -759,6 +763,23 @@
+ 
+ 	struct airoha_qdma qdma[AIROHA_MAX_NUM_QDMA];
+ 	struct airoha_gdm_port *ports[AIROHA_MAX_NUM_GDM_PORTS];
++
++	/* GDM2/MBI bus recovery & AN7581/AN7583 PSE Port-2 IQ stall watchdog */
++	struct mutex gdm2_rec_lock;
++	struct delayed_work gdm2_iq_work;
++	bool gdm2_quiesced;
++	bool gdm2_iq_active;
++	u32 gdm2_saved_txchn;
++	u32 gdm2_saved_rxchn;
++	u32 gdm2_saved_cdm2_hwf;
++	u32 gdm2_prev_rx_ok;
++	u32 gdm2_prev_ovdrop;
++	u32 gdm2_stall_streak;
++	unsigned long gdm2_last_pse_reset;
++	u32 gdm2_mbi_terminates;
++	u32 gdm2_chn_retires;
++	u32 gdm2_pse_soft_resets;
++	u32 gdm2_iq_stall_events;
+ };
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset);
+@@ -885,6 +906,10 @@
+ 			 u16 gem_or_llid, u8 tcont, u8 qid, bool oam,
+ 			 bool nodrop);
+ int airoha_xpon_rx_enable(struct airoha_eth *eth, bool enable);
++int airoha_gdm2_mbi_quiesce(struct airoha_eth *eth, bool retire_channels);
++int airoha_gdm2_mbi_resume(struct airoha_eth *eth);
++int airoha_gdm2_get_recovery_stats(struct airoha_eth *eth,
++				   struct airoha_gdm2_recovery_stats *out);
+ int airoha_xpon_setup_tc(struct airoha_eth *eth, struct net_device *ndev,
+ 			 int type, void *type_data);
+ int airoha_xpon_set_macaddr(struct airoha_eth *eth, const u8 *addr);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ #include <linux/airoha_soc_bus.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -3575,6 +3576,342 @@
+ 	return -ENOMEM;
+ }
+ 
++static uint gdm2_iq_threshold = 0x80;
++module_param(gdm2_iq_threshold, uint, 0644);
++MODULE_PARM_DESC(gdm2_iq_threshold,
++		 "AN7581/AN7583 PSE Port-2 IQ page threshold for GDM2 RX stall detection (default: 128, 0 = disabled)");
++
++static uint gdm2_iq_drop_sec = 5;
++module_param(gdm2_iq_drop_sec, uint, 0644);
++MODULE_PARM_DESC(gdm2_iq_drop_sec,
++		 "Consecutive seconds of GDM2 RX overflow drops while RX OK is frozen before PSE soft-reset (default: 5)");
++
++#define AIROHA_GDM2_MBI_AGE_BITS	(FIELD_PREP(MBI_RX_AGE_SEL_MASK, 3) | \
++					 FIELD_PREP(MBI_TX_AGE_SEL_MASK, 3))
++#define AIROHA_GDM2_PSE_RST_COOLDOWN	(10UL * HZ)
++
++static void airoha_gdm2_arm_mbi_aging(struct airoha_eth *eth)
++{
++	airoha_fe_rmw(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX),
++		      MBI_RX_AGE_SEL_MASK | MBI_TX_AGE_SEL_MASK,
++		      AIROHA_GDM2_MBI_AGE_BITS);
++}
++
++static int airoha_gdm2_mbi_terminate_locked(struct airoha_eth *eth)
++{
++	u32 reg = REG_GDM_CHN_RLS(AIROHA_GDM2_IDX);
++	u32 base;
++	bool busy;
++	int i, ret = 0;
++
++	/* Check TX MBI busy and force-terminate if wedged. */
++	busy = true;
++	for (i = 0; i < 10; i++) {
++		if (!(airoha_fe_rr(eth, reg) & MBI_TX_BUSY_MASK)) {
++			busy = false;
++			break;
++		}
++		udelay(2);
++	}
++	if (busy) {
++		base = (airoha_fe_rr(eth, reg) &
++			~(GDM_CHN_RLS_EN_MASK | GDM_CHN_RLS_CHN_MASK)) |
++		       AIROHA_GDM2_MBI_AGE_BITS;
++		airoha_fe_wr(eth, reg, base | MBI_TX_TERMINATE_MASK);
++		for (i = 0; i < 50; i++) {
++			if (!(airoha_fe_rr(eth, reg) & MBI_TX_BUSY_MASK))
++				break;
++			udelay(5);
++		}
++		airoha_fe_wr(eth, reg, base & ~MBI_TX_TERMINATE_MASK);
++		eth->gdm2_mbi_terminates++;
++		if (i >= 50) {
++			dev_warn_ratelimited(eth->dev,
++					     "GDM2 MBI TX terminate timed out (rls=0x%08x)\n",
++					     airoha_fe_rr(eth, reg));
++			ret = -ETIMEDOUT;
++		}
++	}
++
++	/* Check RX MBI busy and force-terminate if wedged. */
++	busy = true;
++	for (i = 0; i < 10; i++) {
++		if (!(airoha_fe_rr(eth, reg) & MBI_RX_BUSY_MASK)) {
++			busy = false;
++			break;
++		}
++		udelay(2);
++	}
++	if (busy) {
++		base = (airoha_fe_rr(eth, reg) &
++			~(GDM_CHN_RLS_EN_MASK | GDM_CHN_RLS_CHN_MASK)) |
++		       AIROHA_GDM2_MBI_AGE_BITS;
++		airoha_fe_wr(eth, reg, base | MBI_RX_TERMINATE_MASK);
++		for (i = 0; i < 50; i++) {
++			if (!(airoha_fe_rr(eth, reg) & MBI_RX_BUSY_MASK))
++				break;
++			udelay(5);
++		}
++		airoha_fe_wr(eth, reg, base & ~MBI_RX_TERMINATE_MASK);
++		eth->gdm2_mbi_terminates++;
++		if (i >= 50) {
++			dev_warn_ratelimited(eth->dev,
++					     "GDM2 MBI RX terminate timed out (rls=0x%08x)\n",
++					     airoha_fe_rr(eth, reg));
++			ret = -ETIMEDOUT;
++		}
++	}
++
++	airoha_gdm2_arm_mbi_aging(eth);
++	return ret;
++}
++
++static int airoha_gdm2_retire_one_locked(struct airoha_eth *eth, u32 ch)
++{
++	struct airoha_qdma *qdma1 = &eth->qdma[1];
++	u32 txchn, rxchn, val;
++	int tries, ok_streak = 0;
++
++	ch &= 0x1f;
++	txchn = airoha_fe_rr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX));
++	rxchn = airoha_fe_rr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX));
++
++	airoha_fe_wr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX),
++		     ch < 16 ? BIT(ch) : 0);
++	airoha_fe_wr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), BIT(ch));
++
++	val = AIROHA_GDM2_MBI_AGE_BITS |
++	      FIELD_PREP(GDM_CHN_RLS_CHN_MASK, ch) |
++	      GDM_CHN_RLS_EN_MASK;
++	airoha_fe_wr(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX), val);
++
++	for (tries = 0; tries < 10; tries++) {
++		bool done;
++
++		usleep_range(500, 750);
++		done = (airoha_fe_rr(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX)) &
++			GDM_CHN_RLS_STAT_MASK) &&
++		       !(airoha_fe_rr(eth, REG_GDM_TX_CHN_VLD(AIROHA_GDM2_IDX)) &
++			 BIT(ch)) &&
++		       !(airoha_qdma_rr(qdma1, REG_QDMA_CHN_VLD(ch)) &
++			 QDMA_CHN_VLD_MASK(ch));
++		if (done) {
++			if (++ok_streak >= 2)
++				break;
++		} else {
++			ok_streak = 0;
++		}
++	}
++
++	/* Clear retire command while preserving MBI auto-aging bits. */
++	airoha_fe_wr(eth, REG_GDM_CHN_RLS(AIROHA_GDM2_IDX),
++		     AIROHA_GDM2_MBI_AGE_BITS);
++	airoha_fe_wr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), txchn);
++	airoha_fe_wr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), rxchn);
++
++	return ok_streak >= 2 ? 0 : -ETIMEDOUT;
++}
++
++static void airoha_gdm2_retire_channels_locked(struct airoha_eth *eth)
++{
++	struct airoha_qdma *qdma1 = &eth->qdma[1];
++	u32 qdma_close[8], busy_mask, rx_vld;
++	int i, ch;
++
++	/* Temporarily open QDMA1 TX queues so stalled descriptors can drain
++	 * into the GDM2 hardware channel-retire sink.
++	 */
++	for (i = 0; i < ARRAY_SIZE(qdma_close); i++) {
++		qdma_close[i] = airoha_qdma_rr(qdma1,
++					       REG_QUEUE_CLOSE_CFG(i * 4));
++		airoha_qdma_wr(qdma1, REG_QUEUE_CLOSE_CFG(i * 4), 0);
++	}
++
++	airoha_gdm2_mbi_terminate_locked(eth);
++	usleep_range(1000, 1500);
++
++	busy_mask = airoha_fe_rr(eth, REG_GDM_TX_CHN_VLD(AIROHA_GDM2_IDX)) |
++		    airoha_fe_rr(eth, REG_GDM_RX_CHN_VLD(AIROHA_GDM2_IDX));
++	for (ch = 0; ch < 32; ch++) {
++		if (airoha_qdma_rr(qdma1, REG_QDMA_CHN_VLD(ch)) &
++		    QDMA_CHN_VLD_MASK(ch))
++			busy_mask |= BIT(ch);
++	}
++
++	for (ch = 0; ch < 32; ch++) {
++		if (!(busy_mask & BIT(ch)))
++			continue;
++		if (airoha_gdm2_retire_one_locked(eth, ch))
++			dev_warn_ratelimited(eth->dev,
++					     "GDM2 channel %d retire timed out (tx_vld=0x%08x rx_vld=0x%08x)\n",
++					     ch,
++					     airoha_fe_rr(eth, REG_GDM_TX_CHN_VLD(AIROHA_GDM2_IDX)),
++					     airoha_fe_rr(eth, REG_GDM_RX_CHN_VLD(AIROHA_GDM2_IDX)));
++	}
++
++	rx_vld = airoha_fe_rr(eth, REG_GDM_RX_CHN_VLD(AIROHA_GDM2_IDX));
++	if (rx_vld) {
++		for (ch = 0; ch < 16; ch++) {
++			if (rx_vld & BIT(ch))
++				airoha_gdm2_retire_one_locked(eth, ch);
++		}
++		rx_vld = airoha_fe_rr(eth, REG_GDM_RX_CHN_VLD(AIROHA_GDM2_IDX));
++		if (rx_vld)
++			dev_warn_ratelimited(eth->dev,
++					     "GDM2 RX channel valid non-zero after retire (0x%08x)\n",
++					     rx_vld);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(qdma_close); i++)
++		airoha_qdma_wr(qdma1, REG_QUEUE_CLOSE_CFG(i * 4),
++			       qdma_close[i]);
++
++	eth->gdm2_chn_retires++;
++}
++
++int airoha_gdm2_mbi_quiesce(struct airoha_eth *eth, bool retire_channels)
++{
++	if (!eth || eth->ports[AIROHA_GDM2_IDX - 1])
++		return 0;
++
++	mutex_lock(&eth->gdm2_rec_lock);
++	if (!eth->gdm2_quiesced) {
++		eth->gdm2_saved_txchn =
++			airoha_fe_rr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX));
++		eth->gdm2_saved_rxchn =
++			airoha_fe_rr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX));
++		eth->gdm2_saved_cdm2_hwf =
++			airoha_fe_rr(eth, REG_CDM_HWF_CHN_EN(2));
++		eth->gdm2_quiesced = true;
++	}
++
++	airoha_fe_wr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), 0);
++	airoha_fe_wr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), 0);
++	airoha_fe_wr(eth, REG_CDM_HWF_CHN_EN(2), 0);
++	udelay(5);
++
++	if (retire_channels)
++		airoha_gdm2_retire_channels_locked(eth);
++	else
++		airoha_gdm2_mbi_terminate_locked(eth);
++
++	mutex_unlock(&eth->gdm2_rec_lock);
++	return 0;
++}
++
++int airoha_gdm2_mbi_resume(struct airoha_eth *eth)
++{
++	if (!eth || eth->ports[AIROHA_GDM2_IDX - 1])
++		return 0;
++
++	mutex_lock(&eth->gdm2_rec_lock);
++	if (eth->gdm2_quiesced) {
++		u32 txchn = eth->gdm2_saved_txchn ?: 0xffffffffU;
++		u32 rxchn = eth->gdm2_saved_rxchn ?: 0xffffU;
++		u32 hwf = eth->gdm2_saved_cdm2_hwf;
++
++		airoha_fe_wr(eth, REG_CDM_HWF_CHN_EN(2), hwf);
++		airoha_fe_wr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), rxchn);
++		airoha_fe_wr(eth, REG_GDM_TXCHN_EN(AIROHA_GDM2_IDX), txchn);
++		airoha_gdm2_arm_mbi_aging(eth);
++		eth->gdm2_quiesced = false;
++	}
++	mutex_unlock(&eth->gdm2_rec_lock);
++	return 0;
++}
++
++int airoha_gdm2_get_recovery_stats(struct airoha_eth *eth,
++				   struct airoha_gdm2_recovery_stats *out)
++{
++	if (!eth || !out)
++		return -EINVAL;
++
++	memset(out, 0, sizeof(*out));
++	mutex_lock(&eth->gdm2_rec_lock);
++	out->p2_iq_pcnt = airoha_fe_get(eth,
++					REG_FE_PSE_PORT_Q_USE_STA(AIROHA_GDM2_IDX),
++					PSE_PORT_IQ_PCNT_MASK);
++	out->mbi_terminates = eth->gdm2_mbi_terminates;
++	out->chn_retires = eth->gdm2_chn_retires;
++	out->pse_soft_resets = eth->gdm2_pse_soft_resets;
++	out->iq_stall_events = eth->gdm2_iq_stall_events;
++	out->watchdog_enabled = (READ_ONCE(eth->gdm2_iq_active) &&
++				 READ_ONCE(gdm2_iq_threshold) > 0) ? 1 : 0;
++	mutex_unlock(&eth->gdm2_rec_lock);
++	return 0;
++}
++
++static void airoha_gdm2_iq_watchdog_work(struct work_struct *work)
++{
++	struct airoha_eth *eth = container_of(to_delayed_work(work),
++					      struct airoha_eth, gdm2_iq_work);
++	u32 thr = READ_ONCE(gdm2_iq_threshold);
++	u32 drop_sec = READ_ONCE(gdm2_iq_drop_sec);
++	u32 p2_iq, rx_ok, ovdrop;
++
++	if (!READ_ONCE(eth->gdm2_iq_active))
++		return;
++
++	if (!thr || READ_ONCE(eth->gdm2_quiesced)) {
++		eth->gdm2_stall_streak = 0;
++		goto rearm;
++	}
++
++	p2_iq = airoha_fe_get(eth, REG_FE_PSE_PORT_Q_USE_STA(AIROHA_GDM2_IDX),
++			      PSE_PORT_IQ_PCNT_MASK);
++	rx_ok = airoha_fe_rr(eth, REG_FE_GDM_RX_OK_PKT_CNT_L(AIROHA_GDM2_IDX));
++	ovdrop = airoha_fe_rr(eth,
++			      REG_FE_GDM_RX_OVERFLOW_DROP_CNT(AIROHA_GDM2_IDX));
++
++	if (p2_iq < thr || rx_ok != eth->gdm2_prev_rx_ok) {
++		eth->gdm2_stall_streak = 0;
++		eth->gdm2_prev_rx_ok = rx_ok;
++		eth->gdm2_prev_ovdrop = ovdrop;
++		goto rearm;
++	}
++
++	if ((s32)(ovdrop - eth->gdm2_prev_ovdrop) > 0)
++		eth->gdm2_stall_streak++;
++	else
++		eth->gdm2_stall_streak = 0;
++	eth->gdm2_prev_ovdrop = ovdrop;
++
++	if (eth->gdm2_stall_streak > drop_sec &&
++	    (!eth->gdm2_last_pse_reset ||
++	     time_after_eq(jiffies,
++			   eth->gdm2_last_pse_reset + AIROHA_GDM2_PSE_RST_COOLDOWN))) {
++		mutex_lock(&eth->gdm2_rec_lock);
++		if (READ_ONCE(eth->gdm2_iq_active) && !eth->gdm2_quiesced) {
++			eth->gdm2_stall_streak = 0;
++			eth->gdm2_iq_stall_events++;
++			dev_warn(eth->dev,
++				 "GDM2 PSE IQ stall (p2_iq=%u thr=%u rx_ok=%u ovdrop=%u); attempting MBI unlock\n",
++				 p2_iq, thr, rx_ok, ovdrop);
++			airoha_gdm2_mbi_terminate_locked(eth);
++			usleep_range(1000, 1500);
++			p2_iq = airoha_fe_get(eth,
++					      REG_FE_PSE_PORT_Q_USE_STA(AIROHA_GDM2_IDX),
++					      PSE_PORT_IQ_PCNT_MASK);
++			if (p2_iq >= thr) {
++				dev_warn(eth->dev,
++					 "GDM2 PSE IQ still wedged (p2_iq=%u); pulsing FE PSE soft-reset\n",
++					 p2_iq);
++				airoha_fe_wr(eth, REG_FE_RST_GLO_CFG,
++					     FE_RST_CORE_MASK);
++				usleep_range(1000, 1500);
++				airoha_gdm2_arm_mbi_aging(eth);
++				eth->gdm2_pse_soft_resets++;
++				eth->gdm2_last_pse_reset = jiffies;
++			}
++		}
++		mutex_unlock(&eth->gdm2_rec_lock);
++	}
++
++rearm:
++	if (READ_ONCE(eth->gdm2_iq_active))
++		schedule_delayed_work(&eth->gdm2_iq_work, HZ);
++}
++
+ int airoha_xpon_rx_enable(struct airoha_eth *eth, bool enable)
+ {
+ 	if (!eth || eth->ports[AIROHA_GDM2_IDX - 1])
+@@ -3589,7 +3926,8 @@
+ 			     0xffffffff);
+ 		airoha_fe_wr(eth, REG_GDM_RXCHN_EN(AIROHA_GDM2_IDX), 0xffff);
+ 		airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
+-			      GDM_STRIP_CRC_MASK);
++			      GDM_PAD_EN_MASK | GDM_STRIP_CRC_MASK);
++		airoha_gdm2_arm_mbi_aging(eth);
+ 		airoha_fe_clear(eth, REG_GDM_INGRESS_CFG(AIROHA_GDM2_IDX),
+ 				GDM_STAG_EN_MASK);
+ 		airoha_fe_clear(eth, REG_GDM_LPBK_CFG(AIROHA_GDM2_IDX),
+@@ -3621,7 +3959,21 @@
+ 			      FIELD_PREP(WAN_MTU0_MASK, frame_len));
+ 		airoha_fe_rmw(eth, REG_WAN_MTU0, WAN_MTU1_MASK,
+ 			      FIELD_PREP(WAN_MTU1_MASK, frame_len));
++
++		if (airoha_is_7581(eth) || airoha_is_7583(eth)) {
++			eth->gdm2_prev_rx_ok =
++				airoha_fe_rr(eth,
++					     REG_FE_GDM_RX_OK_PKT_CNT_L(AIROHA_GDM2_IDX));
++			eth->gdm2_prev_ovdrop =
++				airoha_fe_rr(eth,
++					     REG_FE_GDM_RX_OVERFLOW_DROP_CNT(AIROHA_GDM2_IDX));
++			eth->gdm2_stall_streak = 0;
++			WRITE_ONCE(eth->gdm2_iq_active, true);
++			schedule_delayed_work(&eth->gdm2_iq_work, HZ);
++		}
+ 	} else {
++		WRITE_ONCE(eth->gdm2_iq_active, false);
++		cancel_delayed_work_sync(&eth->gdm2_iq_work);
+ 		airoha_fe_clear(eth, REG_FE_VIP_PORT_EN, BIT(AIROHA_GDM2_IDX));
+ 		airoha_fe_clear(eth, REG_FE_IFC_PORT_EN, BIT(AIROHA_GDM2_IDX));
+ 		airoha_set_gdm_port_fwd_cfg(eth,
+@@ -5179,6 +5531,9 @@
+ 	strscpy(eth->napi_dev->name, "qdma_eth", sizeof(eth->napi_dev->name));
+ 	platform_set_drvdata(pdev, eth);
+ 
++	mutex_init(&eth->gdm2_rec_lock);
++	INIT_DELAYED_WORK(&eth->gdm2_iq_work, airoha_gdm2_iq_watchdog_work);
++
+ 	err = airoha_hw_init(pdev, eth);
+ 	if (err)
+ 		goto error_netdev_free;
+@@ -5211,6 +5566,8 @@
+ 	err = airoha_register_gdm_devices(eth);
+ 	if (err) {
+ 		airoha_soc_bus_unregister(eth);
++	WRITE_ONCE(eth->gdm2_iq_active, false);
++	cancel_delayed_work_sync(&eth->gdm2_iq_work);
+ 		goto error_napi_stop;
+ 	}
+ 
+@@ -5259,6 +5616,8 @@
+ 	int i;
+ 
+ 	airoha_soc_bus_unregister(eth);
++	WRITE_ONCE(eth->gdm2_iq_active, false);
++	cancel_delayed_work_sync(&eth->gdm2_iq_work);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
+ 		airoha_qdma_stop_napi(&eth->qdma[i]);
+--- a/drivers/net/ethernet/airoha/airoha_soc_bus.c
++++ b/drivers/net/ethernet/airoha/airoha_soc_bus.c
+@@ -143,6 +143,37 @@
+ 	return airoha_ppe_evict_xpon_tcont(eth, tcont_channel, evicted);
+ }
+ 
++static int airoha_soc_bus_gdm2_mbi_quiesce(bool retire_channels)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	return airoha_gdm2_mbi_quiesce(eth, retire_channels);
++}
++
++static int airoha_soc_bus_gdm2_mbi_resume(void)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	return airoha_gdm2_mbi_resume(eth);
++}
++
++static int
++airoha_soc_bus_gdm2_get_recovery_stats(struct airoha_gdm2_recovery_stats *out)
++{
++	struct airoha_eth *eth = READ_ONCE(airoha_soc_bus_eth);
++
++	if (!eth)
++		return -ENODEV;
++
++	return airoha_gdm2_get_recovery_stats(eth, out);
++}
++
+ void airoha_soc_bus_rx_notify(struct sk_buff *skb, u32 meta0, u32 meta1)
+ {
+ 	struct airoha_soc_bus_rx *rx;
+@@ -249,6 +280,10 @@
+ 	airoha_soc_bus.ppe_setup_tc = airoha_soc_bus_ppe_setup_tc;
+ 	airoha_soc_bus.set_xpon_mac_addr = airoha_soc_bus_set_xpon_mac_addr;
+ 	airoha_soc_bus.ppe_evict_tcont = airoha_soc_bus_ppe_evict_tcont;
++	airoha_soc_bus.gdm2_mbi_quiesce = airoha_soc_bus_gdm2_mbi_quiesce;
++	airoha_soc_bus.gdm2_mbi_resume = airoha_soc_bus_gdm2_mbi_resume;
++	airoha_soc_bus.gdm2_get_recovery_stats =
++		airoha_soc_bus_gdm2_get_recovery_stats;
+ 
+ 	WRITE_ONCE(airoha_soc_bus_eth, eth);
+ 	refcount_set(&airoha_soc_bus_refs, 1);
+@@ -303,6 +338,9 @@
+ 	airoha_soc_bus.ppe_setup_tc = NULL;
+ 	airoha_soc_bus.set_xpon_mac_addr = NULL;
+ 	airoha_soc_bus.ppe_evict_tcont = NULL;
++	airoha_soc_bus.gdm2_mbi_quiesce = NULL;
++	airoha_soc_bus.gdm2_mbi_resume = NULL;
++	airoha_soc_bus.gdm2_get_recovery_stats = NULL;
+ 	WRITE_ONCE(airoha_soc_bus_eth, NULL);
+ 	mutex_unlock(&airoha_soc_bus_lock);
+ }
