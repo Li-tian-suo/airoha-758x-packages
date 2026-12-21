@@ -17,7 +17,7 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  #define   AIROHA_PCS_PMA_BISTCTL_PAT_SEL	GENMASK(4, 0)
  /*        AIROHA_PCS_PMA_BISTCTL_PAT_SEL_ALL_0	FIELD_PREP_CONST(AIROHA_PCS_PMA_BISTCTL_PAT_SEL, 0x0) */
  #define   AIROHA_PCS_PMA_BISTCTL_PAT_SEL_PRBS7	FIELD_PREP_CONST(AIROHA_PCS_PMA_BISTCTL_PAT_SEL, 0x1)
-@@ -1312,13 +1315,25 @@
+@@ -1312,13 +1315,27 @@
  #define AIROHA_PCS_PMA_BISTCTL_POLLUTION	0x220
  #define   AIROHA_PCS_PMA_BIST_TX_DATA_POLLUTION_LATCH BIT(16)
  #define AIROHA_PCS_PMA_BISTCTL_PRBS_INITIAL_SEED 0x224
@@ -38,12 +38,39 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  #define AIROHA_PCS_PMA_RX_TORGS_DEBUG_5		0x248
  #define   AIROHA_PCS_PMA_VEO_RDY		BIT(24)
  #define   AIROHA_PCS_PMA_HEO_RDY		BIT(16)
++#define AIROHA_PCS_PMA_RX_TORGS_DEBUG_6		0x24c
++#define   AIROHA_PCS_PMA_RO_CNTLEN		GENMASK(19, 0)
 +#define AIROHA_PCS_PMA_RX_TORGS_DEBUG_7		0x250
 +#define   AIROHA_PCS_PMA_EYECNT			GENMASK(19, 0)
  #define AIROHA_PCS_PMA_RX_TORGS_DEBUG_9		0x258
  #define   AIROHA_PCS_PMA_EO_Y_DONE		BIT(24)
  #define   AIROHA_PCS_PMA_EO_X_DONE		BIT(16)
-@@ -1664,6 +1679,7 @@
+@@ -1337,6 +1354,9 @@
+ #define AIROHA_PCS_PMA_RX_FORCE_MODE_0		0x294
+ #define   AIROHA_PCS_PMA_FORCE_DA_XPON_CDR_LPF_RSTB BIT(24)
+ #define   AIROHA_PCS_PMA_FORCE_DA_XPON_RX_FE_GAIN_CTRL GENMASK(1, 0)
++#define AIROHA_PCS_PMA_RX_FORCE_MODE_2		0x29c
++#define   AIROHA_PCS_PMA_FORCE_DA_XPON_CDR_PR_PIEYE GENMASK(30, 24)
++#define   AIROHA_PCS_PMA_FORCE_DA_XPON_RX_DAC_EYE GENMASK(14, 8)
+ #define AIROHA_PCS_PMA_RX_DISB_MODE_0		0x300
+ #define   AIROHA_PCS_PMA_DISB_DA_XPON_CDR_LPF_RSTB BIT(24)
+ #define   AIROHA_PCS_PMA_DISB_DA_XPON_RX_FE_GAIN_CTRL BIT(0)
+@@ -1355,12 +1375,14 @@
+ #define   AIROHA_PCS_PMA_FORCE_RX_OR_PICAL_EN	BIT(8)
+ #define   AIROHA_PCS_PMA_FORCE_EYECNT_RDY	BIT(0)
+ #define AIROHA_PCS_PMA_RX_DISB_MODE_3		0x31c
++#define   AIROHA_PCS_PMA_DISB_RX_DAC_EYE	BIT(8)
+ #define   AIROHA_PCS_PMA_DISB_RQ_PI_CAL_RDY	BIT(0)
+ #define AIROHA_PCS_PMA_RX_DISB_MODE_4		0x320
+ #define   AIROHA_PCS_PMA_DISB_BLWC_OFFSET	BIT(24)
+ #define AIROHA_PCS_PMA_RX_DISB_MODE_5		0x324
+ #define   AIROHA_PCS_PMA_DISB_RX_OR_PICAL_EN	BIT(24)
+ #define   AIROHA_PCS_PMA_DISB_EYECNT_RDY	BIT(16)
++#define   AIROHA_PCS_PMA_DISB_EYECNT		BIT(8)
+ #define AIROHA_PCS_PMA_RX_FORCE_MODE_7		0x328
+ #define   AIROHA_PCS_PMA_FORCE_PDOS_RX_RST_B	BIT(16)
+ #define   AIROHA_PCS_PMA_FORCE_RX_AND_PICAL_RSTB BIT(8)
+@@ -1664,6 +1686,7 @@
  	struct reset_control_bulk_data rsts[AIROHA_PCS_MAX_NUM_RSTS];
  
  	struct phy *phy;
@@ -51,7 +78,7 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  
  	bool manual_rx_calib;
  };
-@@ -1700,6 +1716,9 @@
+@@ -1700,6 +1723,9 @@
  	u8 rxlock_backoff_cnt;
  	unsigned long rxlock_last_reset;
  
@@ -61,7 +88,7 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  	struct phylink_pcs pcs;
  };
  
-@@ -1736,6 +1755,8 @@
+@@ -1736,6 +1762,8 @@
  
  int an7581_pcs_phya_link_up(struct airoha_pcs_priv *priv, int index);
  int an7581_pcs_rxlock_workaround(struct airoha_pcs_priv *priv, int index);
@@ -70,7 +97,7 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  #else
  static inline int an7581_pcs_alloc_regmap_fields(struct airoha_pcs_priv *priv)
  {
-@@ -1770,6 +1791,14 @@
+@@ -1770,6 +1798,14 @@
  {
  	return 0;
  }
@@ -117,7 +144,7 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  
 --- a/drivers/net/pcs/airoha/pcs-an7581.c
 +++ b/drivers/net/pcs/airoha/pcs-an7581.c
-@@ -3,12 +3,15 @@
+@@ -3,12 +3,17 @@
   * Copyright (c) 2024 AIROHA Inc
   * Author: Christian Marangi <ansuelsmth@gmail.com>
   */
@@ -125,15 +152,17 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
  #include <linux/delay.h>
  #include <linux/jiffies.h>
  #include <linux/math.h>
++#include <linux/mm.h>
  #include <linux/phy/phy.h>
  #include <linux/phylink.h>
  #include <linux/regmap.h>
++#include <linux/sched.h>
 +#include <linux/seq_file.h>
 +#include <linux/uaccess.h>
  
  #include "pcs-airoha.h"
  
-@@ -2322,3 +2325,795 @@
+@@ -2322,3 +2327,1152 @@
  	port->rxlock_last_reset = 0;
  	return 0;
  }
@@ -141,6 +170,7 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +#ifdef CONFIG_DEBUG_FS
 +
 +struct an7581_eo_result {
++	u32 pical;
 +	u32 ro_heo;
 +	u32 ro_veo;
 +	u32 eye_el;
@@ -153,9 +183,24 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +	s32 dac_e1;
 +	s32 dac_eye;
 +	s32 feos;
++	u32 dbg4;
++	u32 dbg5;
++	u32 dbg9;
 +	bool heo_rdy;
 +	bool veo_rdy;
 +	bool timed_out;
++};
++
++struct an7581_eye_saved_regs {
++	u32 idx0, idx1, idx2, idx3;
++	u32 eo0, eo1;
++	u32 cnt0, cnt1, cnt2;
++	u32 eq0, eq1, eq2;
++	u32 pical, rst0;
++	u32 seq_dm0, seq_fm0;
++	u32 fm2, fm3, fm6, fm7, fm8, fm9;
++	u32 dm2, dm3, dm5, dm6, dm7, dm8;
++	u32 pwdb0, pxp_rate, pxp_fll, pxp_pwdb;
 +};
 +
 +static s32 an7581_pcs_sign_extend_7b(u32 v)
@@ -172,9 +217,148 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +{
 +	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
 +			  AIROHA_PCS_PMA_RO_TOGGLE);
-+	udelay(20);
++	udelay(2);
 +	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DEBUG_0,
 +			AIROHA_PCS_PMA_RO_TOGGLE);
++	udelay(2);
++}
++
++static void an7581_pcs_eye_save_regs(struct regmap *pcs_pma,
++				     struct an7581_eye_saved_regs *s)
++{
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0, &s->idx0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1, &s->idx1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2, &s->idx2);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3, &s->idx3);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0, &s->eo0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1, &s->eo1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, &s->cnt0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1, &s->cnt1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, &s->cnt2);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_0, &s->eq0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_1, &s->eq1);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_2, &s->eq2);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_PI_CAL, &s->pical);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_RESET_0, &s->rst0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_CTRL_SEQUENCE_DISB_CTRL_0, &s->seq_dm0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_CTRL_SEQUENCE_FORCE_CTRL_0, &s->seq_fm0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_2, &s->fm2);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_3, &s->fm3);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_6, &s->fm6);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_7, &s->fm7);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, &s->fm8);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9, &s->fm9);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2, &s->dm2);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_3, &s->dm3);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_5, &s->dm5);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_6, &s->dm6);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, &s->dm7);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8, &s->dm8);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_SS_DA_XPON_PWDB_0, &s->pwdb0);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL, &s->pxp_rate);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR, &s->pxp_fll);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, &s->pxp_pwdb);
++}
++
++static void an7581_pcs_eye_restore_regs(struct regmap *pcs_pma,
++					const struct an7581_eye_saved_regs *s)
++{
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9, s->fm9);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8, s->dm8);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, s->fm8);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, s->dm7);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_7, s->fm7);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_6, s->dm6);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_6, s->fm6);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_5, s->dm5);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_3, s->fm3);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_3, s->dm3);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_2, s->fm2);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2, s->dm2);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_CTRL_SEQUENCE_FORCE_CTRL_0, s->seq_fm0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_CTRL_SEQUENCE_DISB_CTRL_0, s->seq_dm0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_RESET_0, s->rst0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_PI_CAL, s->pical);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_0, s->eq0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_1, s->eq1);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_2, s->eq2);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0, s->idx0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1, s->idx1);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2, s->idx2);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3, s->idx3);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0, s->eo0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1, s->eo1);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, s->cnt0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1, s->cnt1);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, s->cnt2);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL, s->pxp_rate);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR, s->pxp_fll);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_SS_DA_XPON_PWDB_0, s->pwdb0);
++	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, s->pxp_pwdb);
++}
++
++/*
++ * Run auxiliary eye-PI phase calibration (non-destructive: touches only the
++ * eye-monitor phase interpolator, never the data CDR) and return pical_data_out.
++ */
++static u32 an7581_pcs_eye_pical(struct regmap *pcs_pma)
++{
++	u32 val = 0;
++
++	/* Hand pieye control from PXP override to PMA digital PI-cal. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL,
++			  AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
++			  AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2,
++			AIROHA_PCS_PMA_DISB_DA_XPON_CDR_PR_PIEYE);
++
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_0,
++			   AIROHA_PCS_PMA_EQ_EN_DELAY,
++			   FIELD_PREP(AIROHA_PCS_PMA_EQ_EN_DELAY, 0x80));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_PI_CAL,
++			   AIROHA_PCS_PMA_KPGAIN,
++			   FIELD_PREP(AIROHA_PCS_PMA_KPGAIN, 0x1));
++
++	/* Hold PI-cal resets and disable triggers. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_RESET_0,
++			  AIROHA_PCS_PMA_EQ_PI_CAL_RST_B);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_6,
++			  AIROHA_PCS_PMA_DISB_RX_AND_PICAL_RSTB |
++			  AIROHA_PCS_PMA_DISB_REF_AND_PICAL_RSTB);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_7,
++			  AIROHA_PCS_PMA_FORCE_RX_AND_PICAL_RSTB |
++			  AIROHA_PCS_PMA_FORCE_REF_AND_PICAL_RSTB);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_5,
++			  AIROHA_PCS_PMA_DISB_RX_OR_PICAL_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_6,
++			  AIROHA_PCS_PMA_FORCE_RX_OR_PICAL_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_CTRL_SEQUENCE_DISB_CTRL_0,
++			  AIROHA_PCS_PMA_DISB_RX_PICAL_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_CTRL_SEQUENCE_FORCE_CTRL_0,
++			  AIROHA_PCS_PMA_FORCE_RX_PICAL_EN);
++
++	/* Release PI-cal resets and calibrate for 1 ms. */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_RESET_0,
++			AIROHA_PCS_PMA_EQ_PI_CAL_RST_B);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_7,
++			AIROHA_PCS_PMA_FORCE_RX_AND_PICAL_RSTB |
++			AIROHA_PCS_PMA_FORCE_REF_AND_PICAL_RSTB);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_6,
++			AIROHA_PCS_PMA_FORCE_RX_OR_PICAL_EN);
++
++	usleep_range(1000, 1500);
++
++	/* Stop PI-cal and assert eq_pi_cal_rdy for eye_top. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_6,
++			  AIROHA_PCS_PMA_FORCE_RX_OR_PICAL_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_3,
++			  AIROHA_PCS_PMA_DISB_RQ_PI_CAL_RDY);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_3,
++			AIROHA_PCS_PMA_FORCE_EQ_PI_CAL_RDY);
++
++	an7581_pcs_ro_latch(pcs_pma);
++	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_2, &val);
++	return FIELD_GET(AIROHA_PCS_PMA_PI_CAL_DATA_OUT, val);
 +}
 +
 +static int an7581_pcs_run_eo_scan(struct airoha_pcs_port *port,
@@ -182,36 +366,75 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +{
 +	struct airoha_pcs_priv *priv = port->priv;
 +	struct regmap *pcs_pma = priv->pcs_pma[port->index];
-+	u32 saved_idx0, saved_idx3, saved_eo0, saved_eo1, saved_cnt0, saved_cnt2;
-+	u32 saved_fm9, saved_dm8, saved_pwdb, val;
-+	int ret;
++	struct an7581_eye_saved_regs saved;
++	u32 eye_mask, x_min, x_max, eyedur, val;
++	int tries;
 +
 +	if (!pcs_pma)
 +		return -ENODEV;
 +
 +	memset(res, 0, sizeof(*res));
++	if (port->interface == PHY_INTERFACE_MODE_NA) {
++		res->timed_out = true;
++		return 0;
++	}
++	an7581_pcs_eye_save_regs(pcs_pma, &saved);
 +
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0, &saved_idx0);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3, &saved_idx3);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0, &saved_eo0);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1, &saved_eo1);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, &saved_cnt0);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, &saved_cnt2);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9, &saved_fm9);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8, &saved_dm8);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, &saved_pwdb);
++	switch (port->interface) {
++	case PHY_INTERFACE_MODE_2500BASEX:
++		eye_mask = 0xff;
++		x_min = 0x140;
++		x_max = 0x2c0;
++		eyedur = 0x898;
++		break;
++	case PHY_INTERFACE_MODE_SGMII:
++	case PHY_INTERFACE_MODE_1000BASEX:
++		eye_mask = 0x22;
++		x_min = 0x0;
++		x_max = 0x400;
++		eyedur = 0x44c;
++		break;
++	default: /* 10G USXGMII / 10GBASE-R */
++		eye_mask = 0xff;
++		x_min = 0x1c0;
++		x_max = 0x240;
++		eyedur = 0x44c;
++		break;
++	}
 +
-+	/* Power up the eye-monitor phase interpolator while scanning. */
++	/* Power up the auxiliary eye-monitor phase interpolator. */
 +	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB,
 +			AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE_PWDB |
 +			AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE_PWDB);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SS_DA_XPON_PWDB_0,
++			AIROHA_PCS_PMA_XPON_CDR_PR_PIEYE_PWDB);
 +
++	/* Release PXP overrides so eye_top drives both pieye (X) and dac_eye (Y). */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL,
++			  AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
++			  AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR,
++			  AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
++			  AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE);
++
++	/* Configure eye_top sweep window and thresholds. */
 +	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0,
 +			   AIROHA_PCS_PMA_X_MAX | AIROHA_PCS_PMA_X_MIN,
-+			   FIELD_PREP(AIROHA_PCS_PMA_X_MAX, 0x240) |
-+			   FIELD_PREP(AIROHA_PCS_PMA_X_MIN, 0x1c0));
-+	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
-+			AIROHA_PCS_PMA_EYE_NEXTPTS);
++			   FIELD_PREP(AIROHA_PCS_PMA_X_MAX, x_max) |
++			   FIELD_PREP(AIROHA_PCS_PMA_X_MIN, x_min));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_1,
++			   AIROHA_PCS_PMA_INDEX_MODE | AIROHA_PCS_PMA_Y_MAX |
++			   AIROHA_PCS_PMA_Y_MIN,
++			   FIELD_PREP(AIROHA_PCS_PMA_Y_MAX, 0x3f) |
++			   FIELD_PREP(AIROHA_PCS_PMA_Y_MIN, 0x40));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2,
++			   AIROHA_PCS_PMA_EYEDUR,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYEDUR, eyedur));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3,
++			   AIROHA_PCS_PMA_EYE_NEXTPTS |
++			   AIROHA_PCS_PMA_EYE_NEXTPTS_TOGGLE |
++			   AIROHA_PCS_PMA_EYE_NEXTPTS_SEL,
++			   AIROHA_PCS_PMA_EYE_NEXTPTS);
 +	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0,
 +			   AIROHA_PCS_PMA_EYECNT_VTH | AIROHA_PCS_PMA_EYECNT_HTH,
 +			   FIELD_PREP(AIROHA_PCS_PMA_EYECNT_VTH, 0x4) |
@@ -221,41 +444,82 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +			   FIELD_PREP(AIROHA_PCS_PMA_EO_VTH, 0x4) |
 +			   FIELD_PREP(AIROHA_PCS_PMA_EO_HTH, 0x4));
 +	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
-+			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTLEN,
-+			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
-+			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0xd0));
++			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTFOREVER |
++			   AIROHA_PCS_PMA_CNTLEN,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, eye_mask) |
++			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0x0a));
 +	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
 +			   AIROHA_PCS_PMA_DATA_SHIFT | AIROHA_PCS_PMA_EYECNT_FAST,
 +			   AIROHA_PCS_PMA_EYECNT_FAST);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_1,
++			  AIROHA_PCS_PMA_B_ZERO_SEL | AIROHA_PCS_PMA_HEO_EMPHASIS |
++			  AIROHA_PCS_PMA_A_MGAIN | AIROHA_PCS_PMA_A_LGAIN);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PHY_EQ_CTRL_2,
++			   AIROHA_PCS_PMA_A_SEL,
++			   FIELD_PREP(AIROHA_PCS_PMA_A_SEL, 0x1));
 +
-+	/* Trigger an EO scan pulse via force mode. */
++	/* Put eye_top internal muxes in normal hardware mode (disb = 1). */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2,
++			AIROHA_PCS_PMA_DISB_DA_XPON_CDR_PR_PIEYE |
++			AIROHA_PCS_PMA_DISB_DA_XPON_RX_DAC_EYE);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_3,
++			AIROHA_PCS_PMA_DISB_RX_DAC_EYE);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_5,
++			AIROHA_PCS_PMA_DISB_EYECNT |
++			AIROHA_PCS_PMA_DISB_EYECNT_RDY);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
++			AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++			   AIROHA_PCS_PMA_FORCE_EYEDUR_INIT_B |
++			   AIROHA_PCS_PMA_FORCE_EYEDUR_EN |
++			   AIROHA_PCS_PMA_DISB_EYEDUR_INIT_B |
++			   AIROHA_PCS_PMA_DISB_EYEDUR_EN,
++			   AIROHA_PCS_PMA_DISB_EYEDUR_INIT_B |
++			   AIROHA_PCS_PMA_DISB_EYEDUR_EN);
++
++	/* Calibrate eye-monitor PI and assert eq_pi_cal_rdy. */
++	res->pical = an7581_pcs_eye_pical(pcs_pma);
++
++	/*
++	 * Reset and enable eye_top via force mode.
++	 * FORCE_EYE_RESET_PLU_O is active-high: pulse 1 -> 0 before setting
++	 * FORCE_EYE_TOP_EN = 1.
++	 */
 +	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
 +			  AIROHA_PCS_PMA_DISB_EYE_TOP_EN |
 +			  AIROHA_PCS_PMA_DISB_EYE_RESET_PLU_O);
 +	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
-+			  AIROHA_PCS_PMA_FORCE_EYE_TOP_EN |
-+			  AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
-+	udelay(50);
++			  AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
 +	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
-+			AIROHA_PCS_PMA_FORCE_EYE_TOP_EN |
 +			AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	udelay(20);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			  AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	udelay(20);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			AIROHA_PCS_PMA_FORCE_EYE_TOP_EN);
 +
-+	ret = regmap_read_poll_timeout(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_9,
-+				       val,
-+				       (val & (AIROHA_PCS_PMA_EO_X_DONE |
-+					       AIROHA_PCS_PMA_EO_Y_DONE)) ==
-+				       (AIROHA_PCS_PMA_EO_X_DONE |
-+					AIROHA_PCS_PMA_EO_Y_DONE),
-+				       500, 100000);
-+	res->timed_out = (ret != 0);
-+
-+	an7581_pcs_ro_latch(pcs_pma);
++	/* Poll RX_TORGS_DEBUG_9 using RO_TOGGLE to latch fresh hardware status. */
++	res->timed_out = true;
++	for (tries = 0; tries < 150; tries++) {
++		usleep_range(1000, 1500);
++		an7581_pcs_ro_latch(pcs_pma);
++		regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_9, &val);
++		res->dbg9 = val;
++		if ((val & (AIROHA_PCS_PMA_EO_X_DONE | AIROHA_PCS_PMA_EO_Y_DONE)) ==
++		    (AIROHA_PCS_PMA_EO_X_DONE | AIROHA_PCS_PMA_EO_Y_DONE)) {
++			res->timed_out = false;
++			break;
++		}
++	}
 +
 +	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_4, &val);
++	res->dbg4 = val;
 +	res->ro_heo = FIELD_GET(AIROHA_PCS_PMA_RO_HEO, val);
 +	res->ro_veo = FIELD_GET(AIROHA_PCS_PMA_RO_VEO, val);
 +
 +	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_5, &val);
++	res->dbg5 = val;
 +	res->heo_rdy = !!(val & AIROHA_PCS_PMA_HEO_RDY);
 +	res->veo_rdy = !!(val & AIROHA_PCS_PMA_VEO_RDY);
 +
@@ -277,16 +541,13 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +	res->dac_e1 = an7581_pcs_sign_extend_7b(FIELD_GET(AIROHA_PCS_PMA_RX_DAC_E1, val));
 +	res->feos = an7581_pcs_sign_extend_6b(FIELD_GET(AIROHA_PCS_PMA_RX_FEOS_OUT, val));
 +
-+	/* Restore PMA eye engine state. */
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9, saved_fm9);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8, saved_dm8);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_0, saved_idx0);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_3, saved_idx3);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_0, saved_eo0);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEOPENING_CTRL_1, saved_eo1);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, saved_cnt0);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, saved_cnt2);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, saved_pwdb);
++	/* Cleanly stop eye_top and restore all PMA eye registers. */
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			   AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O |
++			   AIROHA_PCS_PMA_FORCE_EYE_TOP_EN,
++			   AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++	udelay(10);
++	an7581_pcs_eye_restore_regs(pcs_pma, &saved);
 +
 +	return 0;
 +}
@@ -488,9 +749,12 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +		   res.eye_el, res.eye_er, width);
 +	seq_printf(s, "eye_eu: %d eye_eb: %d height: %u\n",
 +		   res.eye_eu, res.eye_eb, height);
-+	seq_printf(s, "slicer_dac: d0=%d d1=%d e0=%d e1=%d eye=%d feos=%d\n",
++	seq_printf(s, "slicer_dac: d0=%d d1=%d e0=%d e1=%d eye=%d feos=%d pical=%u\n",
 +		   res.dac_d0, res.dac_d1, res.dac_e0, res.dac_e1,
-+		   res.dac_eye, res.feos);
++		   res.dac_eye, res.feos, res.pical);
++	if (res.timed_out)
++		seq_printf(s, "# timeout_dbg: dbg9=0x%08x dbg4=0x%08x dbg5=0x%08x\n",
++			   res.dbg9, res.dbg4, res.dbg5);
 +	seq_puts(s, "# write \"optimize\" to sweep RX LEQ peaking 0..7 and apply widest eye\n");
 +
 +	return 0;
@@ -582,13 +846,45 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +	.release = single_release,
 +};
 +
++static void an7581_pcs_set_pieye(struct regmap *pcs_pma, u32 pieye)
++{
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_2,
++			   AIROHA_PCS_PMA_FORCE_DA_XPON_CDR_PR_PIEYE,
++			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_XPON_CDR_PR_PIEYE, pieye));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL,
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
++			   AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE,
++			   AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
++			   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE, pieye));
++}
++
++/*
++ * Step the eye-monitor phase interpolator by 1 phase code at a time.
++ * Jumping pieye by many steps in a single write produces a runt clock pulse
++ * that slips the 1:4 eye deserializer divider relative to the data path.
++ */
++static u32 an7581_pcs_slew_pieye(struct regmap *pcs_pma, u32 cur, int delta)
++{
++	int dir = (delta >= 0) ? 1 : -1;
++	int steps = abs(delta);
++
++	while (steps--) {
++		cur = (cur + (u32)dir) & 0x7fU;
++		an7581_pcs_set_pieye(pcs_pma, cur);
++		udelay(2);
++	}
++	return cur;
++}
++
 +static int an7581_pcs_eye_2d_show(struct seq_file *s, void *unused)
 +{
 +	struct airoha_pcs_port *port = s->private;
 +	struct regmap *pcs_pma = port->priv->pcs_pma[port->index];
-+	u32 saved_rate, saved_fll, saved_pwdb, saved_fm8, saved_dm7;
-+	u32 saved_cnt0, saved_cnt2, open_pts = 0, total_pts = 0;
-+	int step, y, x;
++	struct an7581_eye_saved_regs saved;
++	u32 open_pts = 0, total_pts = 0, timeout_pts = 0, pical, eye_mask;
++	u32 last_dbg4 = 0, last_dbg6 = 0, cur_pieye;
++	int step, nrows, ncols, row, col, k;
++	char *grid;
 +
 +	if (!pcs_pma)
 +		return -ENODEV;
@@ -596,72 +892,145 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +	guard(mutex)(&port->lock);
 +
 +	step = port->eye_step;
-+	if (step != 1 && step != 2 && step != 4 && step != 8)
++	if (step != 1 && step != 2 && step != 4 && step != 8 && step != 16)
 +		step = 4;
 +
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL, &saved_rate);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR, &saved_fll);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, &saved_pwdb);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, &saved_fm8);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, &saved_dm7);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, &saved_cnt0);
-+	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, &saved_cnt2);
++	if (port->interface == PHY_INTERFACE_MODE_NA) {
++		seq_printf(s, "# AN7581 PMA 2D BER Eye Diagram (lane%d inactive: interface not configured)\n",
++			   port->index);
++		seq_puts(s, "# open_points=0/0 (0%)\n");
++		return 0;
++	}
 +
++	nrows = 128 / step;
++	ncols = 128 / step;
++	grid = kvzalloc((size_t)nrows * ncols, GFP_KERNEL);
++	if (!grid)
++		return -ENOMEM;
++
++	an7581_pcs_eye_save_regs(pcs_pma, &saved);
++
++	eye_mask = (port->interface == PHY_INTERFACE_MODE_SGMII ||
++		    port->interface == PHY_INTERFACE_MODE_1000BASEX) ? 0x22 : 0xff;
++
++	/* Power up the auxiliary eye-monitor phase interpolator. */
 +	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB,
 +			AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE_PWDB |
 +			AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE_PWDB);
-+	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
-+			  AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_SS_DA_XPON_PWDB_0,
++			AIROHA_PCS_PMA_XPON_CDR_PR_PIEYE_PWDB);
++
++	/* Keep hardware eye_top auto FSM disabled during manual point sweep. */
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_8,
++			  AIROHA_PCS_PMA_DISB_EYE_TOP_EN |
++			  AIROHA_PCS_PMA_DISB_EYE_RESET_PLU_O);
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_9,
++			   AIROHA_PCS_PMA_FORCE_EYE_TOP_EN |
++			   AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O,
++			   AIROHA_PCS_PMA_FORCE_EYE_RESET_PLU_O);
++
++	/* Calibrate eye PI center so the 2D plot centers on 0.50 UI. */
++	pical = an7581_pcs_eye_pical(pcs_pma);
++
++	/* Ensure real hardware eyecnt and eyecnt_rdy are not masked by force mode. */
++	regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_5,
++			AIROHA_PCS_PMA_DISB_EYECNT |
++			AIROHA_PCS_PMA_DISB_EYECNT_RDY);
++
++	/*
++	 * Configure error-counter sampling window and switch eyedur_init_b,
++	 * eyedur_en, and eyecnt_rx_rst_b to software force mode (disb = 0).
++	 */
 +	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0,
 +			   AIROHA_PCS_PMA_EYE_MASK | AIROHA_PCS_PMA_CNTFOREVER |
 +			   AIROHA_PCS_PMA_CNTLEN,
-+			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, 0xff) |
++			   FIELD_PREP(AIROHA_PCS_PMA_EYE_MASK, eye_mask) |
 +			   FIELD_PREP(AIROHA_PCS_PMA_CNTLEN, 0x80));
++	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYEINDEX_CTRL_2,
++			   AIROHA_PCS_PMA_EYEDUR,
++			   FIELD_PREP(AIROHA_PCS_PMA_EYEDUR, 0x4000));
 +	regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2,
 +			   AIROHA_PCS_PMA_DATA_SHIFT | AIROHA_PCS_PMA_EYECNT_FAST,
 +			   AIROHA_PCS_PMA_EYECNT_FAST);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++			  AIROHA_PCS_PMA_DISB_EYEDUR_INIT_B |
++			  AIROHA_PCS_PMA_DISB_EYEDUR_EN |
++			  AIROHA_PCS_PMA_FORCE_EYEDUR_INIT_B |
++			  AIROHA_PCS_PMA_FORCE_EYEDUR_EN);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7,
++			  AIROHA_PCS_PMA_DISB_EYECNT_RX_RST_B);
 +
-+	seq_printf(s, "# AN7581 PMA 2D BER Eye Diagram (lane%d, step=%d, legend: ' '=0 '.'<16 ':'<256 '+'<4096 '#'>=4096)\n",
-+		   port->index, step);
++	/* Seamless 0-step handover from PI-cal at pical, then slew -64 steps to left edge. */
++	an7581_pcs_set_pieye(pcs_pma, pical);
++	regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_2,
++			  AIROHA_PCS_PMA_DISB_DA_XPON_CDR_PR_PIEYE |
++			  AIROHA_PCS_PMA_DISB_DA_XPON_RX_DAC_EYE);
++	cur_pieye = an7581_pcs_slew_pieye(pcs_pma, pical, -64);
 +
-+	for (y = 63; y >= -64; y -= step) {
-+		u32 dac = (u32)(y & 0x7f);
++	/*
++	 * Outer loop sweeps phase X monotonically (+1 step at a time between
++	 * columns) while inner loop snakes voltage Y without touching pieye.
++	 */
++	for (col = 0; col < ncols; col++) {
++		if (col > 0)
++			cur_pieye = an7581_pcs_slew_pieye(pcs_pma, cur_pieye, step);
 +
-+		regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR,
-+				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
-+				   AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE,
-+				   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
-+				   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE, dac));
-+
-+		seq_printf(s, "%+3d |", y);
-+
-+		for (x = 0; x < 128; x += step) {
-+			u32 dbg4 = 0, dbg7 = 0, err;
++		for (k = 0; k < nrows; k++) {
++			int y;
++			u32 dac, dbg4 = 0, dbg7 = 0, err;
++			bool ready = false;
 +			char ch;
-+			int ret;
++			int poll;
 +
-+			regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL,
-+					   AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
-+					   AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE,
-+					   AIROHA_PCS_PMA_FORCE_SEL_DA_CDR_PR_PIEYE |
-+					   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_CDR_PR_PIEYE, x));
++			row = (col & 1) ? (nrows - 1 - k) : k;
++			y = 63 - row * step;
++			dac = (u32)(y & 0x7f);
 +
++			regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_2,
++					   AIROHA_PCS_PMA_FORCE_DA_XPON_RX_DAC_EYE,
++					   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_XPON_RX_DAC_EYE, dac));
++			regmap_update_bits(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR,
++					   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
++					   AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE,
++					   AIROHA_PCS_PMA_FORCE_SEL_DA_RX_DAC_EYE |
++					   FIELD_PREP(AIROHA_PCS_PMA_FORCE_DA_RX_DAC_EYE, dac));
++
++			/* Reset eyedur & eyecnt, then start duration counter. */
++			regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++					  AIROHA_PCS_PMA_FORCE_EYEDUR_INIT_B |
++					  AIROHA_PCS_PMA_FORCE_EYEDUR_EN);
 +			regmap_clear_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8,
 +					  AIROHA_PCS_PMA_FORCE_EYECNT_RX_RST_B);
-+			udelay(10);
++			udelay(5);
++			regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++					AIROHA_PCS_PMA_FORCE_EYEDUR_INIT_B);
 +			regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8,
 +					AIROHA_PCS_PMA_FORCE_EYECNT_RX_RST_B);
++			regmap_set_bits(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1,
++					AIROHA_PCS_PMA_FORCE_EYEDUR_EN);
 +
-+			ret = regmap_read_poll_timeout(pcs_pma,
-+						       AIROHA_PCS_PMA_RX_TORGS_DEBUG_4,
-+						       dbg4,
-+						       dbg4 & AIROHA_PCS_PMA_EYECNT_RDY,
-+						       20, 1000);
-+			total_pts++;
-+			if (ret) {
-+				ch = '?';
-+			} else {
++			/* Wait for counting window, latching TORGS_DEBUG via RO_TOGGLE. */
++			udelay(40);
++			for (poll = 0; poll < 100; poll++) {
 +				an7581_pcs_ro_latch(pcs_pma);
++				regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_4, &dbg4);
++				if (dbg4 & AIROHA_PCS_PMA_EYECNT_RDY) {
++					ready = true;
++					break;
++				}
++				if (poll < 10)
++					udelay(20);
++				else
++					usleep_range(50, 80);
++			}
++
++			total_pts++;
++			if (!ready) {
++				ch = '?';
++				timeout_pts++;
++				last_dbg4 = dbg4;
++				regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_6, &last_dbg6);
++			} else {
 +				regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_TORGS_DEBUG_7, &dbg7);
 +				err = FIELD_GET(AIROHA_PCS_PMA_EYECNT, dbg7);
 +				if (err == 0) {
@@ -677,23 +1046,40 @@ non-destructive 2D BER eye diagram, and hardware PRBS7..31 BIST.
 +					ch = '#';
 +				}
 +			}
-+			seq_putc(s, ch);
++			grid[row * ncols + col] = ch;
 +		}
-+		seq_puts(s, "|\n");
++		cond_resched();
 +	}
 +
++	/* Slew pieye smoothly back to pical before releasing overrides. */
++	an7581_pcs_slew_pieye(pcs_pma, cur_pieye, -(64 - step));
++
++	seq_printf(s, "# AN7581 PMA 2D BER Eye Diagram (lane%d, step=%d, pical=%u, legend: ' '=0 '.'<16 ':'<256 '+'<4096 '#'>=4096)\n",
++		   port->index, step, pical);
++	for (row = 0; row < nrows; row++) {
++		int y = 63 - row * step;
++
++		seq_printf(s, "%+3d |", y);
++		seq_write(s, &grid[row * ncols], ncols);
++		seq_puts(s, "|\n");
++	}
 +	seq_printf(s, "# open_points=%u/%u (%u%%)\n",
 +		   open_pts, total_pts,
 +		   total_pts ? (open_pts * 100U) / total_pts : 0U);
++	if (timeout_pts) {
++		u32 cnt1 = 0, dm5 = 0, dm7 = 0, fm8 = 0;
++
++		regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_1, &cnt1);
++		regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_5, &dm5);
++		regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, &dm7);
++		regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, &fm8);
++		seq_printf(s, "# timeout_dbg: timeouts=%u dbg4=0x%08x dbg6=0x%08x cnt1=0x%08x dm5=0x%08x dm7=0x%08x fm8=0x%08x\n",
++			   timeout_pts, last_dbg4, last_dbg6, cnt1, dm5, dm7, fm8);
++	}
 +
 +	/* Always restore forced eye-monitor registers. */
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_TX_RATE_CTRL, saved_rate);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_FLL_COR, saved_fll);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_PXP_CDR_PR_PIEYE_PWDB, saved_pwdb);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_FORCE_MODE_8, saved_fm8);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_DISB_MODE_7, saved_dm7);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_0, saved_cnt0);
-+	regmap_write(pcs_pma, AIROHA_PCS_PMA_RX_EYE_TOP_EYECNT_CTRL_2, saved_cnt2);
++	an7581_pcs_eye_restore_regs(pcs_pma, &saved);
++	kvfree(grid);
 +
 +	return 0;
 +}

@@ -1,0 +1,418 @@
+From: Airoha Open SoC Team <dev@airoha-open-soc.local>
+Subject: [PATCH] net: airoha: widen FE MAC LMIN/LMAX for macvlan uppers and allocate IPv6 UPDMEM SMAC slots
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Support full PPE hardware offload for same-VLAN macvlan multi-dial on
+AN7581/AN7583:
+1. Track active non-bridge upper netdevs (macvlan/8021q) sharing the
+   parent physical port's 3-byte OUI via a netdevice notifier and widen
+   REG_FE_WAN_MAC_LMIN..LMAX (for pon0) and REG_FE_LAN_MAC_LMIN..LMAX
+   (for GDM LAN/Eth-WAN ports) so ingress L3 frames hit PPE hardware.
+2. Dynamically allocate free PPE UPDMEM slots 5..14 for IPv6 5T egress
+   flows whose source MAC differs from the physical port MAC so macvlan
+   IPv6 hardware-offloaded frames transmit with the macvlan's own SMAC.
+3. Expose live FE MAC ranges and dynamic UPDMEM slots at
+   /sys/kernel/debug/ppe/mac_range.
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -729,6 +729,14 @@
+ 
+ 	struct dentry *debugfs_dir;
+ 	bool standalone;
++
++	/* Dynamic UPDMEM SMAC slots 5..14 for IPv6 macvlan multi-dial */
++#define AIROHA_PPE_UPDMEM_DYN_BASE	5
++#define AIROHA_PPE_UPDMEM_DYN_COUNT	10
++	spinlock_t updmem_lock;
++	u8 updmem_mac[AIROHA_PPE_UPDMEM_DYN_COUNT][ETH_ALEN];
++	bool updmem_valid[AIROHA_PPE_UPDMEM_DYN_COUNT];
++	u8 updmem_next;
+ };
+ 
+ struct airoha_eth_soc_data {
+@@ -781,6 +789,11 @@
+ 	u32 gdm2_chn_retires;
+ 	u32 gdm2_pse_soft_resets;
+ 	u32 gdm2_iq_stall_events;
++
++	/* Upper macvlan/VLAN FE L3 MAC range sync */
++	struct notifier_block mac_nb;
++	bool mac_nb_registered;
++	u8 xpon_base_mac[ETH_ALEN];
+ };
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset);
+@@ -887,6 +900,8 @@
+ void airoha_ppe_init_upd_mem_port(struct airoha_eth *eth, int port_id,
+ 				 const u8 *addr);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
++u8 airoha_ppe_alloc_smac_id(struct airoha_eth *eth, const u8 *addr,
++			    u8 fallback_id);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+ 						  u32 hash);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -78,6 +78,163 @@
+ 	airoha_qdma_set_irqmask(irq_bank, index, mask, 0);
+ }
+ 
++struct airoha_fe_mac_walk_ctx {
++	u8 oui[3];
++	u32 lmin;
++	u32 lmax;
++	const struct net_device *exclude;
++};
++
++static int airoha_fe_mac_upper_cb(struct net_device *udev,
++				    struct netdev_nested_priv *priv)
++{
++	struct airoha_fe_mac_walk_ctx *ctx = priv->data;
++	u32 lo;
++
++	if (!udev || udev == ctx->exclude)
++		return 0;
++	if (netif_is_bridge_master(udev))
++		return 0;
++	if (!(udev->flags & IFF_UP) || !is_valid_ether_addr(udev->dev_addr))
++		return 0;
++	if (memcmp(udev->dev_addr, ctx->oui, 3) != 0)
++		return 0;
++
++	lo = (udev->dev_addr[3] << 16) | (udev->dev_addr[4] << 8) |
++	     udev->dev_addr[5];
++	if (lo < ctx->lmin)
++		ctx->lmin = lo;
++	if (lo > ctx->lmax)
++		ctx->lmax = lo;
++	return 0;
++}
++
++static void airoha_fe_sync_wan_mac_range(struct airoha_eth *eth,
++					 const struct net_device *exclude)
++{
++	struct airoha_fe_mac_walk_ctx ctx;
++	struct netdev_nested_priv priv = { .data = &ctx };
++	struct airoha_xpon_dp_ops *xpon_ops;
++	u32 hi, lo;
++
++	if (!is_valid_ether_addr(eth->xpon_base_mac))
++		return;
++
++	memcpy(ctx.oui, eth->xpon_base_mac, 3);
++	lo = (eth->xpon_base_mac[3] << 16) | (eth->xpon_base_mac[4] << 8) |
++	     eth->xpon_base_mac[5];
++	ctx.lmin = lo;
++	ctx.lmax = lo;
++	ctx.exclude = exclude;
++
++	rcu_read_lock();
++	xpon_ops = airoha_get_xpon_dp_ops();
++	if (xpon_ops && xpon_ops->xpon_netdev)
++		netdev_walk_all_upper_dev_rcu(xpon_ops->xpon_netdev,
++					      airoha_fe_mac_upper_cb, &priv);
++	rcu_read_unlock();
++
++	hi = (ctx.oui[0] << 16) | (ctx.oui[1] << 8) | ctx.oui[2];
++	airoha_fe_wr(eth, REG_FE_WAN_MAC_H, hi);
++	airoha_fe_wr(eth, REG_FE_MAC_LMIN(REG_FE_WAN_MAC_H), ctx.lmin);
++	airoha_fe_wr(eth, REG_FE_MAC_LMAX(REG_FE_WAN_MAC_H), ctx.lmax);
++}
++
++static void airoha_fe_sync_gdm_mac_range(struct airoha_eth *eth,
++					 bool is_lan,
++					 const struct net_device *exclude)
++{
++	struct airoha_fe_mac_walk_ctx ctx;
++	struct netdev_nested_priv priv = { .data = &ctx };
++	bool have_oui = false;
++	u32 reg, hi;
++	int i, j;
++
++	memset(&ctx, 0, sizeof(ctx));
++	ctx.exclude = exclude;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++
++		if (!port)
++			continue;
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *iter_dev = port->devs[j];
++			struct net_device *ndev;
++			u32 lo;
++
++			if (!iter_dev || airoha_is_lan_gdm_dev(iter_dev) != is_lan)
++				continue;
++			ndev = netdev_from_priv(iter_dev);
++			if (ndev->reg_state != NETREG_REGISTERED ||
++			    !is_valid_ether_addr(ndev->dev_addr))
++				continue;
++			lo = (ndev->dev_addr[3] << 16) |
++			     (ndev->dev_addr[4] << 8) | ndev->dev_addr[5];
++			if (!have_oui) {
++				memcpy(ctx.oui, ndev->dev_addr, 3);
++				ctx.lmin = lo;
++				ctx.lmax = lo;
++				have_oui = true;
++			} else if (memcmp(ndev->dev_addr, ctx.oui, 3) == 0) {
++				if (lo < ctx.lmin)
++					ctx.lmin = lo;
++				if (lo > ctx.lmax)
++					ctx.lmax = lo;
++			}
++			netdev_walk_all_upper_dev_rcu(ndev,
++						      airoha_fe_mac_upper_cb,
++						      &priv);
++		}
++	}
++	rcu_read_unlock();
++
++	if (!have_oui)
++		return;
++
++	reg = is_lan ? REG_FE_LAN_MAC_H : REG_FE_WAN_MAC_H;
++	hi = (ctx.oui[0] << 16) | (ctx.oui[1] << 8) | ctx.oui[2];
++	airoha_fe_wr(eth, reg, hi);
++	airoha_fe_wr(eth, REG_FE_MAC_LMIN(reg), ctx.lmin);
++	airoha_fe_wr(eth, REG_FE_MAC_LMAX(reg), ctx.lmax);
++}
++
++static int airoha_eth_mac_notifier(struct notifier_block *nb,
++				   unsigned long event, void *ptr)
++{
++	struct airoha_eth *eth = container_of(nb, struct airoha_eth, mac_nb);
++	struct net_device *ndev = netdev_notifier_info_to_dev(ptr);
++	const struct net_device *exclude = NULL;
++
++	if (!ndev || netif_is_bridge_master(ndev))
++		return NOTIFY_DONE;
++
++	switch (event) {
++	case NETDEV_DOWN:
++	case NETDEV_UNREGISTER:
++		exclude = ndev;
++		airoha_fe_sync_wan_mac_range(eth, exclude);
++		airoha_fe_sync_gdm_mac_range(eth, true, exclude);
++		if (!is_valid_ether_addr(eth->xpon_base_mac))
++			airoha_fe_sync_gdm_mac_range(eth, false, exclude);
++		break;
++	case NETDEV_UP:
++	case NETDEV_CHANGEADDR:
++		if (list_empty(&ndev->adj_list.lower))
++			return NOTIFY_DONE;
++		airoha_fe_sync_wan_mac_range(eth, exclude);
++		airoha_fe_sync_gdm_mac_range(eth, true, exclude);
++		if (!is_valid_ether_addr(eth->xpon_base_mac))
++			airoha_fe_sync_gdm_mac_range(eth, false, exclude);
++		break;
++	default:
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
+ static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
+ {
+ 	u8 ref_addr[ETH_ALEN] __aligned(2);
+@@ -144,6 +303,9 @@
+ 
+ 	airoha_fe_wr(eth, REG_FE_MAC_LMIN(reg), lmin);
+ 	airoha_fe_wr(eth, REG_FE_MAC_LMAX(reg), lmax);
++	if (netdev_from_priv(dev)->reg_state == NETREG_REGISTERED)
++		airoha_fe_sync_gdm_mac_range(eth, airoha_is_lan_gdm_dev(dev),
++					     NULL);
+ 
+ 	airoha_ppe_init_upd_mem(dev, addr);
+ 
+@@ -3986,16 +4146,11 @@
+ 
+ int airoha_xpon_set_macaddr(struct airoha_eth *eth, const u8 *addr)
+ {
+-	u32 val;
+-
+ 	if (!eth || !addr || !is_valid_ether_addr(addr))
+ 		return -EINVAL;
+ 
+-	val = (addr[0] << 16) | (addr[1] << 8) | addr[2];
+-	airoha_fe_wr(eth, REG_FE_WAN_MAC_H, val);
+-	val = (addr[3] << 16) | (addr[4] << 8) | addr[5];
+-	airoha_fe_wr(eth, REG_FE_MAC_LMIN(REG_FE_WAN_MAC_H), val);
+-	airoha_fe_wr(eth, REG_FE_MAC_LMAX(REG_FE_WAN_MAC_H), val);
++	ether_addr_copy(eth->xpon_base_mac, addr);
++	airoha_fe_sync_wan_mac_range(eth, NULL);
+ 	airoha_ppe_init_upd_mem_port(eth, AIROHA_GDM2_IDX, addr);
+ 
+ 	return 0;
+@@ -5575,6 +5730,10 @@
+ 		goto error_napi_stop;
+ 	}
+ 
++	eth->mac_nb.notifier_call = airoha_eth_mac_notifier;
++	if (!register_netdevice_notifier(&eth->mac_nb))
++		eth->mac_nb_registered = true;
++
+ 	return 0;
+ 
+ error_napi_stop:
+@@ -5619,6 +5778,10 @@
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	if (eth->mac_nb_registered) {
++		unregister_netdevice_notifier(&eth->mac_nb);
++		eth->mac_nb_registered = false;
++	}
+ 	airoha_soc_bus_unregister(eth);
+ 	WRITE_ONCE(eth->gdm2_iq_active, false);
+ 	cancel_delayed_work_sync(&eth->gdm2_iq_work);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -474,6 +474,8 @@
+ 	struct net_device *slave_dev;
+ 	struct airoha_foe_mac_info_common *l2;
+ 	int wlan_etype = -EINVAL, pon_gem_etype = -EINVAL, dsa_port;
++	u8 port_mac[ETH_ALEN];
++	bool has_port_mac = false;
+ 	u8 smac_id = 0xf;
+ 
+ 	slave_dev = airoha_ppe_resolve_bridge_port(netdev, data);
+@@ -619,6 +621,10 @@
+ 			}
+ 		}
+ 	}
++	if (netdev && is_valid_ether_addr(netdev->dev_addr)) {
++		ether_addr_copy(port_mac, netdev->dev_addr);
++		has_port_mac = true;
++	}
+ 	if (slave_dev)
+ 		dev_put(slave_dev);
+ 
+@@ -663,6 +669,13 @@
+ 		mac_info = (struct airoha_foe_mac_info *)l2;
+ 		mac_info->pppoe_id = data->pppoe.sid;
+ 	} else {
++		if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T &&
++		    smac_id != 0xf && has_port_mac &&
++		    is_valid_ether_addr(data->eth.h_source) &&
++		    !ether_addr_equal(data->eth.h_source, port_mac))
++			smac_id = airoha_ppe_alloc_smac_id(eth,
++							   data->eth.h_source,
++							   smac_id);
+ 		l2->src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, smac_id) |
+ 				 FIELD_PREP(AIROHA_FOE_MAC_PPPOE_ID,
+ 					    data->pppoe.sid);
+@@ -2113,6 +2126,47 @@
+ 	airoha_ppe_init_upd_mem_port(dev->eth, dev->port->id, addr);
+ }
+ 
++u8 airoha_ppe_alloc_smac_id(struct airoha_eth *eth, const u8 *addr,
++			    u8 fallback_id)
++{
++	struct airoha_ppe *ppe = eth ? eth->ppe : NULL;
++	unsigned long flags;
++	int i, slot = -1;
++
++	if (!ppe || !addr || !is_valid_ether_addr(addr))
++		return fallback_id;
++
++	spin_lock_irqsave(&ppe->updmem_lock, flags);
++	for (i = 0; i < AIROHA_PPE_UPDMEM_DYN_COUNT; i++) {
++		if (ppe->updmem_valid[i] &&
++		    ether_addr_equal(ppe->updmem_mac[i], addr)) {
++			slot = AIROHA_PPE_UPDMEM_DYN_BASE + i;
++			break;
++		}
++		if (!ppe->updmem_valid[i] && slot < 0)
++			slot = i;
++	}
++
++	if (slot >= AIROHA_PPE_UPDMEM_DYN_BASE) {
++		spin_unlock_irqrestore(&ppe->updmem_lock, flags);
++		return (u8)slot;
++	}
++
++	if (slot < 0) {
++		slot = ppe->updmem_next;
++		ppe->updmem_next = (ppe->updmem_next + 1) %
++				   AIROHA_PPE_UPDMEM_DYN_COUNT;
++	}
++
++	ether_addr_copy(ppe->updmem_mac[slot], addr);
++	ppe->updmem_valid[slot] = true;
++	slot += AIROHA_PPE_UPDMEM_DYN_BASE;
++	airoha_ppe_init_upd_mem_port(eth, slot, addr);
++	spin_unlock_irqrestore(&ppe->updmem_lock, flags);
++
++	return (u8)slot;
++}
++
+ int airoha_ppe_evict_xpon_tcont(struct airoha_eth *eth, u8 tcont_channel,
+ 				u32 *evicted)
+ {
+@@ -2327,6 +2381,7 @@
+ 	ppe->dev.priv = ppe;
+ 	ppe->eth = eth;
+ 	eth->ppe = ppe;
++	spin_lock_init(&ppe->updmem_lock);
+ 
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -501,6 +501,42 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_rates);
+ 
++static int airoha_ppe_debugfs_mac_range_show(struct seq_file *m,
++					     void *private)
++{
++	struct airoha_ppe *ppe = m->private;
++	struct airoha_eth *eth = ppe->eth;
++	u32 wan_h, wan_lmin, wan_lmax, lan_h, lan_lmin, lan_lmax;
++	unsigned long flags;
++	int i, dyn_used = 0;
++
++	wan_h = airoha_fe_rr(eth, REG_FE_WAN_MAC_H);
++	wan_lmin = airoha_fe_rr(eth, REG_FE_MAC_LMIN(REG_FE_WAN_MAC_H));
++	wan_lmax = airoha_fe_rr(eth, REG_FE_MAC_LMAX(REG_FE_WAN_MAC_H));
++	lan_h = airoha_fe_rr(eth, REG_FE_LAN_MAC_H);
++	lan_lmin = airoha_fe_rr(eth, REG_FE_MAC_LMIN(REG_FE_LAN_MAC_H));
++	lan_lmax = airoha_fe_rr(eth, REG_FE_MAC_LMAX(REG_FE_LAN_MAC_H));
++
++	seq_printf(m, "wan oui=%06x lmin=%06x lmax=%06x\n",
++		   wan_h & 0xffffff, wan_lmin & 0xffffff, wan_lmax & 0xffffff);
++	seq_printf(m, "lan oui=%06x lmin=%06x lmax=%06x\n",
++		   lan_h & 0xffffff, lan_lmin & 0xffffff, lan_lmax & 0xffffff);
++
++	spin_lock_irqsave(&ppe->updmem_lock, flags);
++	for (i = 0; i < AIROHA_PPE_UPDMEM_DYN_COUNT; i++) {
++		if (!ppe->updmem_valid[i])
++			continue;
++		dyn_used++;
++		seq_printf(m, "updmem slot=%u mac=%pM\n",
++			   AIROHA_PPE_UPDMEM_DYN_BASE + i, ppe->updmem_mac[i]);
++	}
++	spin_unlock_irqrestore(&ppe->updmem_lock, flags);
++	seq_printf(m, "updmem_dyn=%d/%d\n", dyn_used,
++		   AIROHA_PPE_UPDMEM_DYN_COUNT);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_mac_range);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -516,6 +552,8 @@
+ 			    &airoha_ppe_debugfs_aqm_fops);
+ 	debugfs_create_file("egress_rates", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_rates_fops);
++	debugfs_create_file("mac_range", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_mac_range_fops);
+ 
+ 	return 0;
+ }

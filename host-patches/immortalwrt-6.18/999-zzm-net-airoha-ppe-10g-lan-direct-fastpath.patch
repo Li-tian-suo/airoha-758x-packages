@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenWrt Airoha Maintainer <dev@openwrt.org>
+Date: Mon, 21 Dec 2026 21:00:00 +0800
+Subject: [PATCH] net: airoha: add 10G LAN direct PSE-to-GDMA and fastpath PPE modes on AN7581
+
+SPDX-License-Identifier: GPL-2.0-only
+
+On AN7581 (e.g. Gemtek XG2010G with dual 10G LAN ports on GDM3/GDM4),
+all LAN PPE offloads currently set AIROHA_FOE_IB2_PSE_QOS with
+AIROHA_FOE_IB2_FAST_PATH cleared. This forces every offloaded 10G
+LAN-to-LAN packet through the shared QDMA0 DRAM HWFWD path, capping
+aggregate LAN-to-LAN throughput at ~8.28 Gbps TCP (both unidirectional
+and bidirectional combined).
+
+Track the active phylink speed on struct airoha_gdm_dev and add a
+runtime-configurable lan_10g_ppe_mode parameter on AN7581 for unshaped,
+non-WAN, non-DSA 10G GDM3/GDM4 egress ports (link_speed >= 10000):
+  0 = legacy QDMA0 DRAM slowpath (PSE_QOS=1, FAST_PATH=0)
+  1 = QDMA0 SRAM fastpath (PSE_QOS=1, FAST_PATH=1)
+  2 = direct PSE->GDMA bypass for L2-bridged flows (PSE_QOS=0, default)
+  3 = direct PSE->GDMA bypass for all unshaped 10G LAN egress (PSE_QOS=0)
+
+Lower-speed ports (1G/2.5G/5G), DSA ports, WAN ports, and shaped ports
+retain QDMA0 DRAM buffering (PSE_QOS=1, FAST_PATH=0) so rate-downgrade
+bursts (e.g. 10G -> 1G) and WAN QoS/ACNT remain unaffected.
+
+Signed-off-by: OpenWrt Airoha Maintainer <dev@openwrt.org>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c |  4 +++
+ drivers/net/ethernet/airoha/airoha_eth.h |  1 +
+ drivers/net/ethernet/airoha/airoha_ppe.c | 65 ++++++++++++++++++++----
+ 3 files changed, 60 insertions(+), 10 deletions(-)
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -684,6 +684,7 @@ struct airoha_gdm_dev {
+ 
+ 	unsigned long flags;
+ 	int nbq;
++	int link_speed;
+ 
+ 	struct airoha_hw_stats stats;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -5138,6 +5138,8 @@ static void airoha_mac_link_up(struct ph
+ 	u32 frag_size_tx, frag_size_rx;
+ 	u32 mask, val;
+ 
++	WRITE_ONCE(dev->link_speed, speed);
++
+ 	if (!dev->pcs && config->num_possible_pcs > 0) {
+ 		struct phylink_pcs *pcs;
+ 
+@@ -5201,6 +5203,7 @@ static void airoha_mac_link_down(struct
+ 	struct airoha_gdm_dev *dev = container_of(config, struct airoha_gdm_dev,
+ 						  phylink_config);
+ 
++	WRITE_ONCE(dev->link_speed, SPEED_UNKNOWN);
+ 	airoha_ppe_evict_gdm_dev(dev->eth, dev);
+ }
+ 
+@@ -5351,6 +5354,7 @@ static int airoha_alloc_gdm_dev(struct a
+ 	dev->port = port;
+ 	dev->eth = eth;
+ 	dev->nbq = nbq;
++	dev->link_speed = SPEED_UNKNOWN;
+ 	port->devs[index] = dev;
+ 
+ 	return airoha_setup_phylink(netdev);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -7,6 +7,7 @@
+ #include <linux/if_bridge.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
++#include <linux/moduleparam.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
+@@ -25,6 +26,18 @@
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
+ 
++/* AN7581 10G LAN (GDM3/GDM4, link_speed >= 10000) PPE forwarding mode:
++ * 0 = QDMA0 DRAM slowpath (PSE_QOS=1, FAST_PATH=0)
++ * 1 = QDMA0 SRAM fastpath (PSE_QOS=1, FAST_PATH=1)
++ * 2 = Direct PSE->GDMA bypass for L2-bridged 10G LAN flows (PSE_QOS=0)
++ * 3 = Direct PSE->GDMA bypass for all unshaped 10G LAN egress (PSE_QOS=0)
++ */
++static unsigned int lan_10g_ppe_mode = 2;
++module_param(lan_10g_ppe_mode, uint, 0644);
++MODULE_PARM_DESC(lan_10g_ppe_mode,
++		 "AN7581 10G LAN PPE mode (0=qdma_dram, 1=qdma_fast, 2=direct_l2 [default], 3=direct_all)");
++
++
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
+@@ -454,7 +467,8 @@ static int airoha_ppe_foe_entry_prepare(
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+ 					struct airoha_flow_data *data,
+-					int l4proto, u8 dsfield)
++					int l4proto, u8 dsfield,
++					bool l2_bridged)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+ 	struct net_device *slave_dev;
+@@ -573,8 +587,23 @@ static int airoha_ppe_foe_entry_prepare(
+ 				 * for hw forwarding descriptors queue.
+ 				 */
+ 				if (!airoha_is_7581(eth) &&
+-				    airoha_is_lan_gdm_dev(dev))
++				    airoha_is_lan_gdm_dev(dev)) {
+ 					val |= AIROHA_FOE_IB2_FAST_PATH;
++				} else if (airoha_is_7581(eth) &&
++					   dsa_port < 0 &&
++					   airoha_is_lan_gdm_dev(dev) &&
++					   (pse_port == FE_PSE_PORT_GDM3 ||
++					    pse_port == FE_PSE_PORT_GDM4) &&
++					   READ_ONCE(dev->link_speed) >= SPEED_10000 &&
++					   !test_bit(AIROHA_DEV_F_TX_QOS, &dev->flags)) {
++					unsigned int mode = READ_ONCE(lan_10g_ppe_mode);
++
++					if (mode == 1)
++						val |= AIROHA_FOE_IB2_FAST_PATH;
++					else if ((mode == 2 && l2_bridged) ||
++						 mode == 3)
++						val &= ~AIROHA_FOE_IB2_PSE_QOS;
++				}
+ 				/* GDM3/GDM4 select their external SerDes
+ 				 * through NBQ.
+ 				 */
+@@ -1490,6 +1519,7 @@ static int airoha_ppe_flow_offload_repla
+ 	int err, i, offload_type;
+ 	u32 egress_dev_idx = 0;
+ 	bool br_refresh_src = false, br_refresh_dst = false;
++	bool l2_bridged = false;
+ 	struct airoha_acnt_flow_meta acnt_meta = {};
+ 	u16 br_vid = 0;
+ 	u16 addr_type = 0;
+@@ -1596,11 +1626,8 @@ static int airoha_ppe_flow_offload_repla
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
+-	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+-					   &data, l4proto, dsfield);
+-	if (err)
+-		return err;
+-
++	if (offload_type == PPE_PKT_TYPE_BRIDGE)
++		l2_bridged = true;
+ 	if (odev) {
+ 		struct net *net = dev_net(odev);
+ 		struct net_device *br_slave = NULL;
+@@ -1620,16 +1647,11 @@ static int airoha_ppe_flow_offload_repla
+ 			in_br = NULL;
+ 		if (out_br && !netif_is_bridge_master(out_br))
+ 			out_br = NULL;
+-		/* Preserve IP TTL / hop limit on L2-bridged 5T flowtable offloads. */
+-		if (offload_type != PPE_PKT_TYPE_BRIDGE &&
+-		    in_br && in_br == out_br &&
++		if (in_br && in_br == out_br &&
+ 		    !ether_addr_equal(data.eth.h_source, in_br->dev_addr))
+-			hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++			l2_bridged = true;
+ 		if (net_eq(net, &init_net)) {
+-			if (in_br && (offload_type == PPE_PKT_TYPE_BRIDGE ||
+-				      (in_br == out_br &&
+-				       !ether_addr_equal(data.eth.h_source,
+-							 in_br->dev_addr)))) {
++			if (in_br && l2_bridged) {
+ 				br_refresh_src = true;
+ 				if (br_vlan_enabled(in_br) && data.vlan.num)
+ 					br_vid = data.vlan.hdr[data.vlan.num - 1].id;
+@@ -1647,6 +1669,15 @@ static int airoha_ppe_flow_offload_repla
+ 			dev_put(br_slave);
+ 	}
+ 
++	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
++					   &data, l4proto, dsfield, l2_bridged);
++	if (err)
++		return err;
++
++	/* Preserve IP TTL / hop limit on L2-bridged 5T flowtable offloads. */
++	if (offload_type != PPE_PKT_TYPE_BRIDGE && l2_bridged)
++		hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+ 		struct flow_match_ports ports;
+ 
