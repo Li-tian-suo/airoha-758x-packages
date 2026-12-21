@@ -1,194 +1,695 @@
 #!/usr/bin/env ucode
-// SPDX-License-Identifier: GPL-2.0-only
-// Lightweight Multi-WAN link health monitor and optional 1D-TCN congestion
-// predictor writing live telemetry to /var/run/airoha-multiwan/status.json.
-
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Lightweight procd health-probe, 2s real-time telemetry sampler, bandwidth overflow
+// & fake-up hardware flow eviction daemon for AN7581 Multi-WAN v2.0.
 'use strict';
 
-import { access, mkdir, open, popen, readfile, rename, writefile } from 'fs';
+import { access, mkdir, popen, readfile, rename, unlink, writefile } from 'fs';
 import { cursor } from 'uci';
+import * as topo from 'airoha.multiwan_topo';
+import * as hw from 'airoha.multiwan_hw';
+import * as track from 'airoha.multiwan_track';
+import * as catalog_mod from 'airoha.multiwan_catalog';
+import * as learn from 'airoha.multiwan_learn';
+import * as autopilot from 'airoha.multiwan_autopilot';
 
-const STATE_DIR = '/var/run/airoha-multiwan';
-const STATUS_FILE = STATE_DIR + '/status.json';
-const TCN_BIN = '/usr/sbin/airoha-mwan-tcn';
 const APPLY_BIN = '/usr/libexec/airoha-multiwan-apply';
+const TRIGGER_PATH = topo.STATE_DIR + '/probe.trigger';
+const AP_RELOAD_PATH = topo.STATE_DIR + '/autopilot.reload';
 
 function ensure_dir(p) {
 	if (!access(p, 'r'))
 		mkdir(p, 0755);
 }
 
-function read_cmd(cmd) {
-	let fd = popen(cmd + ' 2>/dev/null', 'r');
-	if (!fd) return '';
-	let out = fd.read('all') ?? '';
-	fd.close();
+function shell_quote(s) {
+	return "'" + replace('' + s, "'", "'\\''") + "'";
+}
+
+function run_ping_probe(dev, target, timeout_sec) {
+	let cmd = sprintf('ping -c 1 -W %d -I %s %s 2>&1',
+		timeout_sec, shell_quote(dev), shell_quote(target));
+	let p = popen(cmd, 'r');
+	if (!p)
+		return { ok: false, latency_ms: null, loss_pct: 100 };
+	let out = p.read('all');
+	let rc = p.close();
+	return track.parse_ping_output(out, rc);
+}
+
+function run_tcp_probe(src_ip, target, timeout_sec) {
+	let tp = track.parse_tcp_target(target);
+	let t0 = time();
+	let args = ['nc', '-z', '-w', '' + timeout_sec];
+	if (src_ip && src_ip != '') {
+		push(args, '-s');
+		push(args, src_ip);
+	}
+	push(args, tp.host);
+	push(args, '' + tp.port);
+	let rc = system(args);
+	let elapsed = (time() - t0) * 1000;
+	return {
+		ok: rc == 0,
+		latency_ms: rc == 0 ? elapsed : null,
+		loss_pct: rc == 0 ? 0 : 100
+	};
+}
+
+function probe_service(svc, nif, timeout_sec) {
+	if (!nif || !nif.up)
+		return { link_up: false, ok: false, latency_ms: null, loss_pct: 100 };
+
+	let l3_dev = nif.l3_device || nif.device || '';
+	if (l3_dev == '')
+		return { link_up: false, ok: false, latency_ms: null, loss_pct: 100 };
+
+	if (!svc.probe_enabled)
+		return { link_up: true, ok: true, latency_ms: null, loss_pct: 0 };
+
+	let targets = (svc.probe_targets && length(svc.probe_targets) > 0)
+		? svc.probe_targets
+		: ['223.5.5.5', '119.29.29.29'];
+
+	let best_lat = null;
+	let any_ok = false;
+	for (let tgt in targets) {
+		let r = (svc.probe_method == 'tcp')
+			? run_tcp_probe(nif.ip4_addr, tgt, timeout_sec)
+			: run_ping_probe(l3_dev, tgt, timeout_sec);
+		if (r.ok) {
+			any_ok = true;
+			if (r.latency_ms != null && (best_lat == null || r.latency_ms < best_lat))
+				best_lat = r.latency_ms;
+			break;
+		}
+	}
+
+	return {
+		link_up: true,
+		ok: any_ok,
+		latency_ms: best_lat,
+		loss_pct: any_ok ? 0 : 100
+	};
+}
+
+function write_json_atomic(path, payload) {
+	ensure_dir(topo.STATE_DIR);
+	let tmp = path + '.tmp';
+	writefile(tmp, sprintf('%J\n', payload));
+	rename(tmp, path);
+}
+
+function write_state(wans, pools, tcn_factors, events, running) {
+	write_json_atomic(topo.TRACKD_STATE_PATH, {
+		running: !!running,
+		updated: time(),
+		wans: wans,
+		pools: pools,
+		tcn_factors: tcn_factors || {},
+		events: events
+	});
+}
+
+function apply_nft_batch(cmds) {
+	if (!cmds || length(cmds) == 0)
+		return 0;
+	ensure_dir(topo.STATE_DIR);
+	let batch_path = topo.STATE_DIR + '/learn_batch.nft';
+	writefile(batch_path, join('\n', cmds) + '\n');
+	let rc = system(['/usr/sbin/nft', '-f', batch_path]);
+	return rc;
+}
+
+function run_tcn_infer(stdin_txt, do_train) {
+	if (!stdin_txt || stdin_txt == '' || !access(learn.TCN_BIN, 'x'))
+		return null;
+	ensure_dir(topo.STATE_DIR);
+	let in_path = topo.STATE_DIR + '/tcn.in';
+	writefile(in_path, stdin_txt);
+	let cmd = sprintf('%s infer --state %s%s < %s 2>/dev/null',
+		learn.TCN_BIN,
+		shell_quote(learn.TCN_STATE_PATH),
+		do_train ? ' --train --max-load 0.35' : '',
+		shell_quote(in_path));
+	let p = popen(cmd, 'r');
+	if (!p)
+		return null;
+	let out = p.read('all');
+	p.close();
+	if (!out || trim(out) == '')
+		return null;
+	try {
+		let obj = json(out);
+		return (type(obj) == 'object' && obj.ok) ? obj : null;
+	} catch (e) {
+		return null;
+	}
+}
+
+function run_multiwan_tcp_probe(dst_ip, port, wan_specs, timeout_ms) {
+	let out = {};
+	if (!dst_ip || !wan_specs || length(wan_specs) == 0)
+		return out;
+	let used_tcp = false;
+	if (access(learn.TCN_BIN, 'x')) {
+		let args = [
+			shell_quote(learn.TCN_BIN), 'probe-tcp',
+			'--ip', shell_quote(dst_ip),
+			'--port', '' + (port || 443),
+			'--timeout', '' + (timeout_ms || 900)
+		];
+		for (let ws in wan_specs) {
+			let tok = sprintf('%s:%s:%s:%s', ws.id, ws.dev || '', ws.src_ip || '', ws.mark_hex || '');
+			push(args, '--wan');
+			push(args, shell_quote(tok));
+		}
+		let p = popen(join(' ', args) + ' 2>/dev/null', 'r');
+		if (p) {
+			let raw = p.read('all');
+			p.close();
+			if (raw && trim(raw) != '') {
+				try {
+					let parsed = json(raw);
+					if (parsed && parsed.ok && type(parsed.results) == 'array') {
+						let any_ok = false;
+						for (let r in parsed.results) {
+							out[r.id] = { ok: !!r.ok, rtt_ms: r.rtt_ms != null ? r.rtt_ms : null, err: r.err || '' };
+							if (r.ok)
+								any_ok = true;
+						}
+						used_tcp = any_ok;
+					}
+				} catch (e) {}
+			}
+		}
+	}
+	/* Fallback to ICMP ping only when TCP handshake got refused/unreachable across all WANs */
+	if (!used_tcp) {
+		for (let ws in wan_specs) {
+			if (!ws.dev || ws.dev == '')
+				continue;
+			let pr = run_ping_probe(ws.dev, dst_ip, 1);
+			if (pr.ok && pr.latency_ms != null)
+				out[ws.id] = { ok: true, rtt_ms: pr.latency_ms, err: '' };
+			else if (!exists(out, ws.id))
+				out[ws.id] = { ok: false, rtt_ms: null, err: 'timeout' };
+		}
+	}
 	return out;
 }
 
-function collect_wans() {
-	let wans = [];
-	let raw = read_cmd('ubus call network.interface dump');
-	if (raw == '') return wans;
-	try {
-		let d = json(raw);
-		for (let it in (d.interface || [])) {
-			if (!it.interface || !it.up) continue;
-			if (it.interface == 'loopback' || it.interface == 'lan' || match(it.interface, /^pb_/)) continue;
-			let dev = it.l3_device || it.device || '';
-			if (dev == '') continue;
-			let ip4 = '';
-			for (let ad in (it['ipv4-address'] || [])) {
-				if (ad.address) { ip4 = ad.address; break; }
-			}
-			push(wans, { id: it.interface, dev: dev, ip4: ip4, proto: it.proto || '' });
-		}
-	}
-	catch (e) {}
-	return wans;
-}
-
-function probe_wans_tcn(wans, probe_ip, probe_port) {
-	let res_map = {};
-	if (length(wans) == 0 || !access(TCN_BIN, 'x'))
-		return null;
-
-	let cmd = sprintf("'%s' probe-tcp --ip '%s' --port %d --timeout 900",
-		TCN_BIN, replace(probe_ip, "'", ""), probe_port);
-	for (let w in wans)
-		cmd += sprintf(" --wan '%s:%s:%s:0'", replace(w.id, "'", ""), replace(w.dev, "'", ""), replace(w.ip4, "'", ""));
-
-	let raw = read_cmd(cmd);
-	if (raw == '') return null;
-	try {
-		let d = json(raw);
-		if (!d || !d.ok || type(d.results) != 'array')
-			return null;
-		for (let r in d.results)
-			res_map[r.id] = { ok: r.ok === true, rtt_ms: r.rtt_ms, err: r.err || null };
-		return res_map;
-	}
-	catch (e) {
-		return null;
-	}
-}
-
-function probe_wans_ping(wans, probe_ip) {
-	let res_map = {};
-	for (let w in wans) {
-		let raw = read_cmd(sprintf("ping -c 1 -W 2 -I '%s' '%s'", replace(w.dev, "'", ""), replace(probe_ip, "'", "")));
-		let m = match(raw, /time=([0-9.]+)[ \t]*ms/);
-		res_map[w.id] = { ok: m != null, rtt_ms: m ? +m[1] : null };
-	}
-	return res_map;
-}
-
-function read_dev_bytes(dev) {
-	let rx = +(trim(readfile('/sys/class/net/' + dev + '/statistics/rx_bytes') || '0'));
-	let tx = +(trim(readfile('/sys/class/net/' + dev + '/statistics/tx_bytes') || '0'));
-	return { rx: rx, tx: tx };
-}
-
+let one_shot = (ARGV[0] == '--once');
+let state_wans = {};
+let state_pools = {};
+let state_tcn_factors = {};
+let state_events = [];
 let prev_bytes = {};
-let history = {};
-let prev_state = {};
+let prev_sample_ts = 0;
+let history_ring = [];
+let last_probe_ts = 0;
+let last_tel_ts = 0;
+let last_learn_ts = 0;
+let learn_mem = learn.make_learn_memory();
+let ap_state = autopilot.load_autopilot_state() || autopilot.make_autopilot_state(time(), 72);
+let ap_dirty = false;
+let last_ap_flush_ts = time();
+let wan_tcn_seqs = {};
+let wan_base_rtts = {};
+let last_tcn_info = null;
+let cached_catalog = null;
+
+/* Preserve existing event log & pool runtime state across daemon reloads. */
+let prev_disk = hw.read_trackd_state();
+if (prev_disk) {
+	if (type(prev_disk.events) == 'array')
+		state_events = prev_disk.events;
+	if (type(prev_disk.pools) == 'object')
+		state_pools = prev_disk.pools;
+	if (type(prev_disk.tcn_factors) == 'object')
+		state_tcn_factors = prev_disk.tcn_factors;
+}
+let prev_tel = hw.read_telemetry_state();
+if (prev_tel && type(prev_tel.history) == 'array')
+	history_ring = prev_tel.history;
 
 while (true) {
+	let now = time();
 	let u = cursor();
-	let enabled = false, interval = 5, tcn_en = false, probe_ip = '223.5.5.5', probe_port = 443;
-	if (u && u.load('airoha_multiwan')) {
-		let g = u.get_all('airoha_multiwan', 'global') || {};
-		enabled = (g.enabled ?? '0') == '1';
-		interval = int(g.track_interval ?? '5');
-		if (interval < 2) interval = 2;
-		if (interval > 60) interval = 60;
-		tcn_en = (g.tcn_enabled ?? '0') == '1';
-		if (g.probe_ip && match(g.probe_ip, /^[0-9.]+$/)) probe_ip = g.probe_ip;
-		if (g.probe_port && match(g.probe_port, /^[0-9]+$/)) probe_port = int(g.probe_port);
+	let cfg = topo.load_config(u);
+	let g = cfg.global;
+
+	if (!g.enabled) {
+		write_state(state_wans, state_pools, state_tcn_factors, state_events, false);
+		if (one_shot)
+			exit(0);
+		sleep(5000);
+		continue;
 	}
 
-	if (!enabled)
-		break;
+	let probe_int = g.probe_interval || 5;
+	let tel_int = g.telemetry_interval || 2;
+	let force_probe = !!access(TRIGGER_PATH, 'r');
+	if (force_probe)
+		unlink(TRIGGER_PATH);
 
-	let wans = collect_wans();
-	let probes = probe_wans_tcn(wans, probe_ip, probe_port) ?? probe_wans_ping(wans, probe_ip);
-	let services = {};
-	let changed = false;
+	let do_probe = one_shot || force_probe || (last_probe_ts == 0) || ((now - last_probe_ts) >= probe_int);
+	let do_tel = one_shot || (last_tel_ts == 0) || ((now - last_tel_ts) >= tel_int);
 
-	for (let w in wans) {
-		let p = probes[w.id] || { ok: false, rtt_ms: null };
-		let b = read_dev_bytes(w.dev);
-		let pb = prev_bytes[w.id];
-		let rx_mbps = pb ? ((b.rx >= pb.rx ? b.rx - pb.rx : 0) * 8 / interval / 1e6) : 0.0;
-		let tx_mbps = pb ? ((b.tx >= pb.tx ? b.tx - pb.tx : 0) * 8 / interval / 1e6) : 0.0;
-		prev_bytes[w.id] = b;
+	if (!do_probe && !do_tel) {
+		sleep(1000);
+		continue;
+	}
 
-		if (!history[w.id]) history[w.id] = [];
-		let hist = history[w.id];
-		let rtt = p.rtt_ms != null ? p.rtt_ms : 150.0;
-		let prev_rtt = length(hist) > 0 ? hist[length(hist) - 1].raw_rtt : rtt;
-		let drtt = (rtt - prev_rtt) / 100.0;
-		if (drtt < -1.0) drtt = -1.0;
-		if (drtt > 1.0) drtt = 1.0;
-		push(hist, {
-			raw_rtt: rtt,
-			rx: rx_mbps / 1000.0 > 1.0 ? 1.0 : rx_mbps / 1000.0,
-			tx: tx_mbps / 1000.0 > 1.0 ? 1.0 : tx_mbps / 1000.0,
-			drtt: (drtt + 1.0) / 2.0,
-			jit: abs(rtt - prev_rtt) / 100.0 > 1.0 ? 1.0 : abs(rtt - prev_rtt) / 100.0,
-			loss: p.ok ? 0.0 : 1.0
+	let netifd = hw.read_netifd_interfaces();
+	let compiled = topo.compile_topology(cfg, {
+		present_ports: topo.present_lan_ports(),
+		iptv_v2: topo.inspect_iptv_v2(u),
+		qos_v2: topo.inspect_qos_v2(u),
+		existing_wans: topo.discover_existing_wans(u, netifd, cfg).by_iface
+	});
+	let svc_by_id = {};
+	for (let s in (compiled.services || []))
+		svc_by_id[s.id] = s;
+
+	let need_reload_rules = false;
+	let evict_list = [];
+
+	/* 1. Slow cadence: ICMP/TCP health probes + degraded/failover state machine */
+	if (do_probe) {
+		last_probe_ts = now;
+		for (let svc in compiled.services) {
+			if (!svc.enabled || !topo.is_route_mode(svc.mode))
+				continue;
+			let meta = compiled.service_meta[svc.id];
+			if (!meta || !meta.iface)
+				continue;
+
+			let sample = probe_service(svc, netifd[meta.iface], g.probe_timeout);
+			let res = track.evaluate_wan_sample(state_wans[svc.id], sample, {
+				down_threshold: g.down_threshold,
+				up_threshold: g.up_threshold,
+				degraded_loss_pct: svc.degraded_loss_pct,
+				degraded_latency_ms: svc.degraded_latency_ms,
+				recover_failback: g.recover_failback,
+				now: now
+			});
+
+			state_wans[svc.id] = res.state;
+			if (res.event)
+				state_events = track.append_event(state_events, svc.id, res.event);
+			if (res.route_changed)
+				need_reload_rules = true;
+			if (res.evict_hw && g.flush_hw_on_failover)
+				push(evict_list, svc.id);
+		}
+	}
+
+	/* 2. Fast cadence (2s): real-time per-WAN rate sampling, nft counters, overflow & lowest_latency evaluation */
+	if (do_tel) {
+		let dt = (prev_sample_ts > 0 && now > prev_sample_ts) ? (now - prev_sample_ts) : 0;
+		prev_sample_ts = now;
+		last_tel_ts = now;
+
+		let wan_tel = {};
+		let hist_wans = {};
+		let total_rx_bps = 0;
+		let total_tx_bps = 0;
+		let total_down_mbps = 0;
+		let total_up_mbps = 0;
+		let online_wans = 0;
+		let total_wans = 0;
+
+		let fe_flows = hw.parse_fe_flows(access(hw.PPE_DEBUG_DIR + '/bind', 'r') ? readfile(hw.PPE_DEBUG_DIR + '/bind') : null);
+		let acnt_g1 = hw.read_acnt_g1_wan_bytes();
+		let ct_off = hw.parse_conntrack_offload(access('/proc/net/nf_conntrack', 'r') ? readfile('/proc/net/nf_conntrack') : null);
+
+		for (let svc in compiled.services) {
+			if (!svc.enabled || !topo.is_route_mode(svc.mode))
+				continue;
+			let meta = compiled.service_meta[svc.id];
+			if (!meta || !meta.iface)
+				continue;
+			total_wans++;
+			let nif = netifd[meta.iface];
+			let l3_dev = (nif && nif.l3_device) || (nif && nif.device) || meta.l3_device || meta.device || '';
+			let st = state_wans[svc.id] || { status: (nif && nif.up) ? 'online' : 'offline', latency_ms: null, loss_pct: 0 };
+			if (st.status != 'offline' && nif && nif.up)
+				online_wans++;
+
+			let bc = hw.read_wan_bytes_with_acnt(l3_dev, meta.mark_id, acnt_g1);
+			let rx_bps = 0;
+			let tx_bps = 0;
+			let rx_total = bc ? bc.rx_bytes : 0;
+			let tx_total = bc ? bc.tx_bytes : 0;
+			if (bc && dt > 0 && exists(prev_bytes, svc.id)) {
+				let pb = prev_bytes[svc.id];
+				if (bc.rx_bytes >= pb.rx_bytes)
+					rx_bps = int(((bc.rx_bytes - pb.rx_bytes) * 8.0) / dt);
+				if (bc.tx_bytes >= pb.tx_bytes)
+					tx_bps = int(((bc.tx_bytes - pb.tx_bytes) * 8.0) / dt);
+			}
+			if (bc)
+				prev_bytes[svc.id] = bc;
+
+			let rx_util = (svc.down_mbps > 0) ? int((rx_bps * 100.0) / (svc.down_mbps * 1000000.0) + 0.5) : null;
+			let tx_util = (svc.up_mbps > 0) ? int((tx_bps * 100.0) / (svc.up_mbps * 1000000.0) + 0.5) : null;
+			if (rx_util != null && rx_util > 100)
+				rx_util = 100;
+			if (tx_util != null && tx_util > 100)
+				tx_util = 100;
+
+			total_rx_bps += rx_bps;
+			total_tx_bps += tx_bps;
+			total_down_mbps += (svc.down_mbps || 0);
+			total_up_mbps += (svc.up_mbps || 0);
+
+			let ct_wan = (nif && nif.ip4_addr && ct_off.by_reply_dst && ct_off.by_reply_dst[nif.ip4_addr])
+				? ct_off.by_reply_dst[nif.ip4_addr].hw_offload : 0;
+			let hw_out = (fe_flows.by_out && fe_flows.by_out[l3_dev]) ? fe_flows.by_out[l3_dev] : 0;
+			let hw_in = (fe_flows.by_in && fe_flows.by_in[l3_dev]) ? fe_flows.by_in[l3_dev] : 0;
+			let hw_flow_cnt = ct_wan > 0 ? ct_wan : (hw_out + hw_in);
+
+			wan_tel[svc.id] = {
+				id: svc.id,
+				name: svc.name,
+				device: l3_dev,
+				status: st.status,
+				up: !!(nif && nif.up),
+				rx_bps: rx_bps,
+				tx_bps: tx_bps,
+				rx_bytes: rx_total,
+				tx_bytes: tx_total,
+				hw_acnt: !!(bc && bc.hw_acnt),
+				down_mbps: svc.down_mbps || 0,
+				up_mbps: svc.up_mbps || 0,
+				rx_util_pct: rx_util,
+				tx_util_pct: tx_util,
+				latency_ms: st.latency_ms,
+				ewma_latency_ms: st.ewma_latency_ms,
+				loss_pct: st.loss_pct || 0,
+				hw_flows: hw_flow_cnt
+			};
+			hist_wans[svc.id] = {
+				rx_bps: rx_bps,
+				tx_bps: tx_bps,
+				latency_ms: st.latency_ms
+			};
+
+			/* Stage 3: Feed 2s normalized feature frame into per-WAN 1D-TCN rolling sequence */
+			if (st.latency_ms != null && st.latency_ms > 0) {
+				if (!exists(wan_base_rtts, svc.id) || st.latency_ms < wan_base_rtts[svc.id])
+					wan_base_rtts[svc.id] = st.latency_ms;
+				else
+					wan_base_rtts[svc.id] = wan_base_rtts[svc.id] * 0.995 + st.latency_ms * 0.005;
+			}
+			let frame = learn.build_tcn_feature_frame(wan_tel[svc.id], svc, wan_base_rtts[svc.id]);
+			if (!exists(wan_tcn_seqs, svc.id))
+				wan_tcn_seqs[svc.id] = [];
+			push(wan_tcn_seqs[svc.id], frame);
+			if (length(wan_tcn_seqs[svc.id]) > 20)
+				shift(wan_tcn_seqs[svc.id]);
+		}
+
+		/* Evaluate per-pool overflow & lowest_latency hysteresis */
+		let pools = compiled.pools || {};
+		for (let pid in keys(pools)) {
+			let pool = pools[pid];
+			if (!pool.enabled)
+				continue;
+			let pol = topo.normalize_pool_policy(pool.policy);
+			let cur_pr = state_pools[pid] || { overflow_active: false, overflow_sm: null, active_svc: null };
+
+			if (pol == 'overflow') {
+				let online_mems = filter(pool.members || [], m => {
+					let st = state_wans[m.service_id];
+					return (!st || st.status != 'offline') && exists(wan_tel, m.service_id);
+				});
+				if (length(online_mems) > 0) {
+					let min_p = online_mems[0].priority;
+					for (let m in online_mems) {
+						if (m.priority < min_p)
+							min_p = m.priority;
+					}
+					let max_util = 0;
+					for (let m in online_mems) {
+						if (m.priority != min_p)
+							continue;
+						let wt = wan_tel[m.service_id];
+						let u_rx = wt.rx_util_pct != null ? wt.rx_util_pct : 0;
+						let u_tx = wt.tx_util_pct != null ? wt.tx_util_pct : 0;
+						let u_eff = (pool.overflow_dir == 'rx') ? u_rx : ((pool.overflow_dir == 'tx') ? u_tx : (u_rx > u_tx ? u_rx : u_tx));
+						if (u_eff > max_util)
+							max_util = u_eff;
+					}
+					let ov = track.evaluate_overflow_state(cur_pr.overflow_sm, max_util, pool.overflow_pct);
+					cur_pr.overflow_sm = ov.state;
+					cur_pr.overflow_active = ov.state.active;
+					cur_pr.primary_util_pct = max_util;
+					if (ov.changed) {
+						need_reload_rules = true;
+						state_events = track.append_event(state_events, 'pool:' + pid, {
+							ts: now,
+							event: ov.state.active ? 'overflow' : 'online',
+							detail: sprintf(ov.state.active
+								? 'Primary tier reached %d%% (>= %d%%) -> spilling new flows to secondary WAN'
+								: 'Primary tier cooled to %d%% -> returning new flows to primary WAN',
+								max_util, pool.overflow_pct)
+						});
+					}
+				}
+			} else if (pol == 'lowest_latency') {
+				let cands = [];
+				for (let m in (pool.members || [])) {
+					let st = state_wans[m.service_id];
+					if (st && st.status != 'offline')
+						push(cands, { service_id: m.service_id, latency_ms: st.ewma_latency_ms != null ? st.ewma_latency_ms : st.latency_ms });
+				}
+				let ll = track.evaluate_lowest_latency_choice(cur_pr.active_svc, cands, pool.latency_hysteresis_ms);
+				if (ll.changed) {
+					cur_pr.active_svc = ll.active_svc;
+					need_reload_rules = true;
+					state_events = track.append_event(state_events, 'pool:' + pid, {
+						ts: now,
+						event: 'online',
+						detail: sprintf('Lowest-latency switch -> %s', ll.active_svc || '-')
+					});
+				} else {
+					cur_pr.active_svc = ll.active_svc;
+				}
+			}
+			state_pools[pid] = cur_pr;
+		}
+
+		/* 3. Stage 3 Autonomous Self-Learning Loop (~6s cadence: DPI O(delta) + Shared CDN + P2P/Elephant + 1D-TCN + Hot-/24 Affinity) */
+		let do_learn = one_shot || (last_learn_ts == 0) || ((now - last_learn_ts) >= 6);
+		if (do_learn) {
+			last_learn_ts = now;
+			if (!cached_catalog)
+				cached_catalog = catalog_mod.load_app_catalog();
+
+			let delta = learn.read_audit_log_delta_file(learn.DPI_AUDIT_LOG, learn_mem.last_seq, 512);
+			let raw_flows = access(learn.DPI_FLOWS_PROC, 'r') ? readfile(learn.DPI_FLOWS_PROC) : null;
+			learn_mem.last_seq = delta.max_seq;
+			let dpi_flows = learn.parse_dpi_flows(raw_flows, 512);
+
+			if (g.learn_enabled) {
+				let lres = learn.evaluate_dpi_learning(learn_mem, delta.events, dpi_flows, compiled, cfg, cached_catalog, { now: now });
+				if (length(lres.nft_cmds) > 0)
+					apply_nft_batch(lres.nft_cmds);
+
+				/* L3a: Pure-C11 1D-TCN congestion forecaster & idle-time L2-anchored SGD */
+				if (g.learn_tcn_enabled && access(learn.TCN_BIN, 'x')) {
+					let online_seqs = {};
+					let base_ws = {};
+					for (let sid in keys(wan_tel)) {
+						if (wan_tel[sid].status != 'offline' && exists(wan_tcn_seqs, sid)) {
+							online_seqs[sid] = wan_tcn_seqs[sid];
+							base_ws[sid] = (svc_by_id[sid] && svc_by_id[sid].weight) ? svc_by_id[sid].weight : 1;
+						}
+					}
+					let tcn_in = learn.build_tcn_stdin(online_seqs, base_ws);
+					let tcn_out = run_tcn_infer(tcn_in, !!g.learn_tcn_finetune);
+					if (tcn_out) {
+						last_tcn_info = tcn_out;
+						let db = learn.apply_tcn_weight_deadband(state_tcn_factors, tcn_out.wans || {});
+						if (db.changed) {
+							state_tcn_factors = db.factors;
+							need_reload_rules = true;
+						}
+					}
+				} else if (length(keys(state_tcn_factors)) > 0) {
+					state_tcn_factors = {};
+					need_reload_rules = true;
+				}
+
+				/* L3b: Low-budget hot-/24 RTT affinity probing (<= 3 probes/min, opt-in) */
+				if (g.learn_affinity_probe) {
+					let online_devs = [];
+					for (let sid in keys(wan_tel)) {
+						if (wan_tel[sid].status != 'offline' && wan_tel[sid].up && wan_tel[sid].device != '')
+							push(online_devs, { id: sid, dev: wan_tel[sid].device });
+					}
+					if (length(online_devs) >= 2) {
+						let cands = learn.pick_affinity_candidates(learn_mem, dpi_flows, cfg, now);
+						let aff_cmds = [];
+						for (let cand in cands) {
+							let rtts = {};
+							for (let od in online_devs) {
+								let pr = run_ping_probe(od.dev, cand.sample_ip, 1);
+								if (pr.ok && pr.latency_ms != null)
+									rtts[od.id] = pr.latency_ms;
+							}
+							let ares = learn.evaluate_affinity_probe(learn_mem, cand.slash24, rtts, now);
+							if (ares.promoted && ares.nft_cmd)
+								push(aff_cmds, ares.nft_cmd);
+						}
+						if (length(aff_cmds) > 0)
+							apply_nft_batch(aff_cmds);
+					}
+				}
+			}
+
+			let snap = learn.build_discovery_snapshot(learn_mem, dpi_flows, compiled, cfg, cached_catalog, last_tcn_info, now);
+			snap.learn_enabled = !!g.learn_enabled;
+			snap.tcn_enabled = !!(g.learn_enabled && g.learn_tcn_enabled);
+			snap.tcn_available = !!access(learn.TCN_BIN, 'x');
+			snap.tcn_factors = state_tcn_factors;
+			write_json_atomic(learn.LEARN_STATE_PATH, snap);
+
+			/* 3b. Stage 3b (v2.3): Auto-Pilot Trial & Auto-Classification (App/Domain TCP RTT) */
+			if (access(AP_RELOAD_PATH, 'r')) {
+				unlink(AP_RELOAD_PATH);
+				ap_state = autopilot.load_autopilot_state() || autopilot.make_autopilot_state(now, g.autopilot_trial_hours);
+				ap_dirty = false;
+			}
+			if (g.autopilot_enabled) {
+				ap_state.trial_hours = g.autopilot_trial_hours;
+				autopilot.ingest_dpi_candidates(ap_state, delta.events, dpi_flows, cached_catalog, cfg, learn_mem.shared_cdn_ips, now);
+				ap_dirty = true;
+
+				let wan_specs = [];
+				let online_wids = [];
+				for (let sid in keys(wan_tel)) {
+					if (wan_tel[sid].status != 'offline' && wan_tel[sid].up && wan_tel[sid].device != '') {
+						let meta = compiled.service_meta[sid] || {};
+						let nif = meta.iface ? netifd[meta.iface] : null;
+						push(online_wids, sid);
+						push(wan_specs, {
+							id: sid,
+							dev: wan_tel[sid].device,
+							src_ip: (nif && nif.ip4_addr) ? nif.ip4_addr : '',
+							mark_hex: meta.mark_hex || ''
+						});
+					}
+				}
+				if (length(online_wids) >= 2) {
+					let ap_targets = autopilot.pick_autopilot_probe_targets(ap_state, cfg, online_wids, now);
+					let ap_changed = false;
+					for (let t in ap_targets) {
+						let pres = run_multiwan_tcp_probe(t.sample_ip, t.sample_port, wan_specs, 900);
+						let rres = autopilot.record_autopilot_probe(ap_state, t.key, pres, cfg, now);
+						if (rres.changed) {
+							ap_changed = true;
+							if (rres.status == 'classified' && rres.recommended_wan != '') {
+								let cinfo = ap_state.candidates[t.key];
+								state_events = track.append_event(state_events, rres.recommended_wan, {
+									ts: now,
+									event: 'autopilot',
+									detail: sprintf('Auto-Pilot classified %s -> %s (saved %sms)',
+										(cinfo && cinfo.label) || t.key, rres.recommended_wan, '' + (rres.gain_ms || 0))
+								});
+							}
+						}
+					}
+					if (ap_changed) {
+						autopilot.save_autopilot_state(ap_state, topo.AUTOPILOT_PERSIST_PATH);
+						last_ap_flush_ts = now;
+						ap_dirty = false;
+						if ((g.autopilot_mode || 'auto') == 'auto')
+							need_reload_rules = true;
+					}
+				}
+				if (ap_dirty && (now - last_ap_flush_ts) >= autopilot.FLASH_FLUSH_INTERVAL) {
+					autopilot.save_autopilot_state(ap_state, topo.AUTOPILOT_PERSIST_PATH);
+					last_ap_flush_ts = now;
+					ap_dirty = false;
+				}
+			}
+			let ap_snap = autopilot.build_autopilot_snapshot(ap_state, cfg, compiled, state_wans, now);
+			write_json_atomic(topo.AUTOPILOT_RUNTIME_PATH, ap_snap);
+		}
+
+		let nft_tel = hw.read_nft_telemetry({ include_entries: false });
+		history_ring = track.push_ring_sample(history_ring, {
+			ts: now,
+			total_rx_bps: total_rx_bps,
+			total_tx_bps: total_tx_bps,
+			wans: hist_wans
+		}, track.MAX_TELEMETRY_SAMPLES);
+
+		write_json_atomic(topo.TELEMETRY_PATH, {
+			ok: true,
+			running: !one_shot,
+			updated: now,
+			interval: tel_int,
+			summary: {
+				total_rx_bps: total_rx_bps,
+				total_tx_bps: total_tx_bps,
+				total_down_mbps: total_down_mbps,
+				total_up_mbps: total_up_mbps,
+				online_wans: online_wans,
+				total_wans: total_wans,
+				fe_flows_total: fe_flows.total || 0,
+				fe_flows_v4: fe_flows.ipv4 || 0,
+				fe_flows_v6: fe_flows.ipv6 || 0,
+				sticky_total: nft_tel.sticky_total || 0,
+				dom_set_total: nft_tel.dom_set_total || 0,
+				p2p_packets: nft_tel.p2p_counters ? nft_tel.p2p_counters.packets : 0,
+				p2p_bytes: nft_tel.p2p_counters ? nft_tel.p2p_counters.bytes : 0,
+				p2p_ep_count: nft_tel.p2p_ep_count || 0
+			},
+			wans: wan_tel,
+			pools: state_pools,
+			nft: {
+				available: nft_tel.available,
+				svc_counters: nft_tel.svc_counters,
+				rule_counters: nft_tel.rule_counters,
+				sticky_hits: nft_tel.sticky_hits,
+				pool_picks: nft_tel.pool_picks,
+				sticky_counts: nft_tel.sticky_counts,
+				dom_set_counts: nft_tel.dom_set_counts || {},
+				dom24_set_counts: nft_tel.dom24_set_counts || {},
+				affinity_set_counts: nft_tel.affinity_set_counts || {},
+				affinity_counters: nft_tel.affinity_counters || {},
+				autopilot_set_counts: nft_tel.autopilot_set_counts || {},
+				autopilot_counters: nft_tel.autopilot_counters || {},
+				isp_set_counts: nft_tel.isp_set_counts || {},
+				split_dns_counters: nft_tel.split_dns_counters || {},
+				proxy_out_counters: nft_tel.proxy_out_counters
+			},
+			tcn: last_tcn_info,
+			history: history_ring
 		});
-		if (length(hist) > 16)
-			shift(hist);
-
-		if (prev_state[w.id] != null && prev_state[w.id] !== p.ok)
-			changed = true;
-		prev_state[w.id] = p.ok;
-
-		services[w.id] = {
-			dev: w.dev,
-			proto: w.proto,
-			ip4: w.ip4,
-			ok: p.ok,
-			status: p.ok ? 'online' : 'offline',
-			rtt_ms: p.rtt_ms,
-			rx_mbps: rx_mbps,
-			tx_mbps: tx_mbps
-		};
 	}
 
-	let tcn_res = null;
-	if (tcn_en && access(TCN_BIN, 'x') && length(wans) > 0) {
-		let doc = '';
-		for (let w in wans) {
-			let hist = history[w.id] || [];
-			doc += sprintf('WAN %s 10 0 0.0 1.0 %d\n', w.id, length(hist));
-			for (let s in hist)
-				doc += sprintf('%.4f %.4f %.4f %.4f %.4f\n', s.rx, s.tx, s.drtt, s.jit, s.loss);
+	write_state(state_wans, state_pools, state_tcn_factors, state_events, !one_shot);
+
+	if (need_reload_rules && access(APPLY_BIN, 'x')) {
+		system([APPLY_BIN, 'reload_rules']);
+		for (let sid in evict_list) {
+			system([APPLY_BIN, 'flush_wan', sid]);
+			state_events = track.append_event(state_events, sid, {
+				ts: time(),
+				event: 'flush',
+				detail: 'Evicted conntrack & FE hardware flows to prevent blackhole'
+			});
 		}
-		let tmp_in = STATE_DIR + '/tcn.in';
-		ensure_dir(STATE_DIR);
-		writefile(tmp_in, doc);
-		let raw_tcn = read_cmd(sprintf("%s infer --train < '%s'", TCN_BIN, tmp_in));
-		if (raw_tcn != '') {
-			try { tcn_res = json(raw_tcn); } catch (e) {}
-		}
+		write_state(state_wans, state_pools, state_tcn_factors, state_events, !one_shot);
 	}
 
-	if (changed && access(APPLY_BIN, 'x'))
-		system([APPLY_BIN, 'apply']);
+	if (one_shot)
+		exit(0);
 
-	ensure_dir(STATE_DIR);
-	let tmp = STATUS_FILE + '.tmp';
-	writefile(tmp, sprintf('%J\n', {
-		ts: time(),
-		enabled: enabled,
-		tcn_enabled: tcn_en,
-		probe_ip: probe_ip,
-		services: services,
-		tcn: tcn_res
-	}));
-	rename(tmp, STATUS_FILE);
-
-	sleep(interval);
+	sleep(1000);
 }

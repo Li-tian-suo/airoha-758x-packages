@@ -1,31 +1,64 @@
 {
 	"luci-app-airoha-multiwan": {
-		"description": "Grant access to the Airoha multi-WAN cockpit",
+		"description": "Grant access to AN7581 Multi-WAN, Port/VLAN Binding & Policy Steering control plane",
 		"read": {
 			"ubus": {
 				"luci.airoha-multiwan": [
-					"overview"
+					"status",
+					"preview",
+					"telemetry",
+					"list_sticky",
+					"simulate_route",
+					"list_app_catalog",
+					"isp_status",
+					"learn_status",
+					"autopilot_status",
+					"export_config",
+					"pro_inspect"
 				]
 			},
 			"uci": [
-				"network",
 				"airoha_multiwan"
 			]
 		},
 		"write": {
 			"ubus": {
 				"luci.airoha-multiwan": [
-					"addDial",
-					"deleteDial",
-					"attachBridge",
-					"detachBridge",
-					"addBinding",
-					"delBinding",
-					"setTracking"
+					"save_global",
+					"save_service",
+					"adopt_existing_wan",
+					"save_existing_wan",
+					"delete_service",
+					"save_port_binds",
+					"save_pool",
+					"delete_pool",
+					"save_rule",
+					"delete_rule",
+					"reorder_rules",
+					"save_ipset",
+					"delete_ipset",
+					"apply",
+					"rollback",
+					"flush_wan",
+					"flush_sticky",
+					"reset_counters",
+					"update_isp_db",
+					"reset_isp_db",
+					"save_isp_custom",
+					"pin_discovery",
+					"ignore_learned",
+					"unignore_learned",
+					"clear_learned",
+					"reset_tcn",
+					"probe_now",
+					"autopilot_probe_now",
+					"promote_autopilot",
+					"reset_autopilot",
+					"apply_scene_preset",
+					"import_config"
 				]
 			},
 			"uci": [
-				"network",
 				"airoha_multiwan"
 			]
 		}

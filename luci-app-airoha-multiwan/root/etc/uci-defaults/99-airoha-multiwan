@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+if [ ! -f /etc/config/airoha_multiwan ]; then
+	uci -q batch <<-EOF
+		set airoha_multiwan.global=global
+		set airoha_multiwan.global.enabled='0'
+		set airoha_multiwan.global.uplink_dev='pon0'
+		set airoha_multiwan.global.ui_mode='scene'
+		set airoha_multiwan.global.scene_preset='smart_agg'
+		commit airoha_multiwan
+	EOF
+else
+	# Seamlessly backfill v2.4 defaults onto legacy airoha_multiwan configs
+	old_int="$(uci -q get airoha_multiwan.global.track_interval)"
+	cur_int="$(uci -q get airoha_multiwan.global.probe_interval)"
+	[ -n "$old_int" ] && [ -z "$cur_int" ] && uci -q set airoha_multiwan.global.probe_interval="$old_int"
+	[ -z "$(uci -q get airoha_multiwan.global.uplink_dev)" ] && uci -q set airoha_multiwan.global.uplink_dev='pon0'
+	[ -z "$(uci -q get airoha_multiwan.global.ui_mode)" ] && uci -q set airoha_multiwan.global.ui_mode='scene'
+	[ -z "$(uci -q get airoha_multiwan.global.scene_preset)" ] && uci -q set airoha_multiwan.global.scene_preset='smart_agg'
+	[ -z "$(uci -q get airoha_multiwan.global.proxy_compat)" ] && uci -q set airoha_multiwan.global.proxy_compat='1'
+	[ -z "$(uci -q get airoha_multiwan.global.flush_hw_on_failover)" ] && uci -q set airoha_multiwan.global.flush_hw_on_failover='1'
+	uci -q commit airoha_multiwan
+fi
+
+rm -f /etc/nftables.d/80-airoha-multiwan.nft
+/etc/init.d/airoha-multiwan enable >/dev/null 2>&1 || true
+exit 0

@@ -1,13 +1,35 @@
-# SPDX-License-Identifier: GPL-2.0-only
-#
-# Configuration for luci-app-airoha-multiwan:
-#   - global: tracking & 1D-TCN congestion engine settings
-#   - binding: source-MAC to WAN steering (uses ctmark 0x00ff0000, isolated
-#     from kmod-airoha-dpi 0xff000000)
-
+# SPDX-License-Identifier: GPL-2.0-or-later
 config global 'global'
 	option enabled '0'
-	option track_interval '5'
-	option tcn_enabled '0'
-	option probe_ip '223.5.5.5'
-	option probe_port '443'
+	option uplink_dev 'pon0'
+	option manage_firewall '1'
+	option probe_interval '5'
+	option probe_timeout '2'
+	option down_threshold '3'
+	option up_threshold '2'
+	option flush_hw_on_failover '1'
+	option recover_failback '1'
+	option allow_lan_lockout '0'
+	option default_pool ''
+	option telemetry_interval '2'
+	option proxy_compat '1'
+	option proxy_outbound_mark ''
+	option proxy_outbound_target ''
+	option p2p_accel_enabled '0'
+	option p2p_accel_pool ''
+	option learn_enabled '1'
+	option learn_dpi_backfill '1'
+	option learn_slash24_promote '1'
+	option learn_elephant_p2p '1'
+	option learn_tcn_enabled '1'
+	option learn_tcn_finetune '1'
+	option learn_affinity_probe '0'
+	option ui_mode 'scene'
+	option scene_preset 'smart_agg'
+	option autopilot_enabled '0'
+	option autopilot_mode 'auto'
+	option autopilot_trial_hours '72'
+	option autopilot_min_samples '6'
+	option autopilot_min_adv_ms '15'
+	option autopilot_probe_budget '3'
+	option autopilot_max_rules '32'

@@ -1,6 +1,10 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-or-later
+
 [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || [ "$ACTION" = "ifdown" ] || exit 0
-en="$(uci -q get airoha_multiwan.global.enabled 2>/dev/null || echo 0)"
-[ "$en" = "1" ] || exit 0
-[ -x /usr/libexec/airoha-multiwan-apply ] && /usr/libexec/airoha-multiwan-apply apply >/dev/null 2>&1 || true
+[ -x /usr/libexec/airoha-multiwan-apply ] || exit 0
+
+enabled="$(uci -q get airoha_multiwan.global.enabled || echo 0)"
+[ "$enabled" = "1" ] || exit 0
+
+/usr/libexec/airoha-multiwan-apply sync_iface "$INTERFACE" "$ACTION" >/dev/null 2>&1 || true

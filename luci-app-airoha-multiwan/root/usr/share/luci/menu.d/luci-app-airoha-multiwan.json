@@ -1,77 +1,62 @@
 {
 	"admin/network/airoha-multiwan": {
-		"title": "Multi-WAN",
-		"order": 57,
+		"title": "Multi-WAN & Services",
+		"order": 24,
 		"action": {
 			"type": "firstchild"
 		},
 		"depends": {
-			"acl": [
-				"luci-app-airoha-multiwan"
-			]
+			"acl": [ "luci-app-airoha-multiwan" ]
 		}
 	},
+
 	"admin/network/airoha-multiwan/cockpit": {
-		"title": "Cockpit",
+		"title": "Overview & Cockpit",
 		"order": 10,
 		"action": {
 			"type": "view",
 			"path": "airoha-multiwan/cockpit"
-		},
-		"depends": {
-			"acl": [
-				"luci-app-airoha-multiwan"
-			]
 		}
 	},
+
+	"admin/network/airoha-multiwan/overview": {
+		"action": {
+			"type": "alias",
+			"path": "admin/network/airoha-multiwan/cockpit"
+		}
+	},
+
 	"admin/network/airoha-multiwan/services": {
-		"title": "Dial & Ports",
+		"title": "WAN & Port Services",
 		"order": 20,
 		"action": {
 			"type": "view",
 			"path": "airoha-multiwan/services"
-		},
-		"depends": {
-			"acl": [
-				"luci-app-airoha-multiwan"
-			]
 		}
 	},
+
 	"admin/network/airoha-multiwan/policy": {
-		"title": "Policy Steering",
+		"title": "Load Balance & Policy",
 		"order": 30,
 		"action": {
 			"type": "view",
 			"path": "airoha-multiwan/policy"
-		},
-		"depends": {
-			"acl": [
-				"luci-app-airoha-multiwan"
-			]
 		}
 	},
+
 	"admin/network/airoha-multiwan/settings": {
-		"title": "Health Probe",
+		"title": "Health & Settings",
 		"order": 40,
 		"action": {
 			"type": "view",
 			"path": "airoha-multiwan/settings"
-		},
-		"depends": {
-			"acl": [
-				"luci-app-airoha-multiwan"
-			]
 		}
 	},
+
 	"admin/onu/multiwan": {
 		"action": {
 			"type": "alias",
-			"path": "admin/network/airoha-multiwan"
-		},
-		"depends": {
-			"acl": [
-				"luci-app-airoha-multiwan"
-			]
+			"path": "admin/network/airoha-multiwan/cockpit"
 		}
 	}
 }
