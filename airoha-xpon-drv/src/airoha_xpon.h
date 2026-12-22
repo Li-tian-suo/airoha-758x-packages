@@ -57,6 +57,26 @@ enum airoha_xpon_ploam_state {
 
 struct airoha_pon_frontend;
 
+struct airoha_xpon_hw_mib {
+	bool primed;
+	u64 tx_ok_pkts_base, tx_ok_pkts_last;
+	u64 tx_ok_bytes_base, tx_ok_bytes_last;
+	u64 rx_ok_pkts_base, rx_ok_pkts_last;
+	u64 rx_ok_bytes_base, rx_ok_bytes_last;
+	u64 tx_drops;
+	u64 rx_drops;
+	u64 rx_errors;
+	u64 rx_over_errors;
+	u64 rx_crc_errors;
+	u64 rx_multicast;
+	u32 prev_tx_drops;
+	u32 prev_rx_drops;
+	u32 prev_rx_errors;
+	u32 prev_rx_over_errors;
+	u32 prev_rx_crc_errors;
+	u32 prev_rx_multicast;
+};
+
 struct airoha_xpon_dev {
 	struct device *dev;
 	struct net_device *netdev;
@@ -68,6 +88,8 @@ struct airoha_xpon_dev {
 	void __iomem *scu;	/* 0x1fb00000, 0x1000 */
 	int irq;
 	struct mutex lock;
+	spinlock_t mib_lock;
+	struct airoha_xpon_hw_mib hw_mib;
 	enum airoha_pon_mode mode;
 	u32 line_state;
 	u32 ploam_state;

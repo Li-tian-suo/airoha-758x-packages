@@ -747,16 +747,124 @@ int xpon_tconts_get(struct airoha_xpon_dev *p,
 	return 0;
 }
 
+static u64 xpon_fe_read_u64(void __iomem *fe, u32 reg_hi, u32 reg_lo)
+{
+	u32 hi, lo, hi2;
+
+	do {
+		hi = readl(fe + reg_hi);
+		lo = readl(fe + reg_lo);
+		hi2 = readl(fe + reg_hi);
+	} while (hi != hi2);
+
+	return ((u64)hi << 32) | lo;
+}
+
+static u64 xpon_mib_update_u64(u64 raw, u64 *base, u64 *last)
+{
+	if (raw < *last)
+		*base += *last;
+	*last = raw;
+	return *base + raw;
+}
+
+static void xpon_mib_update_u32(u32 val, bool primed, u32 *prev, u64 *acc)
+{
+	if (!primed)
+		*acc = val;
+	else
+		*acc += (u32)(val - *prev);
+	*prev = val;
+}
+
+static void xpon_collect_stats64(struct airoha_xpon_dev *p,
+				 struct net_device *ndev,
+				 struct rtnl_link_stats64 *stats)
+{
+	u64 sw_tx_pkts = ndev ? READ_ONCE(ndev->stats.tx_packets) : 0;
+	u64 sw_tx_bytes = ndev ? READ_ONCE(ndev->stats.tx_bytes) : 0;
+	u64 sw_rx_pkts = ndev ? READ_ONCE(ndev->stats.rx_packets) : 0;
+	u64 sw_rx_bytes = ndev ? READ_ONCE(ndev->stats.rx_bytes) : 0;
+	u64 sw_tx_drops = ndev ? READ_ONCE(ndev->stats.tx_dropped) : 0;
+	u64 sw_tx_errs = ndev ? READ_ONCE(ndev->stats.tx_errors) : 0;
+	void __iomem *fe = (p && p->bus) ? p->bus->fe_base : NULL;
+
+	if (fe) {
+		struct airoha_xpon_hw_mib *m = &p->hw_mib;
+		u64 hw_tx_pkts, hw_tx_bytes, hw_rx_pkts, hw_rx_bytes;
+
+		spin_lock_bh(&p->mib_lock);
+		hw_tx_pkts = xpon_mib_update_u64(
+			xpon_fe_read_u64(fe, AIROHA_FE_GDMA2_TX_OK_PKT_H_REG,
+					 AIROHA_FE_GDMA2_TX_OK_PKT_L_REG),
+			&m->tx_ok_pkts_base, &m->tx_ok_pkts_last);
+		hw_tx_bytes = xpon_mib_update_u64(
+			xpon_fe_read_u64(fe, AIROHA_FE_GDMA2_TX_OK_BYTE_H_REG,
+					 AIROHA_FE_GDMA2_TX_OK_BYTE_L_REG),
+			&m->tx_ok_bytes_base, &m->tx_ok_bytes_last);
+		hw_rx_pkts = xpon_mib_update_u64(
+			xpon_fe_read_u64(fe, AIROHA_FE_GDMA2_RX_OK_PKT_H_REG,
+					 AIROHA_FE_GDMA2_RX_OK_PKT_L_REG),
+			&m->rx_ok_pkts_base, &m->rx_ok_pkts_last);
+		hw_rx_bytes = xpon_mib_update_u64(
+			xpon_fe_read_u64(fe, AIROHA_FE_GDMA2_RX_OK_BYTE_H_REG,
+					 AIROHA_FE_GDMA2_RX_OK_BYTE_L_REG),
+			&m->rx_ok_bytes_base, &m->rx_ok_bytes_last);
+
+		xpon_mib_update_u32(readl(fe + AIROHA_FE_GDMA2_TX_DROP_REG),
+				    m->primed, &m->prev_tx_drops, &m->tx_drops);
+		xpon_mib_update_u32(readl(fe + AIROHA_FE_GDMA2_RX_DROP_REG),
+				    m->primed, &m->prev_rx_drops, &m->rx_drops);
+		xpon_mib_update_u32(readl(fe + AIROHA_FE_GDMA2_RX_ERRDROP_REG),
+				    m->primed, &m->prev_rx_errors, &m->rx_errors);
+		xpon_mib_update_u32(readl(fe + AIROHA_FE_GDMA2_RX_OVDROPCNT_REG),
+				    m->primed, &m->prev_rx_over_errors,
+				    &m->rx_over_errors);
+		xpon_mib_update_u32(readl(fe + AIROHA_FE_GDMA2_RX_CRC_ERR_REG),
+				    m->primed, &m->prev_rx_crc_errors,
+				    &m->rx_crc_errors);
+		xpon_mib_update_u32(readl(fe + AIROHA_FE_GDMA2_RX_MC_REG),
+				    m->primed, &m->prev_rx_multicast,
+				    &m->rx_multicast);
+		m->primed = true;
+
+		stats->tx_packets = max(hw_tx_pkts, sw_tx_pkts);
+		stats->tx_bytes = max(hw_tx_bytes, sw_tx_bytes);
+		stats->rx_packets = max(hw_rx_pkts, sw_rx_pkts);
+		stats->rx_bytes = max(hw_rx_bytes, sw_rx_bytes);
+		stats->tx_dropped = m->tx_drops + sw_tx_drops;
+		stats->tx_errors = sw_tx_errs;
+		stats->rx_dropped = m->rx_drops;
+		stats->rx_errors = m->rx_errors;
+		stats->rx_over_errors = m->rx_over_errors;
+		stats->rx_crc_errors = m->rx_crc_errors;
+		stats->multicast = m->rx_multicast;
+		spin_unlock_bh(&p->mib_lock);
+		return;
+	}
+
+	stats->tx_packets = sw_tx_pkts;
+	stats->tx_bytes = sw_tx_bytes;
+	stats->rx_packets = sw_rx_pkts;
+	stats->rx_bytes = sw_rx_bytes;
+	stats->tx_dropped = sw_tx_drops;
+	stats->tx_errors = sw_tx_errs;
+}
+
 int xpon_stats_get(struct airoha_xpon_dev *p,
 		   struct airoha_xpon_stats_snapshot *out)
 {
+	struct rtnl_link_stats64 st;
+
 	memset(out, 0, sizeof(*out));
 	if (!p->netdev)
 		return 0;
-	out->tx_packets = READ_ONCE(p->netdev->stats.tx_packets);
-	out->tx_bytes = READ_ONCE(p->netdev->stats.tx_bytes);
-	out->rx_packets = READ_ONCE(p->netdev->stats.rx_packets);
-	out->rx_bytes = READ_ONCE(p->netdev->stats.rx_bytes);
+	memset(&st, 0, sizeof(st));
+	xpon_collect_stats64(p, p->netdev, &st);
+	out->tx_packets = st.tx_packets;
+	out->tx_bytes = st.tx_bytes;
+	out->rx_packets = st.rx_packets;
+	out->rx_bytes = st.rx_bytes;
 	return 0;
 }
 
@@ -1892,11 +2000,10 @@ static void xpon_netdev_tx_timeout(struct net_device *ndev,
 static void xpon_netdev_get_stats64(struct net_device *ndev,
 				    struct rtnl_link_stats64 *stats)
 {
-	stats->tx_packets = READ_ONCE(ndev->stats.tx_packets);
-	stats->tx_bytes = READ_ONCE(ndev->stats.tx_bytes);
-	stats->rx_packets = READ_ONCE(ndev->stats.rx_packets);
-	stats->rx_bytes = READ_ONCE(ndev->stats.rx_bytes);
-	stats->tx_dropped = READ_ONCE(ndev->stats.tx_dropped);
+	struct airoha_xpon_netdev_priv *priv = netdev_priv(ndev);
+	struct airoha_xpon_dev *p = priv ? priv->xpon : NULL;
+
+	xpon_collect_stats64(p, ndev, stats);
 }
 
 static int xpon_netdev_set_mac_address(struct net_device *ndev, void *addr)
@@ -2393,7 +2500,12 @@ static void xpon_xg_mbi_monitor_locked(struct airoha_xpon_dev *p)
 		return;
 	}
 
-	rx_pkts = p->netdev ? READ_ONCE(p->netdev->stats.rx_packets) : 0;
+	{
+		struct rtnl_link_stats64 st = {};
+
+		xpon_collect_stats64(p, p->netdev, &st);
+		rx_pkts = st.rx_packets;
+	}
 
 	/* Track sustained healthy RX to clear prior escalation strikes. */
 	if (p->xg_mbi_consec_fails > 0 && !p->xg_mbi_overrun_seen) {
@@ -2556,7 +2668,12 @@ static void xpon_epon_mac_monitor_locked(struct airoha_xpon_dev *p)
 		return;
 	}
 
-	rx_pkts = p->netdev ? READ_ONCE(p->netdev->stats.rx_packets) : 0;
+	{
+		struct rtnl_link_stats64 st = {};
+
+		xpon_collect_stats64(p, p->netdev, &st);
+		rx_pkts = st.rx_packets;
+	}
 
 	if (p->epon_wedge_consec_fails > 0 && !p->epon_err_seen) {
 		if (!p->epon_healthy_since) {
@@ -2951,6 +3068,7 @@ static int xpon_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	p->dev = dev;
 	mutex_init(&p->lock);
+	spin_lock_init(&p->mib_lock);
 	mutex_init(&p->reopen_lock);
 	INIT_DELAYED_WORK(&p->recover_work, xpon_recover_work);
 	INIT_DELAYED_WORK(&p->reopen_work, xpon_reopen_work);
