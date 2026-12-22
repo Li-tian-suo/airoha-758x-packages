@@ -1,0 +1,18 @@
+{
+	"luci-app-airoha-fxs": {
+		"description": "Grant access to Airoha EN7581 FXS telephony, SIP and H.248 voice gateway, and optional 56k dial-up dashboard",
+		"read": {
+			"ubus": {
+				"luci.airoha-fxs": [ "status", "get_log" ]
+			},
+			"uci": [ "airoha_fxs_v90d", "airoha_h248" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.airoha-fxs": [ "set_hw", "selftest", "v90d_control", "h248_control", "sip_control", "sip_save" ],
+				"uci": [ "commit" ]
+			},
+			"uci": [ "airoha_fxs_v90d", "airoha_h248" ]
+		}
+	}
+}

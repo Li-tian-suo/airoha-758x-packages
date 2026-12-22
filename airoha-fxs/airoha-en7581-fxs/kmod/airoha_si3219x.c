@@ -495,8 +495,8 @@ retry:
 	}
 
 	dev_err(fxs->dev,
-		"Si32192 ISI probe failed after 15 attempts (last ID=0x%02x MSTRSTAT=0x%02x)\n",
-		id, mstr);
+		"Si32192 ISI probe failed after 15 attempts (last ID=0x%02x PCMTXHI=0x%02x MSTRSTAT=0x%02x SCRATCH=0x%08x)\n",
+		id, rd, mstr, scratch);
 	return -ENODEV;
 }
 

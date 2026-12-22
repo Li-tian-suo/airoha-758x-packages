@@ -1,0 +1,499 @@
+#!/usr/bin/env ucode
+// SPDX-License-Identifier: GPL-2.0-only
+'use strict';
+
+import { open, popen, access, stat, glob, readfile } from 'fs';
+import { cursor } from 'uci';
+
+const SYS_DIR = '/sys/class/fxs/fxs0';
+const RUN_DIR = '/var/run/airoha-fxs';
+const H248_STATUS_FILE = RUN_DIR + '/h248_status.json';
+const SIP_STATUS_FILE = RUN_DIR + '/sip_status.json';
+
+function read_text(path) {
+	let s = readfile(path);
+	return s != null ? trim(s) : null;
+}
+
+function write_text(path, val) {
+	let f = open(path, 'w');
+	if (!f)
+		return false;
+	let n = f.write(val);
+	let fl = (n != null && n >= 0) ? f.flush() : null;
+	f.close();
+	return (n != null && n >= 0 && fl != null);
+}
+
+function parse_stats(raw) {
+	let out = {};
+	if (!raw)
+		return out;
+	for (let line in split(raw, /\r?\n/)) {
+		let s = trim(line);
+		if (!length(s))
+			continue;
+		let ci = index(s, ':');
+		if (ci > 0) {
+			out[trim(substr(s, 0, ci))] = trim(substr(s, ci + 1));
+			continue;
+		}
+		for (let tok in split(s, /\s+/)) {
+			let ei = index(tok, '=');
+			if (ei > 0)
+				out[substr(tok, 0, ei)] = substr(tok, ei + 1);
+		}
+	}
+	return out;
+}
+
+function run_cmd(cmd) {
+	let p = popen(cmd, 'r');
+	if (!p)
+		return { ok: false, output: '' };
+	let out = p.read('all') || '';
+	let rc = p.close();
+	return { ok: (rc === 0), code: rc, output: trim(out) };
+}
+
+/* Single zero-fork /proc/[0-9]/comm scan for all FXS daemons. */
+function scan_fxs_daemons() {
+	let found = { v90d: false, h248: false, sip: false };
+	for (let p in (glob('/proc/[0-9]*/comm') || [])) {
+		let c = trim(readfile(p) || '');
+		if (c == 'fxs-v90d') found.v90d = true;
+		else if (c == 'fxs-h248d') found.h248 = true;
+		else if (c == 'fxs-sipd') found.sip = true;
+	}
+	return found;
+}
+
+function get_ppp_status() {
+	if (!stat('/sys/class/net/ppp-fxs0'))
+		return { up: false };
+	let res = run_cmd('ip -4 addr show dev ppp-fxs0 2>/dev/null | awk \'/inet /{print "ppp-fxs0", $2, $4; exit}\'');
+	if (!res.ok || !length(res.output))
+		return { up: false };
+	let parts = split(res.output, /\s+/);
+	return {
+		up: true,
+		iface: parts[0] || 'ppp-fxs0',
+		local_ip: parts[1] || '',
+		peer_ip: parts[2] || ''
+	};
+}
+
+function is_local_bind_addr(addr) {
+	if (!addr || addr === '127.0.0.1' || addr === '::1')
+		return true;
+	let res = run_cmd('ip -o addr show 2>/dev/null');
+	if (!res.ok || !length(res.output))
+		return false;
+	for (let line in split(res.output, /\n/)) {
+		let m = match(line, /\binet6?\s+([^\/[:space:]]+)/);
+		if (m && m[1] === addr)
+			return true;
+	}
+	return false;
+}
+
+function get_v90d_live_json(port, bind_addr) {
+	if (!port || port <= 0)
+		return null;
+	let host = (bind_addr === '::') ? '::1' : '127.0.0.1';
+	if (bind_addr && bind_addr !== '0.0.0.0' && bind_addr !== '::') {
+		if (!match(bind_addr, /^[0-9a-fA-F:.]+$/) || !is_local_bind_addr(bind_addr))
+			return null;
+		host = bind_addr;
+	}
+	let url_host = (index(host, ':') >= 0) ? `[${host}]` : host;
+	let res = run_cmd(`wget -q -T 1 -O - 'http://${url_host}:${port}/status.json' 2>/dev/null`);
+	if (!res.ok || !length(res.output))
+		return null;
+	try {
+		return json(res.output);
+	} catch (e) {
+		return null;
+	}
+}
+
+function read_json_file(path) {
+	let raw = read_text(path);
+	if (!raw)
+		return null;
+	try {
+		return json(raw);
+	} catch (e) {
+		return null;
+	}
+}
+
+function read_v90d_cfg() {
+	let u = cursor();
+	let sec = u.get_all('airoha_fxs_v90d', 'main') || {};
+	return {
+		enabled: sec.enabled || '0',
+		dial_tone: sec.dial_tone || 'us_dial',
+		ac_profile: sec.ac_profile || '600r',
+		law: sec.law || 'ulaw',
+		modem_mode: sec.modem_mode || 'v92',
+		quick_connect: sec.quick_connect || '1',
+		tx_dbm0: sec.tx_dbm0 || '-12',
+		local_ip: sec.local_ip || '192.168.1.250',
+		remote_ip: sec.remote_ip || '192.168.1.251',
+		dns_ip: sec.dns_ip || '192.168.1.1',
+		http_port: sec.http_port || '8056',
+		http_bind: sec.http_bind || '127.0.0.1',
+		record: sec.record || '1',
+		auto_firewall: sec.auto_firewall || '1',
+		verbose: sec.verbose || '1'
+	};
+}
+
+function read_h248_cfg() {
+	let u = cursor();
+	let sec = u.get_all('airoha_h248', 'main') || {};
+	return {
+		enabled: sec.enabled || '0',
+		interface: sec.interface || 'voip',
+		local_ip: sec.local_ip || '',
+		local_port: sec.local_port || '2944',
+		mgc_ip: sec.mgc_ip || '',
+		mgc_port: sec.mgc_port || '2944',
+		backup_mgc_ip: sec.backup_mgc_ip || '',
+		backup_mgc_port: sec.backup_mgc_port || '2944',
+		mid: sec.mid || '',
+		mid_format: sec.mid_format || 'angle',
+		term_id: sec.term_id || 'USER0010100',
+		rtp_prefix: sec.rtp_prefix || 'RTP/',
+		rtp_port: sec.rtp_port || '9000',
+		codec: sec.codec || 'pcma',
+		ac_profile: sec.ac_profile || 'cn',
+		dial_tone: sec.dial_tone || 'dial',
+		cid_format: sec.cid_format || 'mdmf',
+		proto_ver: sec.proto_ver || '2',
+		digit_timeout: sec.digit_timeout || '4',
+		max_digits: sec.max_digits || '11',
+		keepalive: sec.keepalive || '180',
+		use_timestamp: sec.use_timestamp || '1',
+		symmetric_rtp: sec.symmetric_rtp || '0',
+		allow_handoff: sec.allow_handoff || '0',
+		verbose: sec.verbose || '0'
+	};
+}
+
+function read_sip_cfg() {
+	let u = cursor();
+	let sec = u.get_all('airoha_sip', 'main') || {};
+	return {
+		enabled: sec.enabled || '0',
+		interface: sec.interface || 'voip',
+		local_ip: sec.local_ip || '',
+		local_port: sec.local_port || '5060',
+		server: sec.server || '',
+		server_port: sec.server_port || '5060',
+		p_preferred_identity: sec.p_preferred_identity || '0',
+		strict_port: sec.strict_port || '1',
+		telephone_event_pt: sec.telephone_event_pt || '0',
+		cid_format: sec.cid_format || 'sdmf',
+		immediate: sec.immediate || '',
+		user_agent: sec.user_agent || 'fxs-sipd/1.0',
+		backup_server_port: sec.backup_server_port || '5060',
+		backup_server: sec.backup_server || '',
+		outbound_proxy: sec.outbound_proxy || '',
+		outbound_proxy_port: sec.outbound_proxy_port || '5060',
+		domain: sec.domain || '',
+		username: sec.username || '',
+		auth_username: sec.auth_username || '',
+		/* Never return the password itself to the dashboard. */
+		password_set: !!(sec.password && length(sec.password) > 0),
+		expires: sec.expires || '3600',
+		rtp_port: sec.rtp_port || '9000',
+		codec: sec.codec || 'pcma',
+		ac_profile: sec.ac_profile || 'cn',
+		dial_tone: sec.dial_tone || 'dial',
+		digit_timeout: sec.digit_timeout || '4',
+		max_digits: sec.max_digits || '11',
+		keepalive: sec.keepalive || '180',
+		symmetric_rtp: sec.symmetric_rtp || '0',
+		verbose: sec.verbose || '0'
+	};
+}
+
+let _bin_cache = null;
+function get_bins() {
+	if (_bin_cache != null)
+		return _bin_cache;
+	_bin_cache = {
+		v90d: access('/usr/bin/fxs-v90d', 'x') === true,
+		h248: access('/usr/bin/fxs-h248d', 'x') === true,
+		sip: access('/usr/bin/fxs-sipd', 'x') === true,
+		ctl: access('/usr/sbin/airoha-fxs-ctl', 'x') === true
+			? '/usr/sbin/airoha-fxs-ctl'
+			: (access('/usr/bin/airoha-fxs-ctl', 'x') === true ? '/usr/bin/airoha-fxs-ctl' : null)
+	};
+	return _bin_cache;
+}
+
+return {
+	'luci.airoha-fxs': {
+		status: {
+			call: function() {
+				let present = (stat(SYS_DIR) != null);
+				let st = present ? parse_stats(read_text(SYS_DIR + '/stats')) : {};
+				let chip = present ? (read_text(SYS_DIR + '/chip') || '') : '';
+				let chip_id = present ? (read_text(SYS_DIR + '/chip_id') || '') : '';
+				let bus = present ? (read_text(SYS_DIR + '/bus') || 'ISI') : '';
+				let vbat_mv = present ? int(read_text(SYS_DIR + '/vbat_mv') || '0') : 0;
+				let state = present ? (read_text(SYS_DIR + '/state') || 'standby') : 'absent';
+				let hook = present ? (read_text(SYS_DIR + '/hook') === '1') : false;
+				let ring_raw = present ? (read_text(SYS_DIR + '/ring') || 'off') : 'off';
+				let ring_preset = present ? (read_text(SYS_DIR + '/ring_preset') || 'cn_25hz') : 'cn_25hz';
+				let tone = present ? (read_text(SYS_DIR + '/tone') || 'off') : 'off';
+				let dial_tone = present ? (read_text(SYS_DIR + '/dial_tone') || 'dial') : 'dial';
+				let ac_profile = present ? (read_text(SYS_DIR + '/ac_profile') || '600r') : '600r';
+				let highpass = present ? (read_text(SYS_DIR + '/highpass') === '1') : true;
+				let auto_mode = present ? (read_text(SYS_DIR + '/auto_mode') === '1') : true;
+				let loopback = present ? (read_text(SYS_DIR + '/loopback') === '1') : false;
+				let tx_gain_db = present ? int(read_text(SYS_DIR + '/tx_gain_db') || '0') : 0;
+				let rx_gain_db = present ? int(read_text(SYS_DIR + '/rx_gain_db') || '0') : 0;
+				let alsa_cards = read_text('/proc/asound/cards') || '';
+				let has_alsa = (index(lc(alsa_cards), 'fxs') >= 0 || index(lc(alsa_cards), 'airoha') >= 0);
+
+				let bins = get_bins();
+				let procs = scan_fxs_daemons();
+
+				let v90d_running = bins.v90d && procs.v90d;
+				let v90d_cfg = bins.v90d ? read_v90d_cfg() : null;
+				let port = v90d_cfg ? int(v90d_cfg.http_port || '8056') : 8056;
+				let bind_addr = v90d_cfg ? (v90d_cfg.http_bind || '127.0.0.1') : '127.0.0.1';
+				let v90d_live = (v90d_running && port > 0) ? get_v90d_live_json(port, bind_addr) : null;
+				let rec_stat = stat(RUN_DIR + '/last_call.raw');
+
+				let h248_running = bins.h248 && procs.h248;
+				let h248_cfg = bins.h248 ? read_h248_cfg() : null;
+				let h248_live = h248_running ? read_json_file(H248_STATUS_FILE) : null;
+
+				let sip_running = bins.sip && procs.sip;
+				let sip_cfg = bins.sip ? read_sip_cfg() : null;
+				let sip_live = sip_running ? read_json_file(SIP_STATUS_FILE) : null;
+
+				return {
+					present: present,
+					chrdev: (stat('/dev/fxs0') != null),
+					alsa: has_alsa,
+					chip: chip,
+					chip_id: chip_id,
+					bus: bus,
+					vbat_mv: vbat_mv,
+					channels: present ? 1 : 0,
+					state: state,
+					hook: hook,
+					ring: (ring_raw !== 'off' && ring_raw !== '0'),
+					ring_mode: ring_raw,
+					ring_preset: ring_preset,
+					tone: tone,
+					dial_tone: dial_tone,
+					ac_profile: ac_profile,
+					highpass: highpass,
+					auto_mode: auto_mode,
+					loopback: loopback,
+					tx_gain_db: tx_gain_db,
+					rx_gain_db: rx_gain_db,
+					rx_frames: int(st.rx_frames || '0'),
+					tx_frames: int(st.tx_frames || '0'),
+					rx_overruns: int(st.rx_overruns || '0'),
+					tx_underruns: int(st.tx_underruns || '0'),
+					dma_errors: int(st.dma_errors || '0'),
+					irq_count: int(st.irq_count || '0'),
+					v90d: {
+						installed: bins.v90d,
+						running: v90d_running,
+						config: v90d_cfg,
+						live: v90d_live,
+						ppp: v90d_running ? get_ppp_status() : { up: false },
+						has_recording: (rec_stat != null && rec_stat.size >= 248)
+					},
+					h248: {
+						installed: bins.h248,
+						running: h248_running,
+						config: h248_cfg,
+						live: h248_live
+					},
+					sip: {
+						installed: bins.sip,
+						running: sip_running,
+						config: sip_cfg,
+						live: sip_live
+					}
+				};
+			}
+		},
+		set_hw: {
+			args: {
+				ac_profile: '',
+				highpass: '',
+				dial_tone: '',
+				auto_mode: '',
+				tone: '',
+				ring: '',
+				ring_preset: '',
+				state: '',
+				tx_gain_db: '',
+				rx_gain_db: ''
+			},
+			call: function(req) {
+				if (stat(SYS_DIR) == null)
+					return { ok: false, error: 'FXS hardware not present' };
+
+				let procs = scan_fxs_daemons();
+				if (procs.sip)
+					return { ok: false, error: 'Stop SIP before changing the line settings' };
+				if (procs.h248)
+					return { ok: false, error: 'Stop H.248 before changing the line settings' };
+
+				let a = req.args || {};
+				let ok = true;
+				if (a.ac_profile && index(['600r', 'cn', 'raw'], a.ac_profile) >= 0)
+					ok = write_text(SYS_DIR + '/ac_profile', a.ac_profile) && ok;
+				if (a.highpass !== '' && index(['0', '1'], '' + a.highpass) >= 0)
+					ok = write_text(SYS_DIR + '/highpass', '' + a.highpass) && ok;
+				if (a.dial_tone && index(['dial', 'us_dial', 'jp_dial', 'off'], a.dial_tone) >= 0)
+					ok = write_text(SYS_DIR + '/dial_tone', a.dial_tone) && ok;
+				if (a.auto_mode !== '' && index(['0', '1'], '' + a.auto_mode) >= 0)
+					ok = write_text(SYS_DIR + '/auto_mode', '' + a.auto_mode) && ok;
+				if (a.tone && index(['off', 'dial', 'us_dial', 'jp_dial', 'busy', 'ringback', 'ced', '1khz'], a.tone) >= 0)
+					ok = write_text(SYS_DIR + '/tone', a.tone) && ok;
+				if (a.ring !== '' && a.ring != null) {
+					const ring_map = { '0': 'off', '1': 'cadence', '2': 'cont', 'off': 'off', 'cadence': 'cadence', 'cont': 'cont' };
+					let rv = ring_map['' + a.ring];
+					if (rv)
+						ok = write_text(SYS_DIR + '/ring', rv) && ok;
+				}
+				if (a.ring_preset && index(['cn_25hz', 'us_20hz'], a.ring_preset) >= 0)
+					ok = write_text(SYS_DIR + '/ring_preset', a.ring_preset) && ok;
+				if (a.state && index(['disconnect', 'standby', 'active', 'polrev'], a.state) >= 0)
+					ok = write_text(SYS_DIR + '/state', a.state) && ok;
+				if (a.tx_gain_db !== '' && a.tx_gain_db != null && match('' + a.tx_gain_db, /^-?[0-9]+$/)) {
+					let tg = int(a.tx_gain_db);
+					if (tg >= -24 && tg <= 12)
+						ok = write_text(SYS_DIR + '/tx_gain_db', '' + tg) && ok;
+				}
+				if (a.rx_gain_db !== '' && a.rx_gain_db != null && match('' + a.rx_gain_db, /^-?[0-9]+$/)) {
+					let rg = int(a.rx_gain_db);
+					if (rg >= -24 && rg <= 12)
+						ok = write_text(SYS_DIR + '/rx_gain_db', '' + rg) && ok;
+				}
+
+				return { ok: ok };
+			}
+		},
+		selftest: {
+			call: function() {
+				if (stat('/dev/fxs0') == null)
+					return { ok: false, output: '/dev/fxs0 not found' };
+				let procs = scan_fxs_daemons();
+				if (procs.v90d)
+					return { ok: false, output: 'Stop fxs-v90d before running hardware loopback self-test' };
+				if (procs.h248)
+					return { ok: false, output: 'Stop fxs-h248d before running hardware loopback self-test' };
+				if (procs.sip)
+					return { ok: false, output: 'Stop fxs-sipd before running hardware loopback self-test' };
+				let ctl = get_bins().ctl;
+				if (!ctl)
+					return { ok: false, output: 'airoha-fxs-ctl not installed' };
+				return run_cmd(ctl + ' loopback-test 2>&1');
+			}
+		},
+		v90d_control: {
+			args: { action: 'restart' },
+			call: function(req) {
+				if (access('/etc/init.d/airoha-fxs-v90d', 'x') !== true)
+					return { ok: false, error: 'airoha-fxs-v90d not installed' };
+				let act = req.args.action || 'restart';
+				if (index(['start', 'stop', 'restart', 'reload'], act) < 0)
+					return { ok: false, error: 'Invalid action' };
+				let procs = scan_fxs_daemons();
+				if (act !== 'stop' && procs.h248)
+					return { ok: false, error: 'Stop H.248 voice service (fxs-h248d) before starting 56k dial-up' };
+				if (act !== 'stop' && procs.sip)
+					return { ok: false, error: 'Stop SIP voice service (fxs-sipd) before starting 56k dial-up' };
+				return run_cmd(`/etc/init.d/airoha-fxs-v90d ${act} 2>&1`);
+			}
+		},
+		h248_control: {
+			args: { action: 'restart' },
+			call: function(req) {
+				if (access('/etc/init.d/airoha-fxs-h248', 'x') !== true)
+					return { ok: false, error: 'airoha-fxs-h248 not installed' };
+				let act = req.args.action || 'restart';
+				if (index(['start', 'stop', 'restart', 'reload'], act) < 0)
+					return { ok: false, error: 'Invalid action' };
+				let procs = scan_fxs_daemons();
+				if (act !== 'stop' && procs.v90d)
+					return { ok: false, error: 'Stop 56k dial-up service (fxs-v90d) before starting H.248 voice' };
+				if (act !== 'stop' && procs.sip)
+					return { ok: false, error: 'Stop SIP voice service (fxs-sipd) before starting H.248 voice' };
+				return run_cmd(`/etc/init.d/airoha-fxs-h248 ${act} 2>&1`);
+			}
+		},
+		sip_save: {
+			args: { settings: {} },
+			call: function(req) {
+				let settings = req.args.settings;
+				let config = 'airoha_sip';
+				let u = cursor();
+				if (type(settings) != 'object' || !u.get(config, 'main'))
+					return { ok: false, error: 'Missing SIP settings' };
+				let procs = scan_fxs_daemons();
+				if (settings.enabled == '1' && (procs.h248 || procs.v90d))
+					return { ok: false, error: 'Release the FXS line before enabling SIP' };
+				let allowed = read_sip_cfg();
+				for (let key, value in settings) {
+					if ((key != 'password' && !(key in allowed)) || key == 'password_set' ||
+					    type(value) != 'string' || length(value) > 255 || match(value, /[\r\n]/))
+						return { ok: false, error: 'Invalid SIP option' };
+					if (key == 'password' && !length(value))
+						continue;
+					if (length(value)) {
+						if (!u.set(config, 'main', key, value))
+							return { ok: false, error: 'Failed to set SIP option' };
+					} else if (u.get(config, 'main', key) != null) {
+						u.delete(config, 'main', key);
+					}
+				}
+				return { ok: u.commit(config) };
+			}
+		},
+		sip_control: {
+			args: { action: 'restart' },
+			call: function(req) {
+				if (access('/etc/init.d/airoha-fxs-sip', 'x') !== true)
+					return { ok: false, error: 'airoha-fxs-sip not installed' };
+				let act = req.args.action || 'restart';
+				if (index(['start', 'stop', 'restart', 'reload'], act) < 0)
+					return { ok: false, error: 'Invalid action' };
+				let procs = scan_fxs_daemons();
+				if (act !== 'stop' && procs.v90d)
+					return { ok: false, error: 'Stop 56k dial-up service (fxs-v90d) before starting SIP voice' };
+				if (act !== 'stop' && procs.h248)
+					return { ok: false, error: 'Stop H.248 voice service (fxs-h248d) before starting SIP voice' };
+				return run_cmd(`/etc/init.d/airoha-fxs-sip ${act} 2>&1`);
+			}
+		},
+		get_log: {
+			call: function() {
+				let v90 = run_cmd('logread -e fxs-v90d 2>/dev/null | tail -n 60');
+				let ppp = run_cmd('tail -n 40 ' + RUN_DIR + '/fxs-pppd.log 2>/dev/null');
+				let h248 = run_cmd('logread -e fxs-h248d 2>/dev/null | tail -n 80');
+				let sip = run_cmd('logread -e fxs-sipd 2>/dev/null | tail -n 80');
+				return {
+					v90d_log: v90.output || '',
+					pppd_log: ppp.output || '',
+					h248_log: h248.output || '',
+					sip_log: sip.output || ''
+				};
+			}
+		}
+	}
+};

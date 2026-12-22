@@ -232,6 +232,21 @@ int airoha_isi_init_hw(struct airoha_fxs *fxs)
 	if (fxs->legacy_chan_sel)
 		writel(0, fxs->isi_base + EN7581_ISI_CHAN_SEL);
 
+	/* Allow Si32192 ISI slave & PLL to lock onto running PCLK/FSYNC */
+	msleep(15);
+
+	{
+		u32 r_clk = 0, r_mux = 0, r_bus = 0;
+
+		airoha_chip_scu_read(fxs, EN7581_CHIP_SCU_VOIP_CLKSRC, &r_clk);
+		airoha_chip_scu_read(fxs, EN7581_CHIP_SCU_VOIP_PINMUX, &r_mux);
+		airoha_scu_read(fxs, EN7581_SCU_VOIP_BUS_MODE, &r_bus);
+		dev_info(fxs->dev,
+			 "ISI-SPI ready (CLKSRC=0x%08x PINMUX=0x%08x BUS=0x%08x CFG=0x%08x)\n",
+			 r_clk, r_mux, r_bus,
+			 readl(fxs->isi_base + EN7581_ISI_WRAPPER_CFG));
+	}
+
 	return 0;
 }
 

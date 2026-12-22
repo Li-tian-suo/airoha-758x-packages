@@ -26,7 +26,7 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&pcm_spi_pins>;
 		airoha,pcm-iface-ctrl = <0xf5051306>;
-		silabs,pcm-tx-slot-bit = <0>;
+		silabs,pcm-tx-slot-bit = <1>;
 		silabs,pcm-rx-slot-bit = <1>;
 		status = "okay";
 	};

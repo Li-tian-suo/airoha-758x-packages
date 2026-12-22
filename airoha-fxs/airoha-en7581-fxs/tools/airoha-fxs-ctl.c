@@ -298,7 +298,7 @@ static int cmd_loopback_test(const char *dev_path, int total_frames)
 	if (total_frames > 500)
 		total_frames = 500;
 
-	rx_cap_samples = (total_frames + 20) * FRAME_SAMPLES;
+	rx_cap_samples = (total_frames + 30) * FRAME_SAMPLES;
 	rx_all = calloc((size_t)rx_cap_samples, sizeof(int16_t));
 	if (!rx_all) {
 		fprintf(stderr, "error: out of memory\n");
@@ -356,11 +356,19 @@ static int cmd_loopback_test(const char *dev_path, int total_frames)
 		}
 	}
 
-	/* Drain tail frames for 100 ms */
+	/*
+	 * Wait for the 15-descriptor (150 ms) PCM1 TX DMA ring pipeline plus
+	 * the queued test burst to finish round-tripping through the SLIC.
+	 */
 	{
-		uint64_t drain_end = monotonic_ms() + 100ULL;
+		uint64_t drain_ms = (uint64_t)total_frames * 10ULL + 300ULL;
+		uint64_t drain_end = monotonic_ms() + drain_ms;
+		int target_rx = (total_frames + 20) * FRAME_SAMPLES;
 
-		while (!g_stop && monotonic_ms() < drain_end) {
+		if (target_rx > rx_cap_samples)
+			target_rx = rx_cap_samples;
+
+		while (!g_stop && rx_samples < target_rx && monotonic_ms() < drain_end) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			if (poll(&pfd, 1, 20) > 0 && (pfd.revents & POLLIN)) {
 				ssize_t r = read(fd, rx_frame, sizeof(rx_frame));
@@ -383,31 +391,39 @@ static int cmd_loopback_test(const char *dev_path, int total_frames)
 	}
 
 	/* Search for exact repeating 8-sample alignment window in second half */
+	int nonzero_matches = 0;
+
 	if (rx_samples >= 4 * FRAME_SAMPLES) {
 		int start = rx_samples / 2;
 		int check_len = rx_samples - start - 8;
 
 		for (lag = 0; lag < 8; lag++) {
 			int matches = 0;
+			int nz = 0;
 
 			for (i = 0; i < check_len; i++) {
-				if (rx_all[start + i] == pat8[(i + lag) & 7])
+				int16_t exp = pat8[(i + lag) & 7];
+				if (rx_all[start + i] == exp) {
 					matches++;
+					if (exp != 0)
+						nz++;
+				}
 			}
 			if (matches > exact_matches) {
 				exact_matches = matches;
+				nonzero_matches = nz;
 				best_lag = lag;
 			}
 		}
 	}
 
-	printf("Loopback test: tx_frames=%d rx_samples=%d peak=%d exact_matches=%d (phase=%d)\n",
-	       tx_sent, rx_samples, peak, exact_matches, best_lag);
+	printf("Loopback test: tx_frames=%d rx_samples=%d peak=%d exact_matches=%d (nonzero=%d phase=%d)\n",
+	       tx_sent, rx_samples, peak, exact_matches, nonzero_matches, best_lag);
 
 	if (tx_sent == total_frames && rx_samples >= FRAME_SAMPLES && peak > 1000) {
 		printf("RESULT: PASS (%s)\n",
-		       exact_matches >= FRAME_SAMPLES ?
-		       "bit-exact PCM loopback" : "non-zero signal loopback");
+		       (nonzero_matches >= FRAME_SAMPLES && peak == 16384) ?
+		       "bit-exact 16-bit PCM loopback" : "non-zero signal loopback");
 		rc = 0;
 	} else {
 		printf("RESULT: FAIL (insufficient audio or zero RX capture)\n");

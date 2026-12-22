@@ -35,7 +35,7 @@
 static int tx_slot_bit = -1;
 module_param(tx_slot_bit, int, 0444);
 MODULE_PARM_DESC(tx_slot_bit,
-		 "Override Si32192 PCM TX (capture) start PCLK bit offset (-1 = DT/default 0)");
+		 "Override Si32192 PCM TX (capture) start PCLK bit offset (-1 = DT/default 1)");
 
 static int rx_slot_bit = -1;
 module_param(rx_slot_bit, int, 0444);
@@ -1233,8 +1233,8 @@ static int airoha_fxs_parse_config(struct airoha_fxs *fxs)
 	u32 val;
 
 	fxs->pcm_iface_ctrl = EN7581_PCM_IFACE_CTRL_DEFAULT;
-	fxs->tx_slot_bit = 0;
-	fxs->rx_slot_bit = 1; /* XG2010G validated 1-PCLK playback alignment */
+	fxs->tx_slot_bit = 1; /* XG2010G validated 1-PCLK capture alignment (BIT_DELAY_1) */
+	fxs->rx_slot_bit = 1; /* XG2010G validated 1-PCLK playback alignment (BIT_DELAY_1) */
 	fxs->highpass = true;
 	fxs->default_dial_tone = FXS_TONE_DIAL;
 
@@ -1345,13 +1345,17 @@ static int airoha_fxs_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_unbind_scu;
 
-	/* Step 1: Configure SCU/CHIP_SCU and reset/enable ISI-SPI wrapper */
-	ret = airoha_isi_init_hw(fxs);
+	/*
+	 * Step 1: Start PCM1 interface clocks (PCLK 2.048 MHz / FSYNC 8 kHz)
+	 * FIRST because PCM1 soft reset (SCU_RST_CTRL1 BIT(11)) must complete
+	 * before ISI-SPI wrapper init and Si32192 PLL lock.
+	 */
+	ret = airoha_pcm_start_iface(fxs);
 	if (ret)
 		goto err_free_rings;
 
-	/* Step 2: Start PCM1 clocks BEFORE probing Si32192 over ISI */
-	ret = airoha_pcm_start_iface(fxs);
+	/* Step 2: Configure SCU/CHIP_SCU routing and reset/enable ISI-SPI wrapper */
+	ret = airoha_isi_init_hw(fxs);
 	if (ret)
 		goto err_free_rings;
 

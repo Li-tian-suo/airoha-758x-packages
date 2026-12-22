@@ -19,7 +19,7 @@ This document specifies the complete hardware register interface, bus protocol, 
 
 | Block | Physical Base | Register Offset | Name | Description / Required Value |
 |---|---|---|---|---|
-| `SCU` (`airoha,en7581-scu`) | `0x1fb00000` | `0x0094` | `SCU_VOIP_BUS_MODE` | Bits `[3:0]` select serial SLIC bus wrapper mode. Clear `[3:0]` and write `0x5` (`BIT(0) \| BIT(2)`) for ISI mode. |
+| `SCU` (`airoha,en7581-scu`) | `0x1fb00000` | `0x0094` | `SCU_VOIP_BUS_MODE` | Bits `[3:0]` select serial SLIC bus wrapper mode. Clear `[3:0]` and write `0xf` for ISI mode (`0x5` is ZSI/CSI mode). |
 | `SCU` | `0x1fb00000` | `0x0834` | `SCU_RST_CTRL1` | Active-high software reset control bits: `BIT(0)` = PCM1 ISI reset; `BIT(4)` = ISI-SPI wrapper reset; `BIT(11)` = PCM1 engine soft reset; `BIT(17)` = PCM2 ISI reset. |
 | `CHIP_SCU` (`airoha,en7581-chip-scu`) | `0x1fa20000` | `0x01d0` | `CHIP_SCU_VOIP_PINMUX` | Companion PCM/ISI pinmux register. Set `0x00000c01` (`BIT(0) \| BIT(10) \| BIT(11)`). |
 | `CHIP_SCU` | `0x1fa20000` | `0x0218` | `CHIP_SCU_VOIP_CLKSRC` | PCM/SPI clock-source and pad routing register. Update mask `0x003f3300`, target value `0x00031000` (preserves `pcm_spi` + `pcm_spi_cs1` mux bits `0x00030000` and enables PCM1 ISI route `BIT(12)`). |
@@ -40,7 +40,7 @@ The EN7581 exposes an integrated byte-oriented ISI serial wrapper at `0x1fbd1000
 
 #### ISI Bring-Up Sequence
 1. Apply `CHIP_SCU` pinmux/clock routing (`0x0218` mask `0x003f3300` -> `0x00031000`; `0x01d0` mask `0x00000c01` -> `0x00000c01`) and request optional DT `pinctrl` default state (`pcm_spi`, `pcm_spi_cs1`).
-2. Configure `SCU + 0x0094`: `(read & ~0x0fu) | 0x05u`.
+2. Configure `SCU + 0x0094`: `(read & ~0x0fu) | 0x0fu` (ISI mode; `0x05u` is ZSI/CSI).
 3. Pulse resets in `SCU + 0x0834` (each pulse: set bit, `usleep_range(5000, 6000)`, clear bit, `usleep_range(5000, 6000)`):
    - First `BIT(4)` (SPI wrapper reset)
    - Second `BIT(0)` (PCM1 ISI reset)
@@ -280,10 +280,10 @@ struct en7581_pcm_desc {
      ```
    - **XG2010G Hardware Audio Level Calibration**:
      Support optional runtime/module-param gain overrides (`rx_acgain` applied to RAM `0x0220` when non-zero; `tx_acgain` applied to RAM `0x0221` & `0x038a` when non-zero; plus `tx_gain_db` / `rx_gain_db` fixed-point integer dB scaling over the active AC profile's nominal `TXACGAIN`/`RXACGAIN`). On XG2010G, hardware-calibrated defaults when using standard handsets are `rx_acgain` overrideable (e.g. `0x05a6703e` for balanced earpiece volume) and capture gain trim (`tx_gain_db` default `0` dB on 600R flat for 56k/wideband unity, or `-13` dB selectable via sysfs/param to prevent handset acoustic echo feedback).
-6. **XG2010G PCM Bit-Offset Alignment (CRITICAL)**:
-   - On EN7581 PCM1 (`PCM_IFACE_CTRL = 0xf5051306`, CH0 at bit 0):
-     - **`PCMTX` (capture, SLIC -> SoC)** = **`0`** (`PCMTXLO = 0x00`, `PCMTXHI = 0x00`, `tx_edge = 0`)
-     - **`PCMRX` (playback, SoC -> SLIC)** = **`1`** (`PCMRXLO = 0x01`, `PCMRXHI` low bits = `0x00`) — this 1-PCLK receive-slot adjustment eliminates playback bit-slip distortion!
+6. **XG2010G PCM Bit-Offset Alignment (Silicon-Verified)**:
+   - On EN7581 PCM1 (`PCM_IFACE_CTRL = 0xf5051306`, `BIT(12) = 1` = 1-PCLK bit delay, CH0 at bit 0):
+     - **`PCMTX` (capture, SLIC -> SoC)** = **`1`** (`PCMTXLO = 0x01`, `PCMTXHI = 0x00`, `tx_edge = 0`)
+     - **`PCMRX` (playback, SoC -> SLIC)** = **`1`** (`PCMRXLO = 0x01`, `PCMRXHI` low bits = `0x00`) — silicon loopback verified 100% bit-exact across all 16 bits including LSB (`tx=0, rx=1` caused a 1-bit left shift / 2× overflow; `tx=0, rx=0` clipped the LSB).
    - Both offsets must be configurable via DT properties (`silabs,pcm-tx-slot-bit`, `silabs,pcm-rx-slot-bit`) and writable/readable module parameters (`tx_slot_bit`, `rx_slot_bit`).
 
 ### 3.5 Complete Zero-Blob Si32192 Bring-Up & Shutdown Sequence
@@ -398,7 +398,7 @@ fxs0: fxs@1fbd0000 {
     pinctrl-names = "default";
     pinctrl-0 = <&pcm_spi_pins>;
     airoha,pcm-iface-ctrl = <0xf5051306>;
-    silabs,pcm-tx-slot-bit = <0>;
+    silabs,pcm-tx-slot-bit = <1>;
     silabs,pcm-rx-slot-bit = <1>;
     status = "okay";
 };
