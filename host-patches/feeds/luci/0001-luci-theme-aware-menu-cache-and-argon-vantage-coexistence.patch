@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only
+luci: make menu index cache theme-aware and isolate Argon/Vantage menus
+
+- Hash /etc/config/luci into LuCI dispatcher pagetree indexcache key so
+  switching themes immediately re-evaluates UCI mediaurlbase depends.
+- Flush client sessionStorage menu cache in menu-argon.js on theme change
+  and hide Vantage's overview entry when rendering Argon sidebar.
+- Restrict System -> Argon Config menu entry to mediaurlbase == /luci-static/argon.
+
+diff --git a/modules/luci-base/ucode/dispatcher.uc b/modules/luci-base/ucode/dispatcher.uc
+index 91b17a3..4d8d4e6 100644
+--- a/modules/luci-base/ucode/dispatcher.uc
++++ b/modules/luci-base/ucode/dispatcher.uc
+@@ -364,7 +364,7 @@ function build_pagetree() {
+ 	let cachefile;
+ 
+ 	if (indexcache) {
+-		cachefile = sprintf('%s.%08x.json', indexcache, hash_filelist(files));
++		cachefile = sprintf('%s.%08x.json', indexcache, hash_filelist([ ...files, '/etc/config/luci' ]));
+ 
+ 		let res = read_cachefile(cachefile, read_jsonfile);
+ 
+diff --git a/themes/luci-theme-argon/htdocs/luci-static/resources/menu-argon.js b/themes/luci-theme-argon/htdocs/luci-static/resources/menu-argon.js
+index 6f0c90b..a7eee64 100644
+--- a/themes/luci-theme-argon/htdocs/luci-static/resources/menu-argon.js
++++ b/themes/luci-theme-argon/htdocs/luci-static/resources/menu-argon.js
+@@ -203,6 +203,15 @@ return baseclass.extend({
+ 	__init__: function () {
+ 		this.bindSidebarToggle();
+ 		this.patchDynamicListFocus();
++		try {
++			var curMedia = (L.env && L.env.media) || '';
++			if (curMedia && sessionStorage.getItem('luci-menu-media') !== curMedia) {
++				if (ui.menu && typeof ui.menu.flushCache === 'function')
++					ui.menu.flushCache();
++				ui.menu.menu = null;
++				sessionStorage.setItem('luci-menu-media', curMedia);
++			}
++		} catch (e) {}
+ 		ui.menu.load().then(L.bind(this.render, this));
+ 	},
+ 
+@@ -388,6 +397,11 @@ return baseclass.extend({
+ 		// Generate menu items for each child
+ 		for (var i = 0; i < children.length; i++) {
+ 			var child = children[i];
++			if (currentLevel === 1 && child.name === 'dashboard' &&
++				child.action && child.action.type === 'view' &&
++				child.action.path === 'vantage/overview') {
++				continue;
++			}
+ 			var isActive = (
+ 				(L.env.dispatchpath[currentLevel] === child.name) && 
+ 				(L.env.dispatchpath[currentLevel - 1] === tree.name)
+diff --git a/themes/luci-theme-argon/root/usr/share/luci/menu.d/luci-app-argon-config.json b/themes/luci-theme-argon/root/usr/share/luci/menu.d/luci-app-argon-config.json
+index 7a1e349..a8a6120 100644
+--- a/themes/luci-theme-argon/root/usr/share/luci/menu.d/luci-app-argon-config.json
++++ b/themes/luci-theme-argon/root/usr/share/luci/menu.d/luci-app-argon-config.json
+@@ -8,7 +8,14 @@
+ 		},
+ 		"depends": {
+ 			"acl": [ "luci-app-argon-config" ],
+-			"uci": { "argon": true }
++			"uci": {
++				"argon": true,
++				"luci": {
++					"main": {
++						"mediaurlbase": "/luci-static/argon"
++					}
++				}
++			}
+ 		}
+ 	}
+ }
