@@ -2066,6 +2066,8 @@ export function build_app_plan(enabled, app_sections, catalog) {
 		let udp_list = sort(keys(udp_set));
 		total_ports += length(tcp_list) + length(udp_list);
 
+		let ctm_hex = sprintf('0x%08x', 0x08000000 | ((cos & 7) << 24));
+		let ctm_stmt = `ct mark set ct mark & 0xf0ffffff | ${ctm_hex}`;
 		for (let pair in [['tcp', tcp_list], ['udp', udp_list]]) {
 			let l4 = pair[0];
 			let plist = pair[1];
@@ -2077,14 +2079,14 @@ export function build_app_plan(enabled, app_sections, catalog) {
 					let target_stmts = is_app ? app_rule_stmts : cat_rule_stmts;
 					if (dscp_set != null) {
 						for (let fam in ['ip', 'ip6']) {
-							let s = `\t\tmeta nfproto ${fam == 'ip' ? 'ipv4' : 'ipv6'} ${l4} ${dir_key} ${expr} ${fam} dscp set ${dscp_set} counter meta priority set 0:${cos} return comment "${tag}"`;
+							let s = `\t\tmeta nfproto ${fam == 'ip' ? 'ipv4' : 'ipv6'} ${l4} ${dir_key} ${expr} ${fam} dscp set ${dscp_set} ${ctm_stmt} counter meta priority set 0:${cos} return comment "${tag}"`;
 							if (!exists(seen_stmt, s)) {
 								seen_stmt[s] = true;
 								push(target_stmts, s);
 							}
 						}
 					} else {
-						let s = `\t\t${l4} ${dir_key} ${expr} counter meta priority set 0:${cos} return comment "${tag}"`;
+						let s = `\t\t${l4} ${dir_key} ${expr} ${ctm_stmt} counter meta priority set 0:${cos} return comment "${tag}"`;
 						if (!exists(seen_stmt, s)) {
 							seen_stmt[s] = true;
 							push(target_stmts, s);
@@ -2138,10 +2140,12 @@ export function build_app_plan(enabled, app_sections, catalog) {
 
 		let d4 = dscp_set != null ? ` ip dscp set ${dscp_set}` : '';
 		let d6 = dscp_set != null ? ` ip6 dscp set ${dscp_set}` : '';
-		push(dom_stmts, `\t\tip daddr @${set4}${d4} counter meta priority set 0:${cos} return comment "${tag}"`);
-		push(dom_stmts, `\t\tip saddr @${set4}${d4} counter meta priority set 0:${cos} return comment "${tag}"`);
-		push(dom_stmts, `\t\tip6 daddr @${set6}${d6} counter meta priority set 0:${cos} return comment "${tag}"`);
-		push(dom_stmts, `\t\tip6 saddr @${set6}${d6} counter meta priority set 0:${cos} return comment "${tag}"`);
+		let ctm_hex = sprintf('0x%08x', 0x08000000 | ((cos & 7) << 24));
+		let ctm_stmt = `ct mark set ct mark & 0xf0ffffff | ${ctm_hex}`;
+		push(dom_stmts, `\t\tip daddr @${set4}${d4} ${ctm_stmt} counter meta priority set 0:${cos} return comment "${tag}"`);
+		push(dom_stmts, `\t\tip saddr @${set4}${d4} ${ctm_stmt} counter meta priority set 0:${cos} return comment "${tag}"`);
+		push(dom_stmts, `\t\tip6 daddr @${set6}${d6} ${ctm_stmt} counter meta priority set 0:${cos} return comment "${tag}"`);
+		push(dom_stmts, `\t\tip6 saddr @${set6}${d6} ${ctm_stmt} counter meta priority set 0:${cos} return comment "${tag}"`);
 
 		for (let chunk in chunk_array(dlist, 10))
 			push(dns_lines, `nftset=/${join('/', chunk)}/4#inet#fw4#${set4},6#inet#fw4#${set6}`);

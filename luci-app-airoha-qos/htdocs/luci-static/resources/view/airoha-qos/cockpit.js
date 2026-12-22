@@ -143,21 +143,33 @@ return view.extend({
 
 			/* 2. 8-Queue Hardware Telemetry & Hot Weight Presets */
 			var totalFlows = Math.max(1, fe.total || 0);
+			var cosPktsArr = Array.isArray(nft.cos_packets) ? nft.cos_packets : null;
+			var totalNftPkts = 0;
+			if (cosPktsArr) {
+				for (var ti = 0; ti < 8; ti++)
+					totalNftPkts += Number(cosPktsArr[ti] || 0);
+			}
 			var qRows = [];
 			for (var c = 7; c >= 0; c--) {
 				var role = roles.filter(function(r) { return r.cos === c; })[0] || { tag: 'Q' + c, name: 'Queue ' + c };
 				var cnt = (fe.cos_counts && fe.cos_counts[c]) || 0;
-				var pct = fe.total > 0 ? Math.round((cnt / totalFlows) * 100) : 0;
 				var dpiHits = ((nft.rules || {})['__dpi_q' + c] || {}).packets || 0;
 				var manHits = ((nft.rules || {})['__manual_q' + c] || {}).packets || 0;
+				var nftHits = cosPktsArr ? Number(cosPktsArr[c] || 0) : (dpiHits + manHits);
+				var pct = fe.total > 0
+					? Math.round((cnt / totalFlows) * 100)
+					: (totalNftPkts > 0 ? Math.round((nftHits / totalNftPkts) * 100) : 0);
+				var pktStr = nftHits >= 10000
+					? ((nftHits / 1000).toFixed(1) + 'kp')
+					: (nftHits + 'p');
 				qRows.push(E('div', { class: 'aq-q-row' }, [
 					qos.queueTag(c),
 					E('span', { class: 'aq-q-name', style: 'font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, [_(role.name)]),
-					E('div', { class: 'aq-q-bar', title: cnt + ' flows (' + pct + '%)' }, [
+					E('div', { class: 'aq-q-bar', title: cnt + ' flows (' + pct + '%)' + (nftHits > 0 ? (' · ' + nftHits + ' pkts') : '') }, [
 						E('span', { class: 'q' + c, style: 'width:' + pct + '%' })
 					]),
 					E('span', { class: 'aq-mono', style: 'text-align:right;color:var(--aq-muted)' }, [
-						'%d (%d%%)%s'.format(cnt, pct, (dpiHits + manHits) > 0 ? (' · ' + (dpiHits + manHits) + 'p') : '')
+						'%d (%d%%)%s'.format(cnt, pct, nftHits > 0 ? (' · ' + pktStr) : '')
 					])
 				]));
 			}

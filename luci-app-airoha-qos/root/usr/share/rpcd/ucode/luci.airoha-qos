@@ -671,7 +671,15 @@ function count_nft_set_elems(nft, set_name) {
 }
 
 function read_nft_stats() {
-	let out = { active: false, dpi_gate: false, rules: {}, app_sets: {}, app_ip_total: 0 };
+	let out = {
+		active: false,
+		dpi_gate: false,
+		rules: {},
+		app_sets: {},
+		app_ip_total: 0,
+		cos_packets: [0, 0, 0, 0, 0, 0, 0, 0],
+		cos_bytes: [0, 0, 0, 0, 0, 0, 0, 0]
+	};
 	let nft = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : (access('/sbin/nft', 'x') ? '/sbin/nft' : null);
 	if (!nft)
 		return out;
@@ -695,14 +703,63 @@ function read_nft_stats() {
 						dom_cos[ch] = true;
 				}
 				let rec = out.rules[key] || { packets: 0, bytes: 0, instances: 0 };
+				let rule_pkts = 0, rule_bytes = 0;
+				let rule_cos = -1, jhash_cos = null;
 				rec.instances++;
 				for (let ex in (item.rule.expr || [])) {
 					if (type(ex.counter) == 'object') {
-						rec.packets += +(ex.counter.packets || 0);
-						rec.bytes += +(ex.counter.bytes || 0);
+						rule_pkts += +(ex.counter.packets || 0);
+						rule_bytes += +(ex.counter.bytes || 0);
+					}
+					if (type(ex.mangle) == 'object' &&
+					    type(ex.mangle.key) == 'object' &&
+					    type(ex.mangle.key.meta) == 'object' &&
+					    ex.mangle.key.meta.key == 'priority') {
+						let v = ex.mangle.value;
+						if (v == 'none') {
+							rule_cos = 0;
+						} else if (type(v) == 'string' && substr(v, 0, 2) == '0:' && length(v) == 3) {
+							let ch = substr(v, 2, 1);
+							if (ch >= '0' && ch <= '7')
+								rule_cos = +ch;
+						} else if (type(v) == 'object' && type(v.map) == 'object' &&
+						           type(v.map.data) == 'object' && type(v.map.data.set) == 'array') {
+							let list = [];
+							for (let pair in v.map.data.set) {
+								if (type(pair) == 'array' && length(pair) >= 2) {
+									let pv = pair[1];
+									if (pv == 'none')
+										push(list, 0);
+									else if (type(pv) == 'string' && substr(pv, 0, 2) == '0:' && length(pv) == 3) {
+										let ch = substr(pv, 2, 1);
+										if (ch >= '0' && ch <= '7')
+											push(list, +ch);
+									}
+								}
+							}
+							if (length(list) > 0)
+								jhash_cos = list;
+						}
 					}
 				}
+				rec.packets += rule_pkts;
+				rec.bytes += rule_bytes;
 				out.rules[key] = rec;
+				if (rule_pkts > 0 || rule_bytes > 0) {
+					if (rule_cos >= 0 && rule_cos <= 7) {
+						out.cos_packets[rule_cos] += rule_pkts;
+						out.cos_bytes[rule_cos] += rule_bytes;
+					} else if (jhash_cos != null) {
+						let n = length(jhash_cos);
+						let qp = int(rule_pkts / n), rp = rule_pkts % n;
+						let qb = int(rule_bytes / n), rb = rule_bytes % n;
+						for (let idx = 0; idx < n; idx++) {
+							let c = jhash_cos[idx];
+							out.cos_packets[c] += qp + (idx < rp ? 1 : 0);
+							out.cos_bytes[c] += qb + (idx < rb ? 1 : 0);
+						}
+					}
+				}
 			}
 		}
 	}
@@ -795,19 +852,22 @@ function read_fe_qos_summary() {
 			return null;
 		let total = 0, bound = 0, learning = 0, packets = 0, bytes = 0;
 		let cos_explicit = 0, cos_high = 0, cos_normal = 0, cos_low = 0;
-		let cos_counts = [0, 0, 0, 0, 0, 0, 0, 0];
+		let hw_cos_counts = [0, 0, 0, 0, 0, 0, 0, 0];
+		let hw_explicit = 0;
 		let src_text = entries_raw != null ? entries_raw : bind_raw;
 		for (let line in split(trim(src_text), '\n')) {
 			let s = trim(line);
 			if (s == '')
 				continue;
 			let up = uc(s);
+			let is_bound = false;
 			if (index(up, 'UNB') >= 0 || index(up, 'LEARN') >= 0) {
 				total++;
 				learning++;
 			} else if (index(up, 'BND') >= 0 || index(up, 'BOUND') >= 0) {
 				total++;
 				bound++;
+				is_bound = true;
 			} else if (index(up, 'FIN') >= 0 || match(s, /^[0-9a-fA-F]{4,6}\s+/) != null) {
 				total++;
 			}
@@ -822,17 +882,81 @@ function read_fe_qos_summary() {
 				let ch = substr(s, ci + 5, 1);
 				if (ch >= '0' && ch <= '7') {
 					let c = +ch;
-					cos_counts[c]++;
-					cos_explicit++;
-					if (c >= 5) cos_high++;
-					else if (c >= 2) cos_normal++;
-					else cos_low++;
+					hw_cos_counts[c]++;
+					hw_explicit++;
+				}
+			} else if (is_bound) {
+				let di = index(s, ' data=');
+				if (di >= 0) {
+					let hstr = substr(s, di + 6, 8);
+					let qd = hex(hstr);
+					if (qd != null) {
+						/* AIROHA_FOE_QID is bits [10:8] of FOE data word. */
+						let c = (qd >> 8) & 0x7;
+						hw_cos_counts[c]++;
+						if (c != 0)
+							hw_explicit++;
+					}
 				}
 			}
 		}
+
+		/*
+		 * If the running PPE kernel already stamps hardware AIROHA_FOE_QID
+		 * into FOE data[10:8], use those silicon per-queue counts directly.
+		 * Otherwise fall back to live conntrack QoS marks (DPI/manual/default)
+		 * so the 8-VoQ telemetry reflects active routed/offloaded flows.
+		 */
+		let cos_counts = hw_cos_counts;
+		let flow_total = bound;
+		let source = 'ppe_hw_qid';
+		if (hw_explicit == 0) {
+			let ctx_def = cursor();
+			ctx_def.load('airoha_qos');
+			let def_cos = +(ctx_def.get('airoha_qos', 'global', 'default_cos') ?? 2);
+			if (def_cos < 0 || def_cos > 7)
+				def_cos = 2;
+			let ct_cos = [0, 0, 0, 0, 0, 0, 0, 0];
+			let ct_total = 0, ct_exp = 0;
+			let ct_raw = readfile('/proc/net/nf_conntrack') || '';
+			for (let cline in split(ct_raw, '\n')) {
+				if (cline == '')
+					continue;
+				let is_hw = index(cline, '[HW_OFFLOAD]') >= 0;
+				let is_ok = is_hw || index(cline, '[ASSURED]') >= 0;
+				let mm = match(cline, /\bmark=([0-9]+)/);
+				let mk = mm != null ? +mm[1] : 0;
+				if ((mk & 0x08000000) != 0) {
+					let c = (mk >> 24) & 7;
+					ct_cos[c]++;
+					ct_total++;
+					ct_exp++;
+				} else if (is_hw || (is_ok && (mk & 0x80000000) != 0)) {
+					ct_cos[def_cos]++;
+					ct_total++;
+				}
+			}
+			if (ct_total > 0) {
+				cos_counts = ct_cos;
+				flow_total = ct_total;
+				cos_explicit = ct_exp;
+				source = 'conntrack_qos';
+			} else {
+				source = 'ppe_debugfs';
+			}
+		} else {
+			cos_explicit = hw_explicit;
+		}
+		for (let q = 0; q < 8; q++) {
+			let v = cos_counts[q];
+			if (q >= 5) cos_high += v;
+			else if (q >= 2) cos_normal += v;
+			else cos_low += v;
+		}
 		let res = {
-			source: 'ppe_debugfs',
-			total,
+			source,
+			total: flow_total,
+			ppe_total: total,
 			bound,
 			learning,
 			packets,

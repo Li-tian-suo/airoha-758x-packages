@@ -1,0 +1,100 @@
+From: Airoha Clean-Room Maintenance <dev@airoha-cleanroom.local>
+Subject: [PATCH] net: airoha: propagate DPI/conntrack QoS queue (AIROHA_FOE_QID) into PPE offload
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Carry the resolved 8-VoQ QoS queue (0..7) in unused upper bits of
+airoha_acnt_target.flags (ABI-compatible, zero struct layout change) and
+apply both FLOW_ACTION_PRIORITY and AIROHA_ACNT_TGT_HAS_QID to
+AIROHA_FOE_QID in airoha_ppe_flow_offload_replace() so hardware-offloaded
+flows enter their classified QDMA0/QDMA1 hardware queues instead of
+collapsing onto queue 0.
+
+--- a/include/linux/airoha_soc_bus.h
++++ b/include/linux/airoha_soc_bus.h
+@@ -62,6 +62,9 @@ struct airoha_gdm2_recovery_stats {
+ #define AIROHA_ACNT_G2_DISABLED 0x7fU
+ 
+ #define AIROHA_ACNT_TGT_BYPASS_OFFLOAD BIT(0)
++#define AIROHA_ACNT_TGT_HAS_QID        BIT(1)
++#define AIROHA_ACNT_TGT_QID_SHIFT      5
++#define AIROHA_ACNT_TGT_QID_MASK       GENMASK(7, 5)
+ 
+ enum airoha_acnt_egress_type {
+ 	AIROHA_ACNT_EGRESS_QDMA  = 0,
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1430,19 +1430,21 @@ static int airoha_ppe_apply_acnt_target(struct airoha_eth *eth,
+ 	struct airoha_acnt_flow_query q = {};
+ 	u32 g0_cap = 63, g1_cap = 31, g2_cap = 127;
+ 	struct airoha_acnt_dp_ops *ops;
+-	u32 *ib2_p, *meter_p, port_ag;
++	u32 *ib2_p, *meter_p, *data_p, port_ag;
+ 	u8 pse_port, egress_type;
+ 	u16 etype;
+ 
+ 	if (offload_type == PPE_PKT_TYPE_IPV4_HNAPT) {
+ 		ib2_p = &hwe->ipv4.ib2;
++		data_p = &hwe->ipv4.data;
+ 		meter_p = &hwe->ipv4.l2.meter;
+ 		etype = hwe->ipv4.l2.common.etype;
+ 		q.family = AF_INET;
+ 		q.v4.saddr = data->v4.src_addr;
+ 		q.v4.daddr = data->v4.dst_addr;
+ 	} else if (offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T) {
+ 		ib2_p = &hwe->ipv6.ib2;
++		data_p = &hwe->ipv6.data;
+ 		meter_p = &hwe->ipv6.meter;
+ 		etype = hwe->ipv6.l2.etype;
+ 		q.family = AF_INET6;
+@@ -1491,6 +1493,14 @@ static int airoha_ppe_apply_acnt_target(struct airoha_eth *eth,
+ 	if (egress_type != AIROHA_ACNT_EGRESS_QDMA)
+ 		return 0;
+ 
++	if (tgt.flags & AIROHA_ACNT_TGT_HAS_QID) {
++		u8 qid = (tgt.flags & AIROHA_ACNT_TGT_QID_MASK) >>
++			 AIROHA_ACNT_TGT_QID_SHIFT;
++
++		*data_p = (*data_p & ~AIROHA_FOE_QID) |
++			  FIELD_PREP(AIROHA_FOE_QID, qid);
++	}
++
+ 	if (airoha_qdma_acnt_get_caps(eth, &g0_cap, &g1_cap, &g2_cap)) {
+ 		tgt.acnt_g0 = AIROHA_ACNT_G0_DISABLED;
+ 		tgt.acnt_g1 = AIROHA_ACNT_G1_DISABLED;
+@@ -1527,7 +1537,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	struct net_device *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	struct flow_match_meta meta;
+-	u8 dsfield = 0, l4proto = 0;
++	u8 dsfield = 0, l4proto = 0, flow_prio = 0;
++	bool has_flow_prio = false;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
+ 	u32 egress_dev_idx = 0;
+@@ -1609,6 +1620,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 			odev = act->dev;
+ 			break;
+ 		case FLOW_ACTION_PRIORITY:
++			flow_prio = act->priority % AIROHA_NUM_QOS_QUEUES;
++			has_flow_prio = true;
++			break;
+ 		case FLOW_ACTION_CSUM:
+ 			break;
+ 		case FLOW_ACTION_VLAN_PUSH:
+@@ -1691,6 +1705,15 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	/* Preserve IP TTL / hop limit on L2-bridged 5T flowtable offloads. */
+ 	if (offload_type != PPE_PKT_TYPE_BRIDGE && l2_bridged)
+ 		hwe.ib1 &= ~AIROHA_FOE_IB1_BIND_TTL;
++
++	if (has_flow_prio) {
++		if (offload_type == PPE_PKT_TYPE_IPV4_HNAPT)
++			hwe.ipv4.data = (hwe.ipv4.data & ~AIROHA_FOE_QID) |
++					FIELD_PREP(AIROHA_FOE_QID, flow_prio);
++		else if (offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
++			hwe.ipv6.data = (hwe.ipv6.data & ~AIROHA_FOE_QID) |
++					FIELD_PREP(AIROHA_FOE_QID, flow_prio);
++	}
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+ 		struct flow_match_ports ports;

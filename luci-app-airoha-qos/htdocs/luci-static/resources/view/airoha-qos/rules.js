@@ -2149,7 +2149,9 @@ return view.extend({
 						dpiAvail
 							? (appSetSummary.length
 								? _('Dual-Engine Active (TLS SNI + DNS nftset + %d ports) · %s').format(catIndex.portTotal || 0, appSetSummary.join(' · '))
-								: _('Curated ZTE-compatible catalog (%d apps · %d ports). Applying rules feeds both kernel TLS SNI DPI (DoH-proof) and dnsmasq nftset.').format(catIndex.appCount || 302, catIndex.portTotal || 0))
+								: (catIndex.custom
+									? _('Custom app signature catalog (%d apps · %d ports). Applying rules feeds both kernel TLS SNI DPI (DoH-proof) and dnsmasq nftset.').format(catIndex.appCount || 302, catIndex.portTotal || 0)
+									: _('Curated ZTE-compatible catalog (%d apps · %d ports). Applying rules feeds both kernel TLS SNI DPI (DoH-proof) and dnsmasq nftset.').format(catIndex.appCount || 302, catIndex.portTotal || 0)))
 							: (appSetSummary.length
 								? _('Hardware-Only Mode: DNS nftset + %d port rules · %s').format(catIndex.portTotal || 0, appSetSummary.join(' · '))
 								: _('Hardware-Only Mode: applying rules feeds dnsmasq nftset and nftables port rules (%d apps · %d ports). Install kmod-airoha-dpi to add first-packet TLS/QUIC SNI and OAF DPI.').format(catIndex.appCount || 302, catIndex.portTotal || 0))
@@ -2451,7 +2453,7 @@ return view.extend({
 				dpiFormWrap.style.display = lastDpiAvail ? '' : 'none';
 			return qos.setupLivePage(
 				_('DPI Engine, App Catalog & Classification Rules'),
-				_('Manage & apply the 302-app signature catalog (TLS SNI + dnsmasq nftset + ports), live OpenAppFilter byte-offset rules, dynamic anti-bufferbloat protections, and custom IPv6-suffix rules.'),
+				_('Manage & apply the %d-app signature catalog (TLS SNI + dnsmasq nftset + ports), live OpenAppFilter byte-offset rules, dynamic anti-bufferbloat protections, and custom IPv6-suffix rules.').format(catIndex.appCount || 302),
 				liveMount,
 				function(next) { renderTopLive(next); refreshNpuBadge(); },
 				formNode,

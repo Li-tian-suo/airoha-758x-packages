@@ -1764,8 +1764,12 @@ export function build_nft_rules(enabled, classify_sections, global_sec, app_sect
 		 * is active: let kmod-airoha-dpi inspect TLS/QUIC ClientHello first so
 		 * per-domain / per-app group rate limits & audit groups bind accurately!
 		 */
-		if (!wait_for_sni)
-			s2 = replace(s2, ' counter meta priority set ', ' ct mark set ct mark | 0x80000000 counter meta priority set ');
+		if (!wait_for_sni) {
+			if (index(s2, 'ct mark set ct mark & 0xf0ffffff | 0x0') >= 0)
+				s2 = replace(s2, 'ct mark set ct mark & 0xf0ffffff | 0x0', 'ct mark set ct mark & 0x70ffffff | 0x8');
+			else
+				s2 = replace(s2, ' counter meta priority set ', ' ct mark set ct mark | 0x80000000 counter meta priority set ');
+		}
 		if (!exists(seen, s2)) {
 			seen[s2] = true;
 			push(stmts, s2);

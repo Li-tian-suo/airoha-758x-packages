@@ -1741,6 +1741,9 @@ msgstr "未套用"
 msgid "Dual-Engine Active (TLS SNI + DNS nftset + %d ports) · %s"
 msgstr "双引擎生效中（TLS SNI + DNS 集合 + %d 个端口）· %s"
 
+msgid "Custom app signature catalog (%d apps · %d ports). Applying rules feeds both kernel TLS SNI DPI (DoH-proof) and dnsmasq nftset."
+msgstr "自定义应用特征库（%d 款应用 · %d 个端口）；套用后同时驱动内核 TLS SNI 首包 DPI（不受 DoH/DoT 影响）与 dnsmasq nftset。"
+
 msgid "Curated ZTE-compatible catalog (%d apps · %d ports). Applying rules feeds both kernel TLS SNI DPI (DoH-proof) and dnsmasq nftset."
 msgstr "内置兼容中兴格式的精选特征库（%d 款应用 · %d 个端口）；套用后同时驱动内核 TLS SNI 首包 DPI（不受 DoH/DoT 影响）与 dnsmasq nftset。"
 
@@ -1930,8 +1933,8 @@ msgstr "豁免降级"
 msgid "DPI Engine, App Catalog & Classification Rules"
 msgstr "首包 DPI、特征库维护与分级规则"
 
-msgid "Manage & apply the 302-app signature catalog (TLS SNI + dnsmasq nftset + ports), live OpenAppFilter byte-offset rules, dynamic anti-bufferbloat protections, and custom IPv6-suffix rules."
-msgstr "维护并一键套用 302 款应用特征库（TLS SNI + dnsmasq 集合 + 端口）、在线编辑 OpenAppFilter 字节偏移规则、动态防膨胀保护及 IPv6 后缀自定义分级规则。"
+msgid "Manage & apply the %d-app signature catalog (TLS SNI + dnsmasq nftset + ports), live OpenAppFilter byte-offset rules, dynamic anti-bufferbloat protections, and custom IPv6-suffix rules."
+msgstr "维护并一键套用 %d 款应用特征库（TLS SNI + dnsmasq 集合 + 端口）、在线编辑 OpenAppFilter 字节偏移规则、动态防膨胀保护及 IPv6 后缀自定义分级规则。"
 
 msgid "No active per-flow hardware policer channels (all 160 slots free)."
 msgstr "当前没有占用的单连接硬件限速通道（160 个通道全部空闲）。"
