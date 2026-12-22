@@ -23,9 +23,12 @@
 	--pb-shadow: var(--ah-shadow, 0 1px 2px rgba(15, 23, 42, .04), 0 4px 12px rgba(15, 23, 42, .03));
 	--pb-radius: var(--ah-r-card, 16px);
 	--pb-radius-ctl: var(--ah-r-ctl, 8px);
-	--pb-mono: var(--ah-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+	--pb-font: var(--ah-font, var(--v-font, "Plus Jakarta Sans", "Inter", "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif));
+	--pb-mono: var(--ah-mono, "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", monospace);
 	color: var(--pb-text);
-	font-family: var(--ah-font, inherit);
+	font-family: var(--pb-font);
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
 	font-variant-numeric: tabular-nums lining-nums;
 	font-feature-settings: "tnum" 1, "lnum" 1;
 	min-width: 0;
@@ -54,7 +57,11 @@ html[data-argon-mode] .ah-pb {
 		--pb-inset: var(--v-surface-3, var(--surface-muted, var(--ah-elevated, #222225)));
 		--pb-text: var(--v-text, var(--text-strong, var(--ah-text, #fafafa)));
 		--pb-shadow: var(--v-shadow, var(--section-shadow, 0 3px 12px rgba(0, 0, 0, .35)));
-		--pb-thead-bg: #2b2d30;
+		--pb-thead-bg: var(--v-surface-2, #2b2d30);
+	--pb-btn-bg: var(--v-surface-3, #2f3136);
+	--pb-btn-hover: var(--v-surface-4, #3a3d45);
+	--pb-btn-text: var(--v-text, #fafafa);
+	--pb-btn-border: var(--v-line-2, #4a4d55);
 	}
 	html[data-argon-mode="normal"] .ah-pb {
 		--pb-btn-bg: #2f3136;
@@ -73,7 +80,11 @@ html[data-argon-mode] .ah-pb {
 	--pb-inset: var(--v-surface-3, var(--surface-muted, var(--ah-elevated, #222225)));
 	--pb-text: var(--v-text, var(--text-strong, var(--ah-text, #fafafa)));
 	--pb-shadow: var(--v-shadow, var(--section-shadow, 0 3px 12px rgba(0, 0, 0, .35)));
-	--pb-thead-bg: #2b2d30;
+	--pb-thead-bg: var(--v-surface-2, #2b2d30);
+	--pb-btn-bg: var(--v-surface-3, #2f3136);
+	--pb-btn-hover: var(--v-surface-4, #3a3d45);
+	--pb-btn-text: var(--v-text, #fafafa);
+	--pb-btn-border: var(--v-line-2, #4a4d55);
 }
 
 html[data-argon-mode="dark"] .ah-pb {
@@ -162,6 +173,18 @@ html[data-argon-mode="dark"] .ah-pb {
 	font-weight: 600;
 	line-height: 1.25;
 	color: var(--pb-text);
+}
+
+.ah-pb .pb-header h2.vt-repeat {
+	position: static !important;
+	width: auto !important;
+	height: auto !important;
+	min-height: 0 !important;
+	margin: 0 0 6px !important;
+	padding: 0 !important;
+	overflow: visible !important;
+	clip-path: none !important;
+	white-space: normal !important;
 }
 
 .ah-pb .pb-subtitle {
@@ -407,10 +430,12 @@ html[data-argon-mode="dark"] .ah-pb {
 
 .ah-pb .pb-kpi-value {
 	font-size: 22px;
-	font-weight: 700;
+	font-weight: 600;
+	letter-spacing: -0.02em;
 	line-height: 1.2;
-	font-variant-numeric: tabular-nums;
-	font-family: var(--pb-mono);
+	font-variant-numeric: tabular-nums lining-nums;
+	font-feature-settings: "tnum" 1, "lnum" 1;
+	font-family: var(--pb-font);
 	color: var(--pb-text);
 }
 
@@ -770,13 +795,18 @@ html[data-argon-mode="dark"] .ah-pb {
 .ah-pb .pb-field input[type="number"],
 .ah-pb .pb-field select {
 	width: 100%;
+	max-width: none;
 	min-height: 34px;
 	padding: 6px 10px;
 	border: 1px solid var(--pb-border-2);
 	border-radius: var(--pb-radius-ctl);
-	background: var(--pb-surface);
+	background-color: var(--pb-surface);
 	color: var(--pb-text);
 	font-size: 13px;
+}
+
+.ah-pb .pb-field select {
+	padding-right: 28px;
 }
 
 .ah-pb .pb-field small {

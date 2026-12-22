@@ -1920,7 +1920,7 @@ export function parse_dpi_flows(text) {
 			pkts: +f[11],
 			bytes: +f[12],
 			peak_pps: +f[13],
-			flags: hex(replace(f[14], /^0x/, '')),
+			flags: hex(substr(f[14], 0, 2) == '0x' ? substr(f[14], 2) : f[14]),
 			age_s: +f[15]
 		};
 		let k = `${rec.family}|${rec.proto}|${rec.src}|${rec.sport}|${rec.dst}|${rec.dport}`;
@@ -1937,53 +1937,83 @@ export function parse_conntrack_lines(ct_text, dpi_map, ip_to_mac, limit) {
 		return all_flows;
 
 	for (let line in split(ct_text, '\n')) {
-		let s = trim(line);
-		if (s == '')
+		if (length(line) < 20)
 			continue;
-
-		let parts = split(s, /\s+/);
-		if (length(parts) < 10)
-			continue;
+		let parts = split(line, ' ');
 		let fam_str = parts[0];
-		let proto_str = parts[2];
-		if (proto_str != 'tcp' && proto_str != 'udp')
-			continue;
+		if (fam_str != 'ipv4' && fam_str != 'ipv6') {
+			let s = trim(line);
+			if (s == '') continue;
+			parts = split(s, /\s+/);
+			if (length(parts) < 10) continue;
+			fam_str = parts[0];
+		}
 		let fam = fam_str == 'ipv6' ? 6 : 4;
-		let proto = proto_str == 'tcp' ? 6 : 17;
-		let state = (proto == 6 && index(parts[5], '=') < 0) ? parts[5] : '';
-
+		let proto_str = null;
+		let proto = 0;
+		let state = '';
 		let src1 = null, dst1 = null, src2 = null, sp1 = 0, dp1 = 0;
 		let pkts1 = 0, bytes1 = 0, pkts2 = 0, bytes2 = 0;
 		let mark = 0, offloaded = false;
-		let seen_src = 0, seen_pkts = 0, seen_bytes = 0;
+		let seen_src = 0, seen_pkts = 0, seen_bytes = 0, tok_i = 0;
 
-		for (let i = 5; i < length(parts); i++) {
+		for (let i = 0; i < length(parts); i++) {
 			let tok = parts[i];
-			if (tok == '[OFFLOAD]' || tok == '[HW_OFFLOAD]') { offloaded = true; continue; }
-			if (substr(tok, 0, 4) == 'src=') {
-				if (seen_src == 0) src1 = substr(tok, 4);
-				else if (seen_src == 1) src2 = substr(tok, 4);
-				seen_src++;
-			} else if (substr(tok, 0, 4) == 'dst=') {
-				if (seen_src == 1 && dst1 == null) dst1 = substr(tok, 4);
-			} else if (substr(tok, 0, 6) == 'sport=') {
-				if (seen_src == 1 && sp1 == 0) sp1 = +substr(tok, 6);
-			} else if (substr(tok, 0, 6) == 'dport=') {
-				if (seen_src == 1 && dp1 == 0) dp1 = +substr(tok, 6);
-			} else if (substr(tok, 0, 8) == 'packets=') {
-				if (seen_pkts == 0) pkts1 = +substr(tok, 8);
-				else if (seen_pkts == 1) pkts2 = +substr(tok, 8);
-				seen_pkts++;
-			} else if (substr(tok, 0, 6) == 'bytes=') {
-				if (seen_bytes == 0) bytes1 = +substr(tok, 6);
-				else if (seen_bytes == 1) bytes2 = +substr(tok, 6);
-				seen_bytes++;
-			} else if (substr(tok, 0, 5) == 'mark=') {
-				mark = +substr(tok, 5);
+			if (tok == '')
+				continue;
+			tok_i++;
+			if (tok_i == 3) {
+				proto_str = tok;
+				if (proto_str != 'tcp' && proto_str != 'udp')
+					break;
+				proto = proto_str == 'tcp' ? 6 : 17;
+				continue;
+			}
+			if (tok_i < 6)
+				continue;
+			let eq = index(tok, '=');
+			if (eq < 0) {
+				if (tok_i == 6 && proto == 6)
+					state = tok;
+				else if (tok == '[OFFLOAD]' || tok == '[HW_OFFLOAD]')
+					offloaded = true;
+				continue;
+			}
+			let p2 = substr(tok, 0, 2);
+			if (p2 == 'sr') {
+				if (substr(tok, 0, 4) == 'src=') {
+					if (seen_src == 0) src1 = substr(tok, 4);
+					else if (seen_src == 1) src2 = substr(tok, 4);
+					seen_src++;
+				}
+			} else if (p2 == 'ds') {
+				if (seen_src == 1 && dst1 == null && substr(tok, 0, 4) == 'dst=')
+					dst1 = substr(tok, 4);
+			} else if (p2 == 'sp') {
+				if (seen_src == 1 && sp1 == 0 && substr(tok, 0, 6) == 'sport=')
+					sp1 = +substr(tok, 6);
+			} else if (p2 == 'dp') {
+				if (seen_src == 1 && dp1 == 0 && substr(tok, 0, 6) == 'dport=')
+					dp1 = +substr(tok, 6);
+			} else if (p2 == 'pa') {
+				if (substr(tok, 0, 8) == 'packets=') {
+					if (seen_pkts == 0) pkts1 = +substr(tok, 8);
+					else if (seen_pkts == 1) pkts2 = +substr(tok, 8);
+					seen_pkts++;
+				}
+			} else if (p2 == 'by') {
+				if (substr(tok, 0, 6) == 'bytes=') {
+					if (seen_bytes == 0) bytes1 = +substr(tok, 6);
+					else if (seen_bytes == 1) bytes2 = +substr(tok, 6);
+					seen_bytes++;
+				}
+			} else if (p2 == 'ma') {
+				if (substr(tok, 0, 5) == 'mark=')
+					mark = +substr(tok, 5);
 			}
 		}
 
-		if (!src1 || !dst1)
+		if (proto == 0 || !src1 || !dst1)
 			continue;
 		if (src1 == '127.0.0.1' || dst1 == '127.0.0.1' || src1 == '::1' || dst1 == '::1')
 			continue;
@@ -2920,10 +2950,11 @@ export function filter_audit_events(events, opts) {
 	let since_ts = opts.since_ts != null ? +opts.since_ts : 0;
 	let until_ts = opts.until_ts != null ? +opts.until_ts : 0;
 	let lim = parse_uint(opts.limit ?? '150', 10, 250) ?? 150;
-	let off = parse_uint(opts.offset ?? '0', 0, 4096) ?? 0;
+	let off = parse_uint(opts.offset ?? '0', 0, 262144) ?? 0;
 	let ip_to_mac = opts.ip_to_mac || null;
 	let dev_names = opts.dev_names || null;
 
+	let need_emac = (dev != '' || q != '');
 	let matched = [];
 	for (let e in (events || [])) {
 		if (since_ts > 0 && e.ts < since_ts)
@@ -2934,17 +2965,19 @@ export function filter_audit_events(events, opts) {
 			continue;
 		if (src_f != '' && e.source != src_f)
 			continue;
-		let emac = lc(e.mac || (ip_to_mac && (ip_to_mac[e.src] || ip_to_mac[lc(e.src || '')] || ip_to_mac[e.dst] || ip_to_mac[lc(e.dst || '')])) || '');
-		if (dev != '') {
-			if (emac != dev && lc(e.src || '') != dev)
-				continue;
-		}
-		if (q != '') {
-			let drec = dev_names && ((emac != '' && dev_names[emac]) || (e.src != '' && dev_names[e.src]));
-			let dname = drec ? (drec.name || '') : '';
-			let hay = lc(`${e.src} ${e.dst} ${emac} ${dname} ${e.host} ${e.app_name} ${e.app_id} ${e.source} ${e.dport}`);
-			if (index(hay, q) < 0)
-				continue;
+		if (need_emac) {
+			let emac = lc(e.mac || (ip_to_mac && (ip_to_mac[e.src] || ip_to_mac[lc(e.src || '')] || ip_to_mac[e.dst] || ip_to_mac[lc(e.dst || '')])) || '');
+			if (dev != '') {
+				if (emac != dev && lc(e.src || '') != dev)
+					continue;
+			}
+			if (q != '') {
+				let drec = dev_names && ((emac != '' && dev_names[emac]) || (e.src != '' && dev_names[e.src]));
+				let dname = drec ? (drec.name || '') : '';
+				let hay = lc(`${e.src} ${e.dst} ${emac} ${dname} ${e.host} ${e.app_name} ${e.app_id} ${e.source} ${e.dport}`);
+				if (index(hay, q) < 0)
+					continue;
+			}
 		}
 		push(matched, e);
 	}
@@ -3014,6 +3047,13 @@ export const DEVICE_DOMAIN_FINGERPRINTS = [
 	{ pat: 'msftconnecttest.com', name: 'Windows PC', prio: 74 }
 ];
 
+const DEVICE_FP_BY_DOMAIN = {};
+for (let fp in DEVICE_DOMAIN_FINGERPRINTS) {
+	let pat = lc(fp.pat);
+	if (!exists(DEVICE_FP_BY_DOMAIN, pat) || fp.prio > DEVICE_FP_BY_DOMAIN[pat].prio)
+		DEVICE_FP_BY_DOMAIN[pat] = fp;
+}
+
 export const MAC_OUI_VENDORS = {
 	'b4:96:91': 'Intel Host',
 	'6c:1f:f7': 'UGREEN Device',
@@ -3062,18 +3102,16 @@ function is_ipv4_str(ip) {
 function is_lan_ipv4(ip) {
 	if (!is_ipv4_str(ip))
 		return false;
-	let p = split(ip, '.');
-	if (length(p) != 4)
-		return false;
-	let a = +p[0], b = +p[1];
-	if (a == 10)
+	if (substr(ip, 0, 8) == '192.168.' || substr(ip, 0, 3) == '10.' || substr(ip, 0, 8) == '169.254.')
 		return true;
-	if (a == 192 && b == 168)
-		return true;
-	if (a == 172 && b >= 16 && b <= 31)
-		return true;
-	if (a == 169 && b == 254)
-		return true;
+	if (substr(ip, 0, 4) == '172.') {
+		let d2 = index(ip, '.', 4);
+		if (d2 > 4) {
+			let b = +substr(ip, 4, d2 - 4);
+			if (b >= 16 && b <= 31)
+				return true;
+		}
+	}
 	return false;
 }
 
@@ -3089,15 +3127,26 @@ function is_lan_ipv6_local(ip) {
  * Attribute an audit event to its LAN device (MAC + LAN IP).
  * Rejects unmapped external/public WAN peer IPs (e.g. legacy inbound FullCone
  * or WAN scan events with empty MAC) so they never appear as fake LAN devices.
+ * Accepts an optional per-call cache map keyed by (mac, src[, matched_dst]) to
+ * collapse O(N_events) string/IP checks into O(N_unique_devices).
  */
-function resolve_audit_event_device(e, ip_to_mac) {
+function resolve_audit_event_device(e, ip_to_mac, dev_cache) {
 	if (!e)
 		return null;
+	let ckey = null;
+	if (dev_cache != null) {
+		let rsrc = e.src || '';
+		let rdst = e.dst || '';
+		let rmac = e.mac || '';
+		let dst_hit = (ip_to_mac != null && rdst != '' && (exists(ip_to_mac, rdst) || (index(rdst, ':') >= 0 && exists(ip_to_mac, lc(rdst)))));
+		ckey = dst_hit ? `${rmac}|${rsrc}|${rdst}` : `${rmac}|${rsrc}`;
+		if (exists(dev_cache, ckey))
+			return dev_cache[ckey];
+	}
 	let src = trim('' + (e.src ?? ''));
 	let dst = trim('' + (e.dst ?? ''));
-	let src_l = lc(src), dst_l = lc(dst);
-	let src_mac = (ip_to_mac && (ip_to_mac[src] || ip_to_mac[src_l])) || '';
-	let dst_mac = (ip_to_mac && (ip_to_mac[dst] || ip_to_mac[dst_l])) || '';
+	let src_mac = (ip_to_mac && src != '' && (ip_to_mac[src] || ip_to_mac[lc(src)])) || '';
+	let dst_mac = (ip_to_mac && dst != '' && (ip_to_mac[dst] || ip_to_mac[lc(dst)])) || '';
 	let mac = lc(trim('' + (e.mac ?? '')));
 	if (mac == '')
 		mac = lc(src_mac || dst_mac || '');
@@ -3108,8 +3157,10 @@ function resolve_audit_event_device(e, ip_to_mac) {
 	let dst_is_lan = dst_mac != '';
 
 	/* Without a LAN MAC, refuse to materialize an unmapped public WAN IP as a LAN device. */
-	if (mac == '' && !src_is_lan && !dst_is_lan)
+	if (mac == '' && !src_is_lan && !dst_is_lan) {
+		if (ckey != null) dev_cache[ckey] = null;
 		return null;
+	}
 
 	let lan_ip = '';
 	let lan_ipv4 = '';
@@ -3125,9 +3176,14 @@ function resolve_audit_event_device(e, ip_to_mac) {
 	}
 
 	let key = mac != '' ? mac : (lan_ip != '' ? lan_ip : 'unknown');
-	if (key == 'unknown')
+	if (key == 'unknown') {
+		if (ckey != null) dev_cache[ckey] = null;
 		return null;
-	return { key, mac, ip: lan_ip, ipv4: lan_ipv4 };
+	}
+	let res = { key, mac, ip: lan_ip, ipv4: lan_ipv4, src_safe: (src_is_lan && (mac != '' || src_mac != '')) };
+	if (ckey != null)
+		dev_cache[ckey] = res;
+	return res;
 }
 
 function is_bare_addr_label(s) {
@@ -3179,21 +3235,33 @@ export function resolve_device_identity(mac, ip, hosts_counts, known) {
 			return { name: trim(dn), label: '', suffix: '', source: 'dhcp', ipv4, ip: disp_ip };
 	}
 
-	/* Tier 3: Behavior Domain Fingerprint */
+	/* Tier 3: Behavior Domain Fingerprint (O(dot-labels) hash lookup instead of O(hosts * patterns)) */
 	if (hosts_counts && type(hosts_counts) == 'object') {
 		let best_name = '', best_score = 0;
 		for (let h in keys(hosts_counts)) {
 			let hl = lc(h);
-			let cnt = +(hosts_counts[h] || 1);
-			let bonus = cnt < 50 ? cnt : 50;
-			for (let fp in DEVICE_DOMAIN_FINGERPRINTS) {
-				if (domain_matches_suffix(hl, fp.pat)) {
-					let score = fp.prio * 100 + bonus;
-					if (score > best_score) {
-						best_score = score;
-						best_name = fp.name;
-					}
+			let matched_fp = null;
+			let pos = 0;
+			let hlen = length(hl);
+			while (pos >= 0 && pos < hlen) {
+				let sub = pos == 0 ? hl : substr(hl, pos);
+				if (exists(DEVICE_FP_BY_DOMAIN, sub)) {
+					let cand = DEVICE_FP_BY_DOMAIN[sub];
+					if (!matched_fp || cand.prio > matched_fp.prio)
+						matched_fp = cand;
+				}
+				let dot = index(hl, '.', pos);
+				if (dot < 0)
 					break;
+				pos = dot + 1;
+			}
+			if (matched_fp) {
+				let cnt = +(hosts_counts[h] || 1);
+				let bonus = cnt < 50 ? cnt : 50;
+				let score = matched_fp.prio * 100 + bonus;
+				if (score > best_score) {
+					best_score = score;
+					best_name = matched_fp.name;
 				}
 			}
 		}
@@ -3251,8 +3319,9 @@ export function build_audit_device_profiles(events, hostpol_items, ip_to_mac, kn
 			hp_by_mac[lc(h.mac)] = h;
 	}
 
+	let dev_cache = {};
 	for (let e in (events || [])) {
-		let ed = resolve_audit_event_device(e, ip_to_mac);
+		let ed = resolve_audit_event_device(e, ip_to_mac, dev_cache);
 		if (!ed)
 			continue;
 		let mac = ed.mac;
@@ -3395,13 +3464,22 @@ export function build_audit_log_device_groups(events, ip_to_mac, known_names, ho
 			hp_by_mac[lc(h.mac)] = h;
 	}
 
+	let dev_cache = {};
+	let fast_lan = {};
 	for (let e in (events || [])) {
-		let ed = resolve_audit_event_device(e, ip_to_mac);
-		if (!ed)
-			continue;
+		let fk = (e.mac || '') + '|' + (e.src || '');
+		let ed = fast_lan[fk];
+		if (!ed) {
+			ed = resolve_audit_event_device(e, ip_to_mac, dev_cache);
+			if (!ed)
+				continue;
+			if (ed.src_safe)
+				fast_lan[fk] = ed;
+		}
 		let key = ed.key;
-		if (!exists(by_dev, key)) {
-			by_dev[key] = {
+		let d = by_dev[key];
+		if (!d) {
+			d = by_dev[key] = {
 				key,
 				mac: ed.mac,
 				ip: ed.ip,
@@ -3416,7 +3494,6 @@ export function build_audit_log_device_groups(events, ip_to_mac, known_names, ho
 				latest: null
 			};
 		}
-		let d = by_dev[key];
 		let ts = +(e.ts || 0);
 		d.events++;
 		d.bytes += +(e.bytes || 0);
@@ -3830,10 +3907,12 @@ export function build_audit_visual_stats(events, ip_to_mac, now_ts, dev_name_map
 	let dom_map = {};
 	let dev_totals = {};
 	let dev_meta = {};
+	let dev_has_v4 = {};
 	let tgt_totals = {};
 	let tgt_meta = {};
 	let pair_counts = {};
 
+	let dev_cache = {};
 	for (let e in list) {
 		let ts = +(e.ts || 0);
 		if (ts > 0) {
@@ -3841,15 +3920,18 @@ export function build_audit_visual_stats(events, ip_to_mac, now_ts, dev_name_map
 			if (ts > max_ts) max_ts = ts;
 		}
 
-		let ed = resolve_audit_event_device(e, ip_to_mac);
+		let ed = resolve_audit_event_device(e, ip_to_mac, dev_cache);
 		if (ed) {
 			let mac = ed.mac;
 			let dkey = ed.key;
 			dev_totals[dkey] = (dev_totals[dkey] || 0) + 1;
-			if (!exists(dev_meta, dkey))
+			if (!exists(dev_meta, dkey)) {
 				dev_meta[dkey] = { key: dkey, mac, ip: ed.ipv4 || ed.ip };
-			else if ((dev_meta[dkey].ip == '' || !is_ipv4_str(dev_meta[dkey].ip)) && ed.ipv4 != '')
+				dev_has_v4[dkey] = (ed.ipv4 != '');
+			} else if (!dev_has_v4[dkey] && ed.ipv4 != '') {
 				dev_meta[dkey].ip = ed.ipv4;
+				dev_has_v4[dkey] = true;
+			}
 
 			/* Target node: matched app_name if known, otherwise DPI group bucket */
 			let t_id = e.app_name != '' ? ('app:' + e.app_name) : ('grp:' + (e.audit_grp || 31));
@@ -3995,6 +4077,423 @@ export function build_audit_visual_stats(events, ip_to_mac, now_ts, dev_name_map
 			targets: s_tgts,
 			links
 		}
+	};
+};
+
+/**
+ * Single-pass combined dashboard aggregator for audit_status RPC.
+ * Replaces 5 separate passes over 4096 events (profiles + log_device_groups +
+ * src_counts/unique_hosts + visual stats) and preserves Airoha QDMA 64-bit HW ACNT_G2 counters.
+ */
+export function build_audit_dashboard_agg(events, hostpol_items, ip_to_mac, known_names, now_ts, hw_hosts_by_mac) {
+	let list = events || [];
+	let end_ts = now_ts && now_ts > 0 ? +now_ts : time();
+	let min_ts = end_ts;
+	let max_ts = 0;
+
+	let hp_by_mac = {};
+	for (let h in (hostpol_items || [])) {
+		if (h && h.mac)
+			hp_by_mac[lc(h.mac)] = h;
+	}
+
+	let by_dev = {};
+	let dom_map = {};
+	let unique_hosts = {};
+	let src_counts = { tls_sni: 0, quic_sni: 0, http_host: 0, audit_sni: 0, audit_dns: 0, other: 0 };
+	let tgt_totals = {};
+	let tgt_meta = {};
+	let pair_counts = {};
+	let dev_cache = {};
+	let fast_lan = {};
+
+	for (let e in list) {
+		let ts = +(e.ts || 0);
+		if (ts > 0) {
+			if (ts < min_ts) min_ts = ts;
+			if (ts > max_ts) max_ts = ts;
+		}
+		let host = e.host || '';
+		if (host != '')
+			unique_hosts[host] = true;
+		let src_k = e.source || '';
+		if (exists(src_counts, src_k)) src_counts[src_k]++;
+		else src_counts.other++;
+
+		let fk = (e.mac || '') + '|' + (e.src || '');
+		let ed = fast_lan[fk];
+		if (!ed) {
+			ed = resolve_audit_event_device(e, ip_to_mac, dev_cache);
+			if (!ed)
+				continue;
+			if (ed.src_safe)
+				fast_lan[fk] = ed;
+		}
+
+		let key = ed.key;
+		let d = by_dev[key];
+		if (!d) {
+			d = by_dev[key] = {
+				key,
+				mac: ed.mac,
+				ip: ed.ip,
+				ipv4: ed.ipv4,
+				events: 0,
+				bytes: 0,
+				last_ts: 0,
+				first_ts: 0,
+				apps: {},
+				hosts: {},
+				sources: {},
+				latest: null
+			};
+		}
+		d.events++;
+		d.bytes += +(e.bytes || 0);
+		if (ts > 0) {
+			if (d.last_ts == 0 || ts > d.last_ts) {
+				d.last_ts = ts;
+				d.latest = {
+					ts,
+					app_name: e.app_name || '',
+					host,
+					source: src_k,
+					audit_grp: +(e.audit_grp || 0),
+					dst: e.dst || '',
+					dport: +(e.dport || 0),
+					proto: +(e.proto || 6),
+					cos: e.cos != null ? +e.cos : -1
+				};
+			}
+			if (d.first_ts == 0 || ts < d.first_ts)
+				d.first_ts = ts;
+		}
+		if (d.ipv4 == '' && ed.ipv4 != '') d.ipv4 = ed.ipv4;
+		if (d.ip == '' && ed.ip != '') d.ip = ed.ip;
+
+		let app_name = e.app_name || '';
+		if (app_name != '')
+			d.apps[app_name] = (d.apps[app_name] || 0) + 1;
+		if (host != '') {
+			d.hosts[host] = (d.hosts[host] || 0) + 1;
+			let dm = dom_map[host];
+			if (!dm) {
+				dm = dom_map[host] = {
+					host,
+					count: 0,
+					grp: +(e.audit_grp || 0),
+					app_name,
+					source: src_k,
+					last_ts: ts,
+					devs: {}
+				};
+			}
+			dm.count++;
+			dm.devs[key] = true;
+			if (ts > dm.last_ts) dm.last_ts = ts;
+			if (dm.app_name == '' && app_name != '') dm.app_name = app_name;
+		}
+		let sk = src_k != '' ? src_k : 'other';
+		d.sources[sk] = (d.sources[sk] || 0) + 1;
+
+		let grp_n = +(e.audit_grp || 0);
+		let t_id = app_name != '' ? ('app:' + app_name) : ('grp:' + (grp_n || 31));
+		tgt_totals[t_id] = (tgt_totals[t_id] || 0) + 1;
+		if (!exists(tgt_meta, t_id))
+			tgt_meta[t_id] = { id: t_id, name: app_name != '' ? app_name : ('#' + (grp_n || 31)), is_app: app_name != '', grp: grp_n };
+		let pkey = key + '\t' + t_id;
+		pair_counts[pkey] = (pair_counts[pkey] || 0) + 1;
+	}
+
+	let top_n = (m, n) => {
+		let arr = [];
+		for (let k in keys(m))
+			push(arr, { name: k, count: m[k] });
+		sort(arr, (a, b) => b.count != a.count ? (b.count - a.count) : (a.name < b.name ? -1 : 1));
+		return length(arr) > n ? slice(arr, 0, n) : arr;
+	};
+
+	let calc_hw_counters = (mac) => {
+		let hp = mac != '' ? hp_by_mac[mac] : null;
+		let hh = (mac != '' && hw_hosts_by_mac) ? hw_hosts_by_mac[mac] : null;
+		let hw_monitored = (hh != null || hp != null);
+		let hw_acnt = hh != null ? !!hh.hw_acnt : false;
+		let host_limited = (hp != null);
+		let hw_ul_bytes = 0;
+		let hw_dl_bytes = 0;
+		if (hh != null) {
+			hw_ul_bytes = hh.ul_bytes || 0;
+			hw_dl_bytes = hh.dl_bytes || 0;
+			if (hp != null) {
+				if ((hp.tx_bytes || 0) > hw_ul_bytes)
+					hw_ul_bytes = hp.tx_bytes || 0;
+				if ((hp.rx_bytes || 0) > hw_dl_bytes)
+					hw_dl_bytes = hp.rx_bytes || 0;
+			}
+		} else if (hp != null) {
+			hw_ul_bytes = hp.tx_bytes || 0;
+			hw_dl_bytes = hp.rx_bytes || 0;
+		}
+		return { hw_monitored, hw_acnt, host_limited, hw_ul_bytes, hw_dl_bytes };
+	};
+
+	let devices = [];
+	let log_device_groups = [];
+	let dev_name_map = {};
+	let seen_macs = {};
+
+	for (let k in keys(by_dev)) {
+		let d = by_dev[k];
+		if (d.mac != '')
+			seen_macs[d.mac] = true;
+		let hw = calc_hw_counters(d.mac);
+		let ident = resolve_device_identity(d.mac, d.ipv4 || d.ip, d.hosts, known_names);
+		let top_apps = top_n(d.apps, 5);
+		let top_hosts = top_n(d.hosts, 5);
+		let prof = {
+			key: d.key,
+			mac: d.mac,
+			ip: ident.ip || d.ip,
+			ipv4: ident.ipv4,
+			display_name: ident.name,
+			name_label: ident.label,
+			name_suffix: ident.suffix,
+			name_source: ident.source,
+			events: d.events,
+			last_ts: d.last_ts,
+			hw_monitored: hw.hw_monitored,
+			hw_acnt: hw.hw_acnt,
+			host_limited: hw.host_limited,
+			hw_ul_bytes: hw.hw_ul_bytes,
+			hw_dl_bytes: hw.hw_dl_bytes,
+			top_apps,
+			top_hosts
+		};
+		push(devices, prof);
+		push(log_device_groups, {
+			key: d.key,
+			mac: d.mac,
+			ip: ident.ip || d.ip,
+			ipv4: ident.ipv4,
+			display_name: ident.name,
+			name_label: ident.label,
+			name_suffix: ident.suffix,
+			name_source: ident.source,
+			events: d.events,
+			bytes: d.bytes,
+			last_ts: d.last_ts,
+			first_ts: d.first_ts,
+			unique_domains: length(keys(d.hosts)),
+			unique_apps: length(keys(d.apps)),
+			sources: d.sources,
+			top_apps,
+			top_hosts,
+			latest: d.latest,
+			hw_monitored: hw.hw_monitored,
+			hw_acnt: hw.hw_acnt,
+			host_limited: hw.host_limited,
+			hw_ul_bytes: hw.hw_ul_bytes,
+			hw_dl_bytes: hw.hw_dl_bytes
+		});
+		let nrec = {
+			name: prof.display_name || prof.ip || prof.mac,
+			label: prof.name_label || '',
+			suffix: prof.name_suffix || '',
+			source: prof.name_source || 'ip',
+			ip: prof.ipv4 || prof.ip || ''
+		};
+		if (prof.mac != '') dev_name_map[prof.mac] = nrec;
+		else if (prof.ip != '') dev_name_map[prof.ip] = nrec;
+	}
+
+	/* Ensure monitored HostPol & active QDMA HW accounting devices appear even with 0 recent events */
+	let extra_macs = {};
+	for (let mac in keys(hp_by_mac))
+		if (!seen_macs[mac]) extra_macs[mac] = true;
+	if (hw_hosts_by_mac) {
+		for (let raw_mac in keys(hw_hosts_by_mac)) {
+			let hh = hw_hosts_by_mac[raw_mac];
+			if (!hh || ((hh.ul_bytes || 0) + (hh.dl_bytes || 0)) <= 0)
+				continue;
+			let mac = lc(hh.mac || raw_mac);
+			if (mac != '' && !seen_macs[mac])
+				extra_macs[mac] = true;
+		}
+	}
+	for (let mac in keys(extra_macs)) {
+		let hw = calc_hw_counters(mac);
+		let ident = resolve_device_identity(mac, '', {}, known_names);
+		let prof = {
+			key: mac,
+			mac,
+			ip: ident.ip || '',
+			ipv4: ident.ipv4,
+			display_name: ident.name,
+			name_label: ident.label,
+			name_suffix: ident.suffix,
+			name_source: ident.source,
+			events: 0,
+			last_ts: 0,
+			hw_monitored: hw.hw_monitored,
+			hw_acnt: hw.hw_acnt,
+			host_limited: hw.host_limited,
+			hw_ul_bytes: hw.hw_ul_bytes,
+			hw_dl_bytes: hw.hw_dl_bytes,
+			top_apps: [],
+			top_hosts: []
+		};
+		push(devices, prof);
+		dev_name_map[mac] = {
+			name: prof.display_name || prof.ip || mac,
+			label: prof.name_label || '',
+			suffix: prof.name_suffix || '',
+			source: prof.name_source || 'ip',
+			ip: prof.ipv4 || prof.ip || ''
+		};
+	}
+
+	sort(devices, (a, b) => {
+		if (b.events != a.events) return b.events - a.events;
+		return (b.hw_ul_bytes + b.hw_dl_bytes) - (a.hw_ul_bytes + a.hw_dl_bytes);
+	});
+	if (length(devices) > 64)
+		devices = slice(devices, 0, 64);
+
+	sort(log_device_groups, (a, b) => {
+		if (b.last_ts != a.last_ts) return b.last_ts - a.last_ts;
+		return b.events - a.events;
+	});
+	if (length(log_device_groups) > 64)
+		log_device_groups = slice(log_device_groups, 0, 64);
+
+	/* 24-bucket adaptive timeline */
+	let n_buckets = 24;
+	if (max_ts > end_ts) end_ts = max_ts;
+	let span = end_ts - min_ts;
+	if (span < 120) {
+		span = 120;
+		min_ts = end_ts - span;
+	}
+	let step = int((span + n_buckets - 1) / n_buckets);
+	if (step < 5) step = 5;
+	let start_ts = end_ts - step * n_buckets;
+
+	let timeline = [];
+	for (let i = 0; i < n_buckets; i++) {
+		push(timeline, {
+			start: start_ts + i * step,
+			end: start_ts + (i + 1) * step,
+			total: 0,
+			app: 0,
+			quic: 0,
+			tls: 0,
+			http: 0,
+			dns: 0
+		});
+	}
+	for (let e in list) {
+		let ts = +(e.ts || 0);
+		if (ts < start_ts) continue;
+		let idx = int((ts - start_ts) / step);
+		if (idx < 0) idx = 0;
+		if (idx >= n_buckets) idx = n_buckets - 1;
+		let b = timeline[idx];
+		b.total++;
+		if (e.app_name != '') b.app++;
+		if (e.source == 'quic_sni') b.quic++;
+		else if (e.source == 'http_host') b.http++;
+		else if (e.source == 'audit_dns') b.dns++;
+		else b.tls++;
+	}
+
+	/* Top 10 domains */
+	let top_domains = [];
+	for (let h in keys(dom_map)) {
+		let dm = dom_map[h];
+		push(top_domains, {
+			host: dm.host,
+			count: dm.count,
+			devices: length(keys(dm.devs)),
+			grp: dm.grp,
+			app_name: dm.app_name,
+			source: dm.source,
+			last_ts: dm.last_ts
+		});
+	}
+	sort(top_domains, (a, b) => b.count != a.count ? (b.count - a.count) : (b.last_ts - a.last_ts));
+	if (length(top_domains) > 10)
+		top_domains = slice(top_domains, 0, 10);
+
+	/* Sankey flow matrix (top 6 active devices x top 7 targets) */
+	let dev_keys = keys(by_dev);
+	sort(dev_keys, (a, b) => by_dev[b].events - by_dev[a].events);
+	if (length(dev_keys) > 6) dev_keys = slice(dev_keys, 0, 6);
+
+	let tgt_keys = keys(tgt_totals);
+	sort(tgt_keys, (a, b) => tgt_totals[b] - tgt_totals[a]);
+	if (length(tgt_keys) > 7) tgt_keys = slice(tgt_keys, 0, 7);
+
+	let dev_idx = {};
+	let s_devs = [];
+	for (let i = 0; i < length(dev_keys); i++) {
+		let k = dev_keys[i];
+		dev_idx[k] = i;
+		let dm = by_dev[k];
+		let nm = dev_name_map[k] || (dm.mac != '' && dev_name_map[dm.mac]) || (dm.ip != '' && dev_name_map[dm.ip]);
+		push(s_devs, {
+			key: dm.key,
+			mac: dm.mac,
+			ip: (nm && nm.ip) ? nm.ip : (dm.ipv4 || dm.ip),
+			display_name: nm ? (nm.name || '') : '',
+			name_label: nm ? (nm.label || '') : '',
+			name_suffix: nm ? (nm.suffix || '') : '',
+			name_source: nm ? (nm.source || '') : '',
+			count: dm.events
+		});
+	}
+	let tgt_idx = {};
+	let s_tgts = [];
+	for (let i = 0; i < length(tgt_keys); i++) {
+		let k = tgt_keys[i];
+		tgt_idx[k] = i;
+		push(s_tgts, { ...tgt_meta[k], count: tgt_totals[k] });
+	}
+	let links = [];
+	for (let pk in keys(pair_counts)) {
+		let parts = split(pk, '\t');
+		if (length(parts) != 2) continue;
+		if (!exists(dev_idx, parts[0]) || !exists(tgt_idx, parts[1])) continue;
+		push(links, {
+			src: dev_idx[parts[0]],
+			dst: tgt_idx[parts[1]],
+			count: pair_counts[pk]
+		});
+	}
+	sort(links, (a, b) => b.count - a.count);
+
+	let recent_events = length(list) > 10 ? slice(list, 0, 10) : list;
+	for (let re in recent_events) {
+		if (re.mac == '' && ip_to_mac && ip_to_mac[re.src])
+			re.mac = ip_to_mac[re.src];
+	}
+
+	return {
+		devices,
+		log_device_groups,
+		dev_name_map,
+		unique_hosts_cnt: length(keys(unique_hosts)),
+		src_counts,
+		visual: {
+			bucket_sec: step,
+			timeline,
+			top_domains,
+			flow_matrix: {
+				devices: s_devs,
+				targets: s_tgts,
+				links
+			}
+		},
+		recent_events
 	};
 };
 

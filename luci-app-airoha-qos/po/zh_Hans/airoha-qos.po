@@ -5845,7 +5845,7 @@ msgstr "卸载状态"
 msgid "Select one or more LAN switch ports to mirror. The target monitor port is automatically excluded from sources."
 msgstr "选择一个或多个需要镜像的 LAN 交换机端口；目标监控端口会自动从源端口中排除。"
 
-msgid "Software"
+msgid "SW Path"
 msgstr "软件路径"
 
 msgid "Source Port"

@@ -157,18 +157,33 @@ function buildStateRail(st) {
 	}));
 }
 
+var PON_OV_CACHE_KEY = 'ah_pon_ov_v1';
+
 return view.extend({
 	load: function() {
+		var cached = ahui.cacheGet(PON_OV_CACHE_KEY, 300000);
+		if (cached && cached.ov) {
+			return Promise.all([
+				uci.load('firewall').catch(function() { return null; }),
+				Promise.resolve(cached.ov),
+				Promise.resolve(cached.opt || null),
+				Promise.resolve(true)
+			]);
+		}
 		return Promise.all([
 			uci.load('firewall').catch(function() { return null; }),
 			callSafe(callOverview),
-			callSafe(callOptical)
+			callSafe(callOptical),
+			Promise.resolve(false)
 		]);
 	},
 
 	render: function(loaded) {
 		var lastOv = (loaded && loaded[1] && !loaded[1].__rpcError) ? loaded[1] : null;
 		var lastOpt = (loaded && loaded[2] && !loaded[2].__rpcError) ? loaded[2] : null;
+		var fromCache = !!(loaded && loaded[3]);
+		if (!fromCache && lastOv)
+			ahui.cacheSet(PON_OV_CACHE_KEY, { ov: lastOv, opt: lastOpt });
 		var tcontFilter = 'active';
 		var lastUpdated = (lastOv || lastOpt) ? new Date() : null;
 		var pending = null;
@@ -544,8 +559,11 @@ return view.extend({
 			]).then(function(res) {
 				if (res[0] && !res[0].__rpcError) lastOv = res[0];
 				if (res[1] && !res[1].__rpcError) lastOpt = res[1];
-				if ((res[0] && !res[0].__rpcError) || (res[1] && !res[1].__rpcError))
+				if ((res[0] && !res[0].__rpcError) || (res[1] && !res[1].__rpcError)) {
 					lastUpdated = new Date();
+					if (lastOv)
+						ahui.cacheSet(PON_OV_CACHE_KEY, { ov: lastOv, opt: lastOpt });
+				}
 				renderLive();
 			}).finally(function() {
 				pending = null;
@@ -557,7 +575,14 @@ return view.extend({
 		refreshBtn.addEventListener('click', refresh);
 
 		renderLive();
-		poll.add(refresh, 5);
+		if (fromCache)
+			refresh();
+		poll.add(function() {
+			if (typeof document !== 'undefined' && document.hidden)
+				return;
+			return refresh();
+		}, 5);
+		ahui.onVisible(function() { refresh(); });
 
 		return ahui.page([
 			headerHost,

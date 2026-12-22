@@ -6,7 +6,8 @@
 
 'use strict';
 
-import { popen, access, open, unlink, glob, readfile, readlink, rename, stat } from 'fs';
+import { popen, access, open, unlink, glob, lsdir, readfile, readlink, rename, stat } from 'fs';
+import { connect as ubus_connect } from 'ubus';
 import { cursor } from 'uci';
 
 const CLI_PATHS = [
@@ -27,10 +28,68 @@ const MODE_NAME_TO_ID = {
 	'10gepon-sym': 6, '10g-epon-sym': 6, '10gepon-symmetric': 6
 };
 
+let _cli_checked = false;
+let _cli_cached = null;
+let _caps_cache = null;
+let _board_factory_cache = null;
+let _board_json_cache = null;
+let _board_json_loaded = false;
+let _release_desc_cache = null;
+let _release_desc_loaded = false;
+let _factory_identity_cache = null;
+let _gdm_map_cache = { ts: 0, data: null };
+let _ft_devs_cache = { ts: 0, data: null };
+let _eip93_static_cache = { ts: 0, data: null };
+let _xpon_auth_cache = { ts: 0, data: null };
+let _xpon_tconts_cache = { ts: 0, data: null };
+let _ppe_ov_cache = { ts: 0, data: null };
+let _ppe_paths_cache = { ts: 0, data: null };
+let _led_gpio_map_cache = null;
+
+function invalidate_pon_caches() {
+	_xpon_auth_cache = { ts: 0, data: null };
+	_xpon_tconts_cache = { ts: 0, data: null };
+	_ft_devs_cache = { ts: 0, data: null };
+	_ppe_ov_cache = { ts: 0, data: null };
+	_ppe_paths_cache = { ts: 0, data: null };
+}
+
+function ubus_netifd_dump() {
+	let parsed = null;
+	try {
+		const uconn = ubus_connect();
+		if (uconn) {
+			parsed = uconn.call('network.interface', 'dump');
+			uconn.disconnect();
+		}
+	}
+	catch (e) { parsed = null; }
+	if (parsed == null) {
+		try {
+			const fd = popen('ubus call network.interface dump 2>/dev/null', 'r');
+			if (fd) {
+				const raw = fd.read('all') ?? '';
+				const rc = fd.close();
+				if (rc == 0 && length(trim(raw)))
+					parsed = json(raw);
+			}
+		}
+		catch (e) { parsed = null; }
+	}
+	return (type(parsed) == 'object' && parsed != null && type(parsed.interface) == 'array')
+		? parsed.interface : [];
+}
+
 function cli_path() {
-	for (let p in CLI_PATHS)
-		if (access(p, 'x'))
+	if (_cli_checked)
+		return _cli_cached;
+	_cli_checked = true;
+	for (let p in CLI_PATHS) {
+		if (access(p, 'x')) {
+			_cli_cached = p;
 			return p;
+		}
+	}
 	return null;
 }
 
@@ -452,6 +511,12 @@ function wrap_run(args, norm) {
 	return { ok: true, data: d };
 }
 
+function get_caps_cached() {
+	if (_caps_cache == null || !_caps_cache.ok)
+		_caps_cache = wrap_run(['caps'], norm_caps);
+	return _caps_cache;
+}
+
 function read_recovery() {
 	try {
 		const paths = glob('/sys/bus/platform/devices/*/recovery_status') ?? [];
@@ -621,6 +686,8 @@ function read_irq_count(needle) {
 }
 
 function read_board_factory() {
+	if (_board_factory_cache != null && _board_factory_cache.ok)
+		return _board_factory_cache;
 	const out = { model: null, board_name: null, macs: {} };
 	try {
 		const raw = readfile('/etc/board.json');
@@ -639,7 +706,8 @@ function read_board_factory() {
 					out.macs[k] = as_string(v.macaddr);
 			}
 		}
-		return { ok: true, data: out };
+		_board_factory_cache = { ok: true, data: out };
+		return _board_factory_cache;
 	}
 	catch (e) {
 		return { ok: false, error: 'failed to read /etc/board.json' };
@@ -697,71 +765,96 @@ function read_eip93() {
 	const ops_dec = has_sysfs ? as_number(read_trimmed(EIP93_SYS_DIR + '/ops_dec')) : null;
 	const timeouts = has_sysfs ? as_number(read_trimmed(EIP93_SYS_DIR + '/timeouts')) : null;
 
-	/* Inspect Linux crypto API registrations (/proc/crypto) for upstream kmod-eip93 + ghash-neon */
-	let gcm_driver = null;
-	let gcm_priority = null;
-	let gcm_selftest = null;
-	let gcm_async = false;
-	let eip93_alg_count = 0;
-	let eip93_all_passed = true;
-	let ghash_driver = null;
-	let ghash_priority = -1;
-	let ghash_selftest = null;
+	const now_s = time();
+	let st_c = _eip93_static_cache.data;
+	if (!st_c || (now_s - _eip93_static_cache.ts) >= 30) {
+		/* Inspect Linux crypto API registrations (/proc/crypto) for upstream kmod-eip93 + ghash-neon */
+		let gcm_driver = null;
+		let gcm_priority = null;
+		let gcm_selftest = null;
+		let gcm_async = false;
+		let eip93_alg_count = 0;
+		let eip93_all_passed = true;
+		let ghash_driver = null;
+		let ghash_priority = -1;
+		let ghash_selftest = null;
 
-	const crypto_raw = readfile('/proc/crypto');
-	if (crypto_raw != null) {
-		let cur = {};
-		const flush_entry = function(e) {
-			if (!e.name) return;
-			const drv = e.driver ?? '';
-			const prio = as_int(e.priority) ?? 0;
-			const passed = (e.selftest == 'passed');
-			if (index(drv, 'eip93') >= 0 || e.module == 'crypto_hw_eip93') {
-				eip93_alg_count++;
-				if (!passed) eip93_all_passed = false;
-				if (e.name == 'gcm(aes)') {
-					if (gcm_priority == null || prio >= gcm_priority) {
-						gcm_driver = drv;
-						gcm_priority = prio;
-						gcm_selftest = passed;
-						gcm_async = (e.async == 'yes');
+		const crypto_raw = readfile('/proc/crypto');
+		if (crypto_raw != null) {
+			let cur = {};
+			const flush_entry = function(e) {
+				if (!e.name) return;
+				const drv = e.driver ?? '';
+				const prio = as_int(e.priority) ?? 0;
+				const passed = (e.selftest == 'passed');
+				if (index(drv, 'eip93') >= 0 || e.module == 'crypto_hw_eip93') {
+					eip93_alg_count++;
+					if (!passed) eip93_all_passed = false;
+					if (e.name == 'gcm(aes)') {
+						if (gcm_priority == null || prio >= gcm_priority) {
+							gcm_driver = drv;
+							gcm_priority = prio;
+							gcm_selftest = passed;
+							gcm_async = (e.async == 'yes');
+						}
 					}
 				}
+				if (e.name == 'ghash' && prio > ghash_priority) {
+					ghash_driver = drv;
+					ghash_priority = prio;
+					ghash_selftest = passed;
+				}
+			};
+			for (let rline in split(crypto_raw, /\r?\n/)) {
+				const s = trim(rline);
+				if (!length(s)) {
+					flush_entry(cur);
+					cur = {};
+					continue;
+				}
+				const col = index(s, ':');
+				if (col > 0)
+					cur[trim(substr(s, 0, col))] = trim(substr(s, col + 1));
 			}
-			if (e.name == 'ghash' && prio > ghash_priority) {
-				ghash_driver = drv;
-				ghash_priority = prio;
-				ghash_selftest = passed;
-			}
-		};
-		for (let rline in split(crypto_raw, /\r?\n/)) {
-			const s = trim(rline);
-			if (!length(s)) {
-				flush_entry(cur);
-				cur = {};
-				continue;
-			}
-			const col = index(s, ':');
-			if (col > 0)
-				cur[trim(substr(s, 0, col))] = trim(substr(s, col + 1));
+			flush_entry(cur);
 		}
-		flush_entry(cur);
+
+		/* Loaded kernel modules for kTLS / EIP-93 / GHASH */
+		let mod_eip93 = false;
+		let mod_ghash_ce = false;
+		let mod_ktls = false;
+		const mods_raw = readfile('/proc/modules');
+		if (mods_raw != null) {
+			for (let rline in split(mods_raw, /\r?\n/)) {
+				const sp = index(rline, ' ');
+				const mname = sp > 0 ? substr(rline, 0, sp) : trim(rline);
+				if (mname == 'crypto_hw_eip93') mod_eip93 = true;
+				else if (mname == 'ghash_ce') mod_ghash_ce = true;
+				else if (mname == 'tls') mod_ktls = true;
+			}
+		}
+
+		st_c = {
+			gcm_driver, gcm_priority, gcm_selftest, gcm_async,
+			eip93_alg_count, eip93_all_passed,
+			ghash_driver, ghash_priority, ghash_selftest,
+			mod_eip93, mod_ghash_ce, mod_ktls
+		};
+		_eip93_static_cache = { ts: now_s, data: st_c };
 	}
 
-	/* Loaded kernel modules for kTLS / EIP-93 / GHASH */
-	let mod_eip93 = false;
-	let mod_ghash_ce = false;
-	let mod_ktls = false;
-	const mods_raw = readfile('/proc/modules');
-	if (mods_raw != null) {
-		for (let rline in split(mods_raw, /\r?\n/)) {
-			const sp = index(rline, ' ');
-			const mname = sp > 0 ? substr(rline, 0, sp) : trim(rline);
-			if (mname == 'crypto_hw_eip93') mod_eip93 = true;
-			else if (mname == 'ghash_ce') mod_ghash_ce = true;
-			else if (mname == 'tls') mod_ktls = true;
-		}
-	}
+	const gcm_driver = st_c.gcm_driver;
+	const gcm_priority = st_c.gcm_priority;
+	const gcm_selftest = st_c.gcm_selftest;
+	const gcm_async = st_c.gcm_async;
+	const eip93_alg_count = st_c.eip93_alg_count;
+	const eip93_all_passed = st_c.eip93_all_passed;
+	const ghash_driver = st_c.ghash_driver;
+	const ghash_priority = st_c.ghash_priority;
+	const ghash_selftest = st_c.ghash_selftest;
+	const mod_eip93 = st_c.mod_eip93;
+	const mod_ghash_ce = st_c.mod_ghash_ce;
+	const mod_ktls = st_c.mod_ktls;
 
 	const ktls_rx_inplace_raw = read_trimmed('/sys/module/tls/parameters/rx_inplace');
 	const ktls_rx_aligned_raw = read_trimmed('/sys/module/tls/parameters/rx_aligned_output');
@@ -1057,17 +1150,181 @@ function serdes_scan(req) {
 	return { ok: true, pcs: pcs, lane: lane, mode: 'prbs_status', prbs: prbs };
 }
 
+const LED_COLOR_NAMES = [
+	'white', 'red', 'green', 'blue', 'amber', 'violet', 'yellow', 'ir',
+	'multi', 'rgb', 'purple', 'orange', 'pink', 'cyan', 'lime', 'emerald',
+	'magenta'
+];
+
+function dt_be32(buf, off) {
+	if (!buf || length(buf) < off + 4)
+		return null;
+	return (ord(buf, off) << 24) |
+	       (ord(buf, off + 1) << 16) |
+	       (ord(buf, off + 2) << 8) |
+	       ord(buf, off + 3);
+}
+
+function dt_str(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	const nul = index(raw, '\x00');
+	return trim(nul >= 0 ? substr(raw, 0, nul) : raw);
+}
+
+function airoha_pwm_slot(gpio) {
+	if (gpio == null || gpio < 0)
+		return null;
+	if (gpio < 16)
+		return gpio;
+	if (gpio <= 23)
+		return (gpio & 0xf) + 8;
+	if (gpio <= 31)
+		return gpio & 0xf;
+	if (gpio >= 36 && gpio <= 43)
+		return gpio - 28;
+	if (gpio >= 44 && gpio <= 51)
+		return gpio - 36;
+	return null;
+}
+
+function read_led_gpio_map() {
+	if (_led_gpio_map_cache != null)
+		return _led_gpio_map_cache;
+
+	const pinctrl_ph = {};
+	for (let p in [
+		'/sys/firmware/devicetree/base/soc/system-controller@1fbf0200/pinctrl',
+		'/sys/firmware/devicetree/base/system-controller@1fbf0200/pinctrl'
+	]) {
+		const ph = dt_be32(readfile(p + '/phandle'), 0);
+		if (ph != null && ph != 0)
+			pinctrl_ph[ph] = true;
+	}
+	if (length(keys(pinctrl_ph)) == 0) {
+		const soc = '/sys/firmware/devicetree/base/soc';
+		for (let d in (lsdir(soc) ?? [])) {
+			if (index(d, 'system-controller') < 0)
+				continue;
+			const ph = dt_be32(readfile(soc + '/' + d + '/pinctrl/phandle'), 0);
+			if (ph != null && ph != 0)
+				pinctrl_ph[ph] = true;
+		}
+	}
+	const has_ph = length(keys(pinctrl_ph)) > 0;
+
+	const dt_map = {};
+	const dt_base = '/sys/firmware/devicetree/base';
+	for (let top in (lsdir(dt_base) ?? [])) {
+		const dir = dt_base + '/' + top;
+		const st = stat(dir);
+		if (!st || st.type != 'directory')
+			continue;
+		if (dt_str(dir + '/compatible') != 'gpio-leds')
+			continue;
+		for (let child in (lsdir(dir) ?? [])) {
+			const cdir = dir + '/' + child;
+			const cst = stat(cdir);
+			if (!cst || cst.type != 'directory')
+				continue;
+			const gp = readfile(cdir + '/gpios');
+			if (!gp || length(gp) < 8)
+				continue;
+			const ph = dt_be32(gp, 0);
+			const pin = dt_be32(gp, 4);
+			if (pin == null || (has_ph && !pinctrl_ph[ph]))
+				continue;
+
+			let led_name = dt_str(cdir + '/label');
+			if (!led_name) {
+				const col_id = dt_be32(readfile(cdir + '/color'), 0);
+				const col_s = (col_id != null && col_id >= 0 && col_id < length(LED_COLOR_NAMES))
+					? LED_COLOR_NAMES[col_id] : '';
+				let fn_s = dt_str(cdir + '/function') ?? '';
+				const enum_id = dt_be32(readfile(cdir + '/function-enumerator'), 0);
+				if (fn_s && enum_id != null)
+					fn_s = fn_s + '-' + enum_id;
+				if (col_s && fn_s)
+					led_name = col_s + ':' + fn_s;
+				else if (fn_s)
+					led_name = ':' + fn_s;
+				else if (col_s)
+					led_name = col_s + ':';
+				else
+					led_name = child;
+			}
+			if (led_name)
+				dt_map[led_name] = pin;
+		}
+	}
+
+	const dbg_map = {};
+	const dbg_raw = readfile('/sys/kernel/debug/gpio');
+	if (dbg_raw) {
+		let in_soc = false;
+		for (let line in split(dbg_raw, /\r?\n/)) {
+			if (index(line, 'gpiochip') == 0) {
+				in_soc = (index(line, 'pinctrl') >= 0 && index(line, '1fbf0200') >= 0);
+				continue;
+			}
+			if (!in_soc) continue;
+			const m = match(line, /^\s*gpio-([0-9]+)\s+\([^|]*\|([^)]+)\)/);
+			if (!m) continue;
+			const pin = as_int(m[1]);
+			const lbl = trim(m[2]);
+			if (lbl && pin != null && pin >= 0)
+				dbg_map[lbl] = pin;
+		}
+	}
+
+	const out = {};
+	for (let led in sort(lsdir('/sys/class/leds') ?? [])) {
+		const pin = (dt_map[led] != null) ? dt_map[led] : dbg_map[led];
+		if (pin == null) {
+			out[led] = { gpio: null, pwm_capable: false, slot: null, reason: 'not_soc_gpio' };
+		} else {
+			const slot = airoha_pwm_slot(pin);
+			out[led] = {
+				gpio: pin,
+				pwm_capable: (slot != null),
+				slot: slot,
+				reason: (slot != null) ? 'ok' : 'gpio_no_pwm'
+			};
+		}
+	}
+
+	_led_gpio_map_cache = out;
+	return out;
+}
+
 function read_hw_peripherals() {
 	const bname = lc(read_trimmed('/tmp/sysinfo/board_name') ?? '');
 	const is_xg2010 = (index(bname, 'xg2010') >= 0);
 
 	/* 1. Hardware Breathing PWM LED */
+	const active_leds = {};
+	const state_raw = readfile('/var/run/airoha-led-breathing.state') ?? '';
+	for (let sline in split(state_raw, /\r?\n/)) {
+		const m = match(trim(sline), /^([^ \t]+)[ \t]+([0-9]+)$/);
+		if (m)
+			active_leds[m[1]] = as_int(m[2]);
+	}
+	const led_map = read_led_gpio_map();
+	for (let led in keys(led_map)) {
+		const trig = read_trimmed('/sys/class/leds/' + led + '/trigger') ?? '';
+		if (index(trig, '[airoha-breathing]') >= 0)
+			active_leds[led] = led_map[led].gpio;
+	}
+
 	const breathing = {
 		available: access(PWM_BREATH_PATH, 'r'),
 		npwm: as_int(read_trimmed(PWM_NPWM_PATH)),
 		is_xg2010: is_xg2010,
 		active_gens: 0,
-		gens: []
+		gens: [],
+		led_map: led_map,
+		active_leds: active_leds
 	};
 	if (breathing.available) {
 		const raw = readfile(PWM_BREATH_PATH) ?? '';
@@ -1316,12 +1573,17 @@ function ptp_control(req) {
 }
 
 function read_release_desc() {
+	if (_release_desc_loaded)
+		return _release_desc_cache;
+	_release_desc_loaded = true;
 	const raw = readfile('/etc/openwrt_release');
 	if (!raw) return null;
 	for (let rline in split(raw, /\r?\n/)) {
 		const m = match(trim(rline), /^DISTRIB_DESCRIPTION=['"]?([^'"]+)['"]?$/);
-		if (m && length(m[1]))
+		if (m && length(m[1])) {
+			_release_desc_cache = m[1];
 			return m[1];
+		}
 	}
 	return null;
 }
@@ -1374,7 +1636,7 @@ function read_net_ports() {
 	return out;
 }
 
-function read_service_networks() {
+function read_service_networks(dump_list) {
 	const by_name = {};
 	const order = [];
 
@@ -1399,41 +1661,39 @@ function read_service_networks() {
 	}
 	catch (e) {}
 
+	const live_by_name = {};
+	const ifaces = dump_list != null ? dump_list : ubus_netifd_dump();
+	for (let st in ifaces) {
+		if (type(st) == 'object' && st != null && as_string(st.interface))
+			live_by_name[as_string(st.interface)] = st;
+	}
+
 	for (let name in order) {
-		try {
-			const fd = popen('ubus call network.interface.' + shq(name) + ' status 2>/dev/null', 'r');
-			if (!fd) continue;
-			const raw = fd.read('all') ?? '';
-			const rc = fd.close();
-			if (rc != 0 || !length(trim(raw)))
-				continue;
-			const st = json(raw);
-			if (type(st) != 'object' || st == null)
-				continue;
-			const entry = by_name[name];
-			entry.up = st.up === true;
-			if (as_string(st.proto)) entry.proto = as_string(st.proto);
-			if (as_string(st.l3_device)) entry.device = as_string(st.l3_device);
-			else if (as_string(st.device)) entry.device = as_string(st.device);
-			if (type(st['ipv4-address']) == 'array') {
-				for (let a in st['ipv4-address'])
-					if (a && a.address && a.mask != null)
-						push(entry.ipv4, a.address + '/' + a.mask);
-			}
-			if (type(st['ipv6-address']) == 'array') {
-				for (let a in st['ipv6-address'])
-					if (a && a.address && a.mask != null)
-						push(entry.ipv6, a.address + '/' + a.mask);
-			}
-			if (type(st['ipv6-prefix-assignment']) == 'array') {
-				for (let p in st['ipv6-prefix-assignment']) {
-					const la = p && p['local-address'];
-					if (la && la.address && la.mask != null)
-						push(entry.ipv6, la.address + '/' + la.mask);
-				}
+		const st = live_by_name[name];
+		if (type(st) != 'object' || st == null)
+			continue;
+		const entry = by_name[name];
+		entry.up = st.up === true;
+		if (as_string(st.proto)) entry.proto = as_string(st.proto);
+		if (as_string(st.l3_device)) entry.device = as_string(st.l3_device);
+		else if (as_string(st.device)) entry.device = as_string(st.device);
+		if (type(st['ipv4-address']) == 'array') {
+			for (let a in st['ipv4-address'])
+				if (a && a.address && a.mask != null)
+					push(entry.ipv4, a.address + '/' + a.mask);
+		}
+		if (type(st['ipv6-address']) == 'array') {
+			for (let a in st['ipv6-address'])
+				if (a && a.address && a.mask != null)
+					push(entry.ipv6, a.address + '/' + a.mask);
+		}
+		if (type(st['ipv6-prefix-assignment']) == 'array') {
+			for (let p in st['ipv6-prefix-assignment']) {
+				const la = p && p['local-address'];
+				if (la && la.address && la.mask != null)
+					push(entry.ipv6, la.address + '/' + la.mask);
 			}
 		}
-		catch (e) {}
 	}
 
 	const list = [];
@@ -1586,9 +1846,12 @@ function read_npu_state() {
 			const busy_x10 = as_number(pick(h, ['busy_pct_x10']));
 			util_pct = busy_x10 != null ? (busy_x10 / 10.0) : 0.0;
 		}
-		total_util += util_pct;
-		if (is_on)
+		if (util_pct < 0.0) util_pct = 0.0;
+		if (util_pct > 100.0) util_pct = 100.0;
+		if (is_on) {
 			online++;
+			total_util += util_pct;
+		}
 		if (role == 4 && dba_hart == null) {
 			dba_hart = hart_id;
 			dba_online = is_on;
@@ -1605,6 +1868,9 @@ function read_npu_state() {
 		});
 	}
 
+	const avg_util = (online > 0) ? (total_util / online) : 0.0;
+	const avg_util_clamped = avg_util < 0.0 ? 0.0 : (avg_util > 100.0 ? 100.0 : avg_util);
+	const avg_util_rounded = int(avg_util_clamped * 10.0 + 0.5) / 10.0;
 	const ready_magic = as_int(pick(r.data, ['ready_magic']));
 	const ready = as_bool(pick(r.data, ['ready'])) ?? (ready_magic != null ? ready_magic != 0 : (online > 0));
 	return {
@@ -1617,7 +1883,8 @@ function read_npu_state() {
 			wifi_profile: as_int(pick(r.data, ['wifi_profile'])) ?? 0,
 			firmware_bytes: as_int(pick(r.data, ['firmware_bytes'])) ?? 0,
 			mailbox_timeouts: as_int(pick(r.data, ['mailbox_timeouts'])) ?? 0,
-			total_util_pct: int(total_util * 10.0 + 0.5) / 10.0,
+			avg_util_pct: avg_util_rounded,
+			total_util_pct: avg_util_rounded,
 			harts: harts
 		}
 	};
@@ -2083,6 +2350,9 @@ function public_qdma_acnt(info) {
 }
 
 function detect_port_gdm_map() {
+	const now_s = time();
+	if (_gdm_map_cache.data != null && (now_s - _gdm_map_cache.ts) < 30)
+		return _gdm_map_cache.data;
 	const map = {};
 	const idx_to_dev = {};
 	const dirs = glob('/sys/class/net/*') ?? [];
@@ -2138,10 +2408,36 @@ function detect_port_gdm_map() {
 		}
 	}
 
+	_gdm_map_cache = { ts: now_s, data: map };
 	return map;
 }
 
-function detect_active_wan_and_lan(gdm_map) {
+function read_ft_devs_cached() {
+	const now_s = time();
+	if (_ft_devs_cache.data != null && (now_s - _ft_devs_cache.ts) < 10)
+		return _ft_devs_cache.data;
+	const ft_devs = {};
+	try {
+		const nft_bin = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : 'nft';
+		const ft_fd = popen(nft_bin + ' list flowtable inet fw4 ft 2>/dev/null', 'r');
+		if (ft_fd) {
+			const ft_txt = ft_fd.read('all') ?? '';
+			ft_fd.close();
+			const dm = match(ft_txt, /devices\s*=\s*\{([^}]*)\}/);
+			if (dm) {
+				for (let tok in split(dm[1], /[,\s]+/)) {
+					const d = replace(trim(tok), /^["']|["']$/g, '');
+					if (length(d)) ft_devs[d] = true;
+				}
+			}
+		}
+	}
+	catch (e) {}
+	_ft_devs_cache = { ts: now_s, data: ft_devs };
+	return ft_devs;
+}
+
+function detect_active_wan_and_lan(gdm_map, dump_list) {
 	const wan_zone_nets = {};
 	try {
 		const fw = cursor();
@@ -2171,65 +2467,40 @@ function detect_active_wan_and_lan(gdm_map) {
 	}
 	catch (e) {}
 
-	const ft_devs = {};
-	try {
-		const nft_bin = access('/usr/sbin/nft', 'x') ? '/usr/sbin/nft' : 'nft';
-		const ft_fd = popen(nft_bin + ' list flowtable inet fw4 ft 2>/dev/null', 'r');
-		if (ft_fd) {
-			const ft_txt = ft_fd.read('all') ?? '';
-			ft_fd.close();
-			const dm = match(ft_txt, /devices\s*=\s*\{([^}]*)\}/);
-			if (dm) {
-				for (let tok in split(dm[1], /[,\s]+/)) {
-					const d = replace(trim(tok), /^["']|["']$/g, '');
-					if (length(d)) ft_devs[d] = true;
-				}
-			}
-		}
-	}
-	catch (e) {}
+	const ft_devs = read_ft_devs_cached();
 
 	let best = null;
 	let best_name = null;
 	let best_score = -1000;
 	try {
-		const fd = popen('ubus call network.interface dump 2>/dev/null', 'r');
-		if (fd) {
-			const raw = fd.read('all') ?? '';
-			const rc = fd.close();
-			if (rc == 0 && length(trim(raw))) {
-				const parsed = json(raw);
-				const ifaces = (type(parsed) == 'object' && parsed != null && type(parsed.interface) == 'array')
-					? parsed.interface : [];
-				for (let it in ifaces) {
-					if (type(it) != 'object' || it == null) continue;
-					const name = as_string(it.interface);
-					if (!name || name == 'loopback') continue;
-					const in_wz = (name in wan_zone_nets);
-					const def_score = iface_default_route_score(it);
-					const is_wan_name = (name == 'wan' || name == 'wan6' || index(name, 'wan') == 0);
-					if (!is_wan_name && !in_wz && def_score == 0) continue;
+		const ifaces = dump_list != null ? dump_list : ubus_netifd_dump();
+		for (let it in ifaces) {
+			if (type(it) != 'object' || it == null) continue;
+			const name = as_string(it.interface);
+			if (!name || name == 'loopback') continue;
+			const in_wz = (name in wan_zone_nets);
+			const def_score = iface_default_route_score(it);
+			const is_wan_name = (name == 'wan' || name == 'wan6' || index(name, 'wan') == 0);
+			if (!is_wan_name && !in_wz && def_score == 0) continue;
 
-					let score = def_score;
-					if (it.up === true) score += 100;
-					if (in_wz) score += 30;
-					if (name == 'wan') score += 20;
-					else if (name == 'wan6') score += 10;
-					else if (is_wan_name) score += 5;
+			let score = def_score;
+			if (it.up === true) score += 100;
+			if (in_wz) score += 30;
+			if (name == 'wan') score += 20;
+			else if (name == 'wan6') score += 10;
+			else if (is_wan_name) score += 5;
 
-					const pdev = as_string(it.device) ?? as_string(it.l3_device) ?? uci_iface_dev[name];
-					const pbase = strip_vlan_suffix(pdev);
-					if (pdev != null && ((pdev in gdm_map) || (pbase != null && (pbase in gdm_map))))
-						score += 2;
-					if (pdev == 'br-lan')
-						score -= 20;
+			const pdev = as_string(it.device) ?? as_string(it.l3_device) ?? uci_iface_dev[name];
+			const pbase = strip_vlan_suffix(pdev);
+			if (pdev != null && ((pdev in gdm_map) || (pbase != null && (pbase in gdm_map))))
+				score += 2;
+			if (pdev == 'br-lan')
+				score -= 20;
 
-					if (score > best_score) {
-						best_score = score;
-						best = it;
-						best_name = name;
-					}
-				}
+			if (score > best_score) {
+				best_score = score;
+				best = it;
+				best_name = name;
 			}
 		}
 	}
@@ -2679,97 +2950,90 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info) {
 	};
 
 	let fp = null;
-	try {
-		fp = open(PPE_BIND_PATH, 'r');
-		if (fp) {
-			out.available = true;
-			let line = null;
-			while ((line = fp.read('line')) != null && length(line) > 0) {
-				const e = parse_ppe_line(line, sram_cap, topo, acnt_info);
-				if (!e || e.state != 'BND') continue;
-				out.bind_total++;
-				if (e.tier == 'SRAM') {
-					out.sram_bound++;
-					if (e.ppe_unit == 'PPE2') out.ppe2_sram_bound++;
-					else out.ppe1_sram_bound++;
-				}
-				else {
-					out.dram_bound++;
-				}
-
-				const bucket = (e.dir == 'up') ? out.upstream
-					: ((e.dir == 'down') ? out.downstream : out.other_dir);
-				bucket.flows++;
-				bucket.packets += e.packets;
-				bucket.bytes += e.bytes;
-
-				if (index(e.type, 'IPv4') == 0) {
-					bucket.ipv4++;
-					out.protocols.ipv4++;
-				}
-				else if (index(e.type, 'IPv6') == 0) {
-					bucket.ipv6++;
-					out.protocols.ipv6++;
-				}
-				else if (e.type == 'L2B') {
-					bucket.l2b++;
-					out.protocols.l2b++;
-				}
-				else if (e.type == 'DS-LITE') {
-					bucket.other++;
-					out.protocols.dslite++;
-				}
-				else if (e.type == '6RD') {
-					bucket.other++;
-					out.protocols['6rd']++;
-				}
-				else {
-					bucket.other++;
-				}
-
-				if (e.pppoe) out.protocols.pppoe++;
-				if (e.tunnel || e.tunnel_decap) out.protocols.tunnel++;
-				if (e.dpi) out.protocols.dpi++;
-				if (e.nat) out.protocols.nat++;
-
-				if (e.wfo_offload === true) {
-					out.wfo_bound++;
-				}
-				else {
-					if (e.qid != null) {
-						const qk = '' + e.qid;
-						if (!(qk in out.queues))
-							out.queues[qk] = { qid: e.qid, flows: 0, packets: 0, bytes: 0 };
-						out.queues[qk].flows++;
-						out.queues[qk].packets += e.packets;
-						out.queues[qk].bytes += e.bytes;
-					}
-					if (e.channel != null) {
-						const ck = '' + e.channel;
-						if (!(ck in out.channels))
-							out.channels[ck] = { channel: e.channel, flows: 0 };
-						out.channels[ck].flows++;
-					}
-				}
-			}
-			fp.close();
-			fp = null;
+	let read_entries_ok = false;
+	const consume_bnd = (line) => {
+		const e = parse_ppe_line(line, sram_cap, topo, acnt_info);
+		if (!e || e.state != 'BND') return;
+		out.bind_total++;
+		if (e.tier == 'SRAM') {
+			out.sram_bound++;
+			if (e.ppe_unit == 'PPE2') out.ppe2_sram_bound++;
+			else out.ppe1_sram_bound++;
 		}
-	}
-	catch (e) {
-		try { if (fp) fp.close(); } catch (e2) {}
-		fp = null;
-	}
+		else {
+			out.dram_bound++;
+		}
 
+		const bucket = (e.dir == 'up') ? out.upstream
+			: ((e.dir == 'down') ? out.downstream : out.other_dir);
+		bucket.flows++;
+		bucket.packets += e.packets;
+		bucket.bytes += e.bytes;
+
+		if (index(e.type, 'IPv4') == 0) {
+			bucket.ipv4++;
+			out.protocols.ipv4++;
+		}
+		else if (index(e.type, 'IPv6') == 0) {
+			bucket.ipv6++;
+			out.protocols.ipv6++;
+		}
+		else if (e.type == 'L2B') {
+			bucket.l2b++;
+			out.protocols.l2b++;
+		}
+		else if (e.type == 'DS-LITE') {
+			bucket.other++;
+			out.protocols.dslite++;
+		}
+		else if (e.type == '6RD') {
+			bucket.other++;
+			out.protocols['6rd']++;
+		}
+		else {
+			bucket.other++;
+		}
+
+		if (e.pppoe) out.protocols.pppoe++;
+		if (e.tunnel || e.tunnel_decap) out.protocols.tunnel++;
+		if (e.dpi) out.protocols.dpi++;
+		if (e.nat) out.protocols.nat++;
+
+		if (e.wfo_offload === true) {
+			out.wfo_bound++;
+		}
+		else {
+			if (e.qid != null) {
+				const qk = '' + e.qid;
+				if (!(qk in out.queues))
+					out.queues[qk] = { qid: e.qid, flows: 0, packets: 0, bytes: 0 };
+				out.queues[qk].flows++;
+				out.queues[qk].packets += e.packets;
+				out.queues[qk].bytes += e.bytes;
+			}
+			if (e.channel != null) {
+				const ck = '' + e.channel;
+				if (!(ck in out.channels))
+					out.channels[ck] = { channel: e.channel, flows: 0 };
+				out.channels[ck].flows++;
+			}
+		}
+	};
+
+	/* Single-pass scan of PPE_ENTRIES_PATH (superset of PPE_BIND_PATH) avoids
+	 * scanning all 32K hardware PPE slots twice in kernel space (~60 ms saved). */
 	try {
 		fp = open(PPE_ENTRIES_PATH, 'r');
 		if (fp) {
+			read_entries_ok = true;
 			out.available = true;
 			let line = null;
 			let count = 0;
-			while (count < PPE_ENTRIES_SCAN_CAP && (line = fp.read('line')) != null && length(line) > 0) {
-				if (length(trim(line)) > 0)
+			while ((line = fp.read('line')) != null && length(line) > 0) {
+				if (count < PPE_ENTRIES_SCAN_CAP && length(trim(line)) > 0)
 					count++;
+				if (index(line, ' BND ') >= 0)
+					consume_bnd(line);
 			}
 			fp.close();
 			fp = null;
@@ -2778,6 +3042,26 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info) {
 	}
 	catch (e) {
 		try { if (fp) fp.close(); } catch (e2) {}
+		fp = null;
+	}
+
+	if (!read_entries_ok) {
+		try {
+			fp = open(PPE_BIND_PATH, 'r');
+			if (fp) {
+				out.available = true;
+				let line = null;
+				while ((line = fp.read('line')) != null && length(line) > 0)
+					consume_bnd(line);
+				fp.close();
+				fp = null;
+				out.all_total = out.bind_total;
+			}
+		}
+		catch (e) {
+			try { if (fp) fp.close(); } catch (e2) {}
+			fp = null;
+		}
 	}
 
 	return out;
@@ -2785,7 +3069,8 @@ function read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info) {
 
 function overview() {
 	const gdm_map = detect_port_gdm_map();
-	const topo = detect_active_wan_and_lan(gdm_map);
+	const dump_list = ubus_netifd_dump();
+	const topo = detect_active_wan_and_lan(gdm_map, dump_list);
 	const acnt_info = read_qdma_acnt();
 	const ports = read_net_ports();
 	for (let p in ports) {
@@ -2804,7 +3089,7 @@ function overview() {
 		ports: ports,
 		active_wan: topo.active_wan,
 		lan_devices: topo.lan_devices,
-		networks: read_service_networks(),
+		networks: read_service_networks(dump_list),
 		eip93: read_eip93(),
 		board: read_board_factory(),
 		release: read_release_desc(),
@@ -2817,18 +3102,39 @@ function overview() {
 		return res;
 	}
 
-	res.caps = wrap_run(['caps'], norm_caps);
+	const now_s = time();
+	res.caps = get_caps_cached();
 	res.state = wrap_run(['xpon', 'state'], norm_state);
-	res.auth = wrap_run(['xpon', 'auth'], norm_auth);
-	res.tconts = wrap_run(['xpon', 'tconts'], norm_tconts);
-	res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);
+	if (_xpon_auth_cache.data != null && (now_s - _xpon_auth_cache.ts) < 5) {
+		res.auth = _xpon_auth_cache.data;
+	} else {
+		res.auth = wrap_run(['xpon', 'auth'], norm_auth);
+		_xpon_auth_cache = { ts: now_s, data: res.auth };
+	}
+	if (_xpon_tconts_cache.data != null && (now_s - _xpon_tconts_cache.ts) < 5) {
+		res.tconts = _xpon_tconts_cache.data;
+	} else {
+		res.tconts = wrap_run(['xpon', 'tconts'], norm_tconts);
+		_xpon_tconts_cache = { ts: now_s, data: res.tconts };
+	}
+	if (_ppe_ov_cache.data != null && (now_s - _ppe_ov_cache.ts) < 2) {
+		res.ppe = _ppe_ov_cache.data;
+	} else {
+		res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);
+		_ppe_ov_cache = { ts: now_s, data: res.ppe };
+	}
 	res.fe_status = wrap_run(['fe', 'status'], norm_fe);
 	res.ifc_summary = read_ifc_summary();
 	const ppe_data = res.ppe.ok ? res.ppe.data : null;
 	const ppe2_hint = (ppe_data && ppe_data.ppe2_present != null)
 		? (ppe_data.ppe2_present === true)
 		: ((res.caps.ok && res.caps.data && res.caps.data.ppe2 != null) ? (res.caps.data.ppe2 === true) : true);
-	res.ppe_paths = read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info);
+	if (_ppe_paths_cache.data != null && (now_s - _ppe_paths_cache.ts) < 2) {
+		res.ppe_paths = _ppe_paths_cache.data;
+	} else {
+		res.ppe_paths = read_ppe_paths(ppe_data, topo, ppe2_hint, acnt_info);
+		_ppe_paths_cache = { ts: now_s, data: res.ppe_paths };
+	}
 	res.recovery = read_recovery();
 	res.oamd = read_oamd_cfg();
 	res.omci = read_omci_info();
@@ -2882,6 +3188,7 @@ function set_mode(req) {
 		return { ok: false, error: r.error };
 
 	persist_xpon({ mode: mode });
+	invalidate_pon_caches();
 	return cli_result(r.data, { mode: mode });
 }
 
@@ -2928,6 +3235,7 @@ function set_auth(req) {
 	if (length(password))
 		fields.password = password;
 	persist_xpon(fields);
+	invalidate_pon_caches();
 	return cli_result(r.data, { loid: loid, sn: sn, reg_id: reg_id, vendor: vendor });
 }
 
@@ -2943,6 +3251,7 @@ function set_tx_disable(req) {
 		return { ok: false, error: r.error };
 
 	persist_xpon({ tx_disable: disabled });
+	invalidate_pon_caches();
 	return cli_result(r.data, { disabled: disabled });
 }
 
@@ -2971,6 +3280,7 @@ function set_oamd(req) {
 		u.set('airoha-oamd', 'main', 'loid_pad', loid_pad);
 		u.set('airoha-oamd', 'main', 'equipment_id', equipment_id);
 		u.commit('airoha-oamd');
+		invalidate_pon_caches();
 		const out = { ok: true, oui: oui_compact, loid_pad: loid_pad, equipment_id: equipment_id };
 		if (enabled !== null)
 			out.enabled = enabled;
@@ -3124,11 +3434,15 @@ function decode_factory_mac(buf, encoding) {
 }
 
 function read_board_json() {
+	if (_board_json_loaded)
+		return _board_json_cache;
+	_board_json_loaded = true;
 	try {
 		const raw = readfile('/etc/board.json');
 		if (!raw) return null;
 		const b = json(raw);
-		return (type(b) == 'object' && b != null) ? b : null;
+		_board_json_cache = (type(b) == 'object' && b != null) ? b : null;
+		return _board_json_cache;
 	}
 	catch (e) {
 		return null;
@@ -3435,6 +3749,8 @@ function run_omcid_identity_crosscheck() {
 }
 
 function read_factory_identity(board) {
+	if (_factory_identity_cache != null)
+		return _factory_identity_cache;
 	const src = resolve_factory_source(board);
 	const fac = {
 		available: src.available,
@@ -3538,6 +3854,7 @@ function read_factory_identity(board) {
 		fac.lan_base_mac = normalize_mac(as_string(board.network.lan.macaddr));
 	}
 
+	_factory_identity_cache = fac;
 	return fac;
 }
 
@@ -3622,7 +3939,7 @@ function read_xpon_uci_main() {
 function identity() {
 	const board_obj = read_board_json();
 	const cli = cli_path();
-	const caps_res = cli ? wrap_run(['caps'], norm_caps) : { ok: false };
+	const caps_res = cli ? get_caps_cached() : { ok: false };
 	const st_res = cli ? wrap_run(['xpon', 'state'], norm_state) : { ok: false };
 	const auth_res = cli ? wrap_run(['xpon', 'auth'], norm_auth) : { ok: false, error: 'airoha-soc-ctl is not installed' };
 	const bosa_res = cli ? wrap_run(['xpon', 'bosa'], norm_bosa) : { ok: false };
@@ -3940,6 +4257,7 @@ function set_identity(req) {
 		return { ok: false, error: 'failed to atomically replace ' + ov_path };
 	}
 
+	invalidate_pon_caches();
 	return { ok: true, path: ov_path, vendor_profile: vendor_profile };
 }
 
@@ -4154,7 +4472,7 @@ function diagnostics() {
 		return res;
 	}
 
-	res.caps = wrap_run(['caps'], norm_caps);
+	res.caps = get_caps_cached();
 	res.fe = run_cli(['fe', 'status']);
 	res.pcs = run_cli(['pcs']);
 	res.ppe = wrap_run(['ppe', 'overview'], norm_ppe);

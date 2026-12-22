@@ -64,7 +64,7 @@ return view.extend({
 					E('td', { class: 'aq-mono' }, [E('strong', {}, [s.dev || '—'])]),
 					E('td', {}, [E('div', { style: 'display:flex;flex-wrap:wrap;gap:6px' }, dirs)]),
 					E('td', { class: 'aq-mono' }, [s.target || monitorPort || '—']),
-					E('td', {}, [s.in_hw ? q.badge(_('HW Offload (MT7530)'), 'good') : q.badge(_('Software'), 'warn')])
+					E('td', {}, [s.in_hw ? q.badge(_('HW Offload (MT7530)'), 'good') : q.badge(_('SW Path'), 'warn')])
 				]);
 			});
 			if (!rows.length) {
@@ -167,6 +167,7 @@ return view.extend({
 				function(next) { renderLiveMirror(next); },
 				formNode,
 				{
+					statusScope: 'mirror',
 					extraControls: [
 						function(refreshFn) {
 							lastRefresh = refreshFn;

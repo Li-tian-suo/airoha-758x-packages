@@ -18,6 +18,7 @@ function decl(method, params, reject) {
 }
 
 var callStatusRpc = decl('status');
+var callStatusScopedRpc = decl('status', ['scope']);
 var callConntrackRpc = decl('conntrack_flows', ['limit']);
 var callRuleHitsDetailRpc = decl('rule_hits_detail', ['kind', 'id', 'cos']);
 var callReclassifyRpc = decl('reclassify_flow', ['family', 'proto', 'src', 'sport', 'dst', 'dport', 'cos']);
@@ -65,6 +66,32 @@ var callHostHintsRpc = rpc.declare({
 	reject: false
 });
 
+var CATALOG_CACHE_KEY = 'ah_qos_app_catalog_v1';
+var CSS_VER = '20261222b';
+var _catalogMemCache = null;
+
+function invalidateAppCatalogCache() {
+	_catalogMemCache = null;
+	try {
+		if (typeof window !== 'undefined' && window.sessionStorage)
+			window.sessionStorage.removeItem(CATALOG_CACHE_KEY);
+	} catch (e) {}
+}
+
+function wrapCatalogMutator(fn) {
+	return function() {
+		return fn.apply(null, arguments).then(function(res) {
+			invalidateAppCatalogCache();
+			return res;
+		});
+	};
+}
+
+var callAppCatalogSaveAppCached = wrapCatalogMutator(callAppCatalogSaveAppRpc);
+var callAppCatalogDeleteAppCached = wrapCatalogMutator(callAppCatalogDeleteAppRpc);
+var callAppCatalogImportCached = wrapCatalogMutator(callAppCatalogImportRpc);
+var callAppCatalogResetCached = wrapCatalogMutator(callAppCatalogResetRpc);
+
 function fetchAppCatalog() {
 	var pageSize = 2000;
 	var acc = {
@@ -77,37 +104,118 @@ function fetchAppCatalog() {
 		apps: []
 	};
 
-	function nextChunk(offset) {
+	function buildFp(res) {
+		return [
+			res.version || '',
+			Number(res.total_apps || (res.apps ? res.apps.length : 0)),
+			Number(res.domain_total || 0),
+			Number(res.port_total || 0),
+			res.custom ? 1 : 0
+		].join('|');
+	}
+
+	function readCached(fp, expectedTotal) {
+		if (_catalogMemCache && _catalogMemCache.fp === fp &&
+		    _catalogMemCache.data && Array.isArray(_catalogMemCache.data.apps) &&
+		    _catalogMemCache.data.apps.length === expectedTotal) {
+			return _catalogMemCache.data;
+		}
+		try {
+			if (typeof window !== 'undefined' && window.sessionStorage) {
+				var raw = window.sessionStorage.getItem(CATALOG_CACHE_KEY);
+				if (raw) {
+					var parsed = JSON.parse(raw);
+					if (parsed && parsed.fp === fp && parsed.data &&
+					    Array.isArray(parsed.data.apps) &&
+					    parsed.data.apps.length === expectedTotal) {
+						_catalogMemCache = { fp: fp, data: parsed.data };
+						return parsed.data;
+					}
+				}
+			}
+		} catch (e) {}
+		return null;
+	}
+
+	function writeCached(fp, data) {
+		_catalogMemCache = { fp: fp, data: data };
+		try {
+			if (typeof window !== 'undefined' && window.sessionStorage)
+				window.sessionStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({ fp: fp, data: data }));
+		} catch (e) {}
+	}
+
+	function finishSequential(offset, fp) {
 		return callAppCatalogRpc(offset, pageSize).then(function(res) {
 			if (!res || !Array.isArray(res.apps))
 				return acc;
-			if (offset === 0) {
-				acc.version = res.version || '';
-				acc.source = res.source || '';
-				acc.custom = !!res.custom;
-				acc.domain_total = res.domain_total || 0;
-				acc.port_total = res.port_total || 0;
-				acc.categories = res.categories || [];
-			}
 			for (var i = 0; i < res.apps.length; i++)
 				acc.apps.push(res.apps[i]);
 			if (res.has_more && res.apps.length > 0)
-				return nextChunk(res.next_offset || (offset + res.apps.length));
+				return finishSequential(res.next_offset || (offset + res.apps.length), fp);
+			writeCached(fp, acc);
 			return acc;
 		});
 	}
 
-	return nextChunk(0);
+	return callAppCatalogRpc(0, pageSize).then(function(res) {
+		if (!res || !Array.isArray(res.apps))
+			return acc;
+		var totalApps = Number(res.total_apps || res.apps.length);
+		var fp = buildFp(res);
+		var hit = readCached(fp, totalApps);
+		if (hit)
+			return hit;
+
+		acc.version = res.version || '';
+		acc.source = res.source || '';
+		acc.custom = !!res.custom;
+		acc.domain_total = res.domain_total || 0;
+		acc.port_total = res.port_total || 0;
+		acc.categories = res.categories || [];
+		for (var i = 0; i < res.apps.length; i++)
+			acc.apps.push(res.apps[i]);
+
+		if (!res.has_more || res.apps.length === 0) {
+			writeCached(fp, acc);
+			return acc;
+		}
+
+		var nextOff = res.next_offset || res.apps.length;
+		if (totalApps > nextOff) {
+			var offsets = [];
+			for (var off = nextOff; off < totalApps; off += pageSize)
+				offsets.push(off);
+			return Promise.all(offsets.map(function(o) {
+				return callAppCatalogRpc(o, pageSize);
+			})).then(function(chunks) {
+				for (var c = 0; c < chunks.length; c++) {
+					var list = chunks[c] && Array.isArray(chunks[c].apps) ? chunks[c].apps : [];
+					for (var j = 0; j < list.length; j++)
+						acc.apps.push(list[j]);
+				}
+				writeCached(fp, acc);
+				return acc;
+			});
+		}
+
+		return finishSequential(nextOff, fp);
+	});
 }
 
 function ensureCss() {
 	var id = 'airoha-qos-css';
-	if (document.getElementById(id))
+	var wantHref = L.resource('airoha-qos/common.css') + '?v=' + CSS_VER;
+	var existing = document.getElementById(id);
+	if (existing) {
+		if (existing.getAttribute('href') !== wantHref)
+			existing.setAttribute('href', wantHref);
 		return;
+	}
 	document.head.appendChild(E('link', {
 		id: id,
 		rel: 'stylesheet',
-		href: L.resource('airoha-qos/common.css') + '?v=20261220d'
+		href: wantHref
 	}));
 }
 
@@ -480,20 +588,73 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 	ensureCss();
 	opts = opts || {};
 	var interval = opts.interval || 3;
-	var fetcher = opts.fetcher || callStatusRpc;
+	var fetcher = opts.fetcher || (opts.statusScope
+		? function() { return callStatusScopedRpc(opts.statusScope); }
+		: callStatusRpc);
+	var cacheKey = opts.cacheKey || (opts.statusScope ? ('ah_qos_s_v1_' + opts.statusScope) : null);
 	var updatedEl = E('span', { class: 'aq-updated' }, [_('Loading…')]);
 	var paused = false;
+	var inFlight = false;
 	var prevState = null;
 
-	function refresh() {
+	function readSnapshot() {
+		if (!cacheKey)
+			return null;
+		try {
+			if (typeof window !== 'undefined' && window.sessionStorage) {
+				var raw = window.sessionStorage.getItem(cacheKey);
+				if (raw) {
+					var parsed = JSON.parse(raw);
+					if (parsed && parsed.data != null && (Date.now() - Number(parsed.ts || 0)) < 300000)
+						return parsed.data;
+				}
+			}
+		} catch (e) {}
+		return null;
+	}
+
+	function writeSnapshot(data) {
+		if (!cacheKey || data == null)
+			return;
+		try {
+			if (typeof window !== 'undefined' && window.sessionStorage)
+				window.sessionStorage.setItem(cacheKey, JSON.stringify({ ts: Date.now(), data: data }));
+		} catch (e) {}
+	}
+
+	function refresh(force) {
+		if (inFlight)
+			return Promise.resolve();
+		if (!force && (paused || (typeof document !== 'undefined' && document.hidden)))
+			return Promise.resolve();
+		inFlight = true;
 		return fetcher().then(function(next) {
+			inFlight = false;
 			var t = new Date();
 			updatedEl.textContent = _('Updated at %s').format(t.toTimeString().slice(0, 8));
 			onData(next, prevState);
 			prevState = next;
+			writeSnapshot(next);
 		}).catch(function(err) {
+			inFlight = false;
 			updatedEl.textContent = _('Read failed: %s').format(err && err.message ? err.message : err);
 		});
+	}
+
+	function manualRefresh() {
+		return refresh(true);
+	}
+
+	if (typeof document !== 'undefined' && document.addEventListener) {
+		var onVisChange = function() {
+			if (!liveMount.isConnected) {
+				document.removeEventListener('visibilitychange', onVisChange);
+				return;
+			}
+			if (!document.hidden && !paused)
+				refresh(true);
+		};
+		document.addEventListener('visibilitychange', onVisChange);
 	}
 
 	var toggleBtn = E('button', {
@@ -503,7 +664,7 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 			paused = !paused;
 			toggleBtn.textContent = paused ? _('Resume refresh') : _('Pause refresh');
 			if (paused) poll.stop();
-			else { poll.start(); refresh(); }
+			else { poll.start(); refresh(true); }
 		}
 	}, [_('Pause refresh')]);
 
@@ -516,7 +677,7 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 				applyBtn.disabled = false;
 				if (!res || !res.ok)
 					ui.addNotification(null, E('p', {}, [_('Applying QoS rules returned error code: %s').format(String(res ? res.code : 'unknown'))]), 'warning');
-				return refresh();
+				return refresh(true);
 			}).catch(function(err) {
 				applyBtn.disabled = false;
 				ui.addNotification(null, E('p', {}, [_('Apply failed: %s').format(err.message || String(err))]), 'error');
@@ -524,10 +685,26 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 		}
 	}, [_('Apply Rules Now')]);
 
-	var extraBtns = (opts.extraControls || []).map(function(fn) { return fn(refresh); });
+	var extraBtns = (opts.extraControls || []).map(function(fn) { return fn(manualRefresh); });
 
-	poll.add(refresh, interval);
-	refresh();
+	if (!opts.skipInitialFetch) {
+		var snap = readSnapshot();
+		if (snap != null) {
+			try {
+				onData(snap, null);
+				prevState = snap;
+				updatedEl.textContent = _('Cached · refreshing…');
+			} catch (e) {}
+		}
+	}
+
+	poll.add(function() { return refresh(false); }, interval);
+	if (opts.skipInitialFetch) {
+		var t0 = new Date();
+		updatedEl.textContent = _('Updated at %s').format(t0.toTimeString().slice(0, 8));
+	} else {
+		refresh(true);
+	}
 
 	return E('div', { class: 'ahqos' }, [
 		E('div', { class: 'aq-header' }, [
@@ -544,7 +721,9 @@ function setupLivePage(title, subtitle, liveMount, onData, formNode, opts) {
 }
 
 return baseclass.extend({
+	CSS_VER: CSS_VER,
 	callStatus: callStatusRpc,
+	callStatusScoped: callStatusScopedRpc,
 	callConntrack: callConntrackRpc,
 	callRuleHitsDetail: callRuleHitsDetailRpc,
 	callReclassify: callReclassifyRpc,
@@ -561,11 +740,12 @@ return baseclass.extend({
 	callClearDosFlood: callClearDosFloodRpc,
 	callAppCatalog: callAppCatalogRpc,
 	fetchAppCatalog: fetchAppCatalog,
+	invalidateAppCatalogCache: invalidateAppCatalogCache,
 	callAppCatalogFull: callAppCatalogFullRpc,
-	callAppCatalogSaveApp: callAppCatalogSaveAppRpc,
-	callAppCatalogDeleteApp: callAppCatalogDeleteAppRpc,
-	callAppCatalogImport: callAppCatalogImportRpc,
-	callAppCatalogReset: callAppCatalogResetRpc,
+	callAppCatalogSaveApp: callAppCatalogSaveAppCached,
+	callAppCatalogDeleteApp: callAppCatalogDeleteAppCached,
+	callAppCatalogImport: callAppCatalogImportCached,
+	callAppCatalogReset: callAppCatalogResetCached,
 	callApplyCatalogRules: callApplyCatalogRulesRpc,
 	callAuditStatus: callAuditStatusRpc,
 	callAuditEvents: callAuditEventsRpc,

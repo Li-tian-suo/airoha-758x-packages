@@ -24,8 +24,8 @@ function fmtCompact(n) {
 }
 
 var Q_COLORS = [
-	'#be123c', '#b45309', '#64748b', '#475569',
-	'#2e63ff', '#0284c7', '#059669', '#4338ca'
+	'var(--aq-q0, #be123c)', 'var(--aq-q1, #b45309)', 'var(--aq-q2, #64748b)', 'var(--aq-q3, #475569)',
+	'var(--aq-q4, #2e63ff)', 'var(--aq-q5, #0284c7)', 'var(--aq-q6, #059669)', 'var(--aq-q7, #4338ca)'
 ];
 
 return view.extend({
@@ -415,7 +415,7 @@ return view.extend({
 			liveMount,
 			function(next) { renderLive(next); },
 			null,
-			{ hideApply: true }
+			{ hideApply: true, statusScope: 'te' }
 		);
 	}
 });

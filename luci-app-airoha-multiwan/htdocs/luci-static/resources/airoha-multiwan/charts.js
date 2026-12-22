@@ -5,14 +5,14 @@
 var SVG_NS = 'http://www.w3.org/2000/svg';
 
 var WAN_PALETTE = [
-	'#5e72e4',
-	'#2dce89',
-	'#fb6340',
-	'#11cdef',
-	'#8965e0',
-	'#f5365c',
-	'#f3a4b5',
-	'#2bffc6'
+	'var(--v-chart-1, #5e72e4)',
+	'var(--v-chart-2, #2dce89)',
+	'var(--v-chart-3, #fb6340)',
+	'var(--v-chart-4, #11cdef)',
+	'var(--v-chart-5, #8965e0)',
+	'var(--v-chart-6, #f5365c)',
+	'var(--v-ok, #2bffc6)',
+	'var(--v-warn, #f5b84a)'
 ];
 
 function svgEl(tag, attrs, children) {
@@ -63,9 +63,9 @@ function fmtTimeShort(ts) {
  */
 function renderTimeSeriesChart(history, wanList, metric, opts) {
 	var o = opts || {};
-	var W = 680, H = 220;
-	var padL = 56, padR = 16, padT = 16, padB = 28;
-	var plotW = W - padL - padR;
+	var W = 1000, H = 184;
+	var padT = 10, padB = 10;
+	var plotW = W;
 	var plotH = H - padT - padB;
 	var isRtt = (metric === 'rtt');
 	var samples = Array.isArray(history) ? history : [];
@@ -116,7 +116,7 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 	maxY = maxY * 1.15;
 
 	var n = samples.length;
-	var xAt = function(i) { return padL + (i / Math.max(1, n - 1)) * plotW; };
+	var xAt = function(i) { return (i / Math.max(1, n - 1)) * plotW; };
 	var yAt = function(v) {
 		var clamped = Math.max(0, Math.min(maxY, Number(v) || 0));
 		return padT + plotH - (clamped / maxY) * plotH;
@@ -141,48 +141,37 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 		preserveAspectRatio: 'none'
 	}, [ defs ]);
 
-	/* Horizontal gridlines + Y labels */
+	/* Horizontal gridlines (non-scaling) + crisp HTML Y labels */
+	var yAxisEl = E('div', { 'class': 'mw-chart-yaxis' });
 	var gridSteps = 4;
 	for (var gi = 0; gi <= gridSteps; gi++) {
 		var gv = (maxY * gi) / gridSteps;
 		var gy = yAt(gv);
 		svg.appendChild(svgEl('line', {
-			x1: padL, y1: gy.toFixed(1), x2: W - padR, y2: gy.toFixed(1),
-			'class': 'mw-svg-grid'
+			x1: 0, y1: gy.toFixed(1), x2: W, y2: gy.toFixed(1),
+			'class': 'mw-svg-grid',
+			'vector-effect': 'non-scaling-stroke'
 		}));
 		var lbl = isRtt ? (gv.toFixed(0) + ' ms') : fmtRateShort(gv);
-		svg.appendChild(svgEl('text', {
-			x: padL - 6, y: (gy + 4).toFixed(1),
-			'text-anchor': 'end',
-			'class': 'mw-svg-axis'
+		yAxisEl.appendChild(E('span', {
+			'class': 'mw-chart-y-lbl',
+			style: 'top:' + ((gy / H) * 100).toFixed(2) + '%'
 		}, lbl));
 	}
 
-	/* X-axis timestamps (start, mid, end) */
-	var xIdxs = [0, Math.floor((n - 1) / 2), n - 1];
-	xIdxs.forEach(function(xi, pos) {
-		var anchor = pos === 0 ? 'start' : (pos === 2 ? 'end' : 'middle');
-		svg.appendChild(svgEl('text', {
-			x: xAt(xi).toFixed(1),
-			y: H - 6,
-			'text-anchor': anchor,
-			'class': 'mw-svg-axis'
-		}, fmtTimeShort(samples[xi].ts)));
-	});
-
-	/* Optional overflow threshold horizontal line */
+	/* Optional overflow threshold horizontal line + crisp HTML label */
+	var threshLabelEl = null;
 	if (o.thresholdBps && !isRtt) {
 		var ty = yAt(o.thresholdBps);
 		svg.appendChild(svgEl('line', {
-			x1: padL, y1: ty.toFixed(1), x2: W - padR, y2: ty.toFixed(1),
-			stroke: 'var(--mw-danger)', 'stroke-width': '1.2', 'stroke-dasharray': '5,4'
+			x1: 0, y1: ty.toFixed(1), x2: W, y2: ty.toFixed(1),
+			stroke: 'var(--mw-danger)', 'stroke-width': '1.2', 'stroke-dasharray': '5,4',
+			'vector-effect': 'non-scaling-stroke'
 		}));
-		svg.appendChild(svgEl('text', {
-			x: W - padR - 4, y: (ty - 4).toFixed(1),
-			'text-anchor': 'end',
-			fill: 'var(--mw-danger)',
-			'font-size': '10'
-		}, _('Overflow Threshold')));
+		threshLabelEl = E('span', {
+			'class': 'mw-chart-thresh-lbl',
+			style: 'top:' + ((ty / H) * 100).toFixed(2) + '%'
+		}, _('Overflow Threshold'));
 	}
 
 	/* Per-WAN area + polyline */
@@ -225,7 +214,8 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 				stroke: col,
 				'stroke-width': '2',
 				'stroke-linejoin': 'round',
-				'stroke-linecap': 'round'
+				'stroke-linecap': 'round',
+				'vector-effect': 'non-scaling-stroke'
 			}));
 		});
 	});
@@ -241,7 +231,8 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 			stroke: 'var(--mw-text)',
 			'stroke-opacity': '0.55',
 			'stroke-width': '1.4',
-			'stroke-dasharray': '4,3'
+			'stroke-dasharray': '4,3',
+			'vector-effect': 'non-scaling-stroke'
 		}));
 	}
 
@@ -249,6 +240,7 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 	var crossLine = svgEl('line', {
 		x1: 0, y1: padT, x2: 0, y2: padT + plotH,
 		stroke: 'var(--mw-muted)', 'stroke-width': '1', 'stroke-dasharray': '3,3',
+		'vector-effect': 'non-scaling-stroke',
 		style: 'display:none'
 	});
 	svg.appendChild(crossLine);
@@ -256,15 +248,14 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 	var tooltip = E('div', { 'class': 'mw-chart-tooltip', 'style': 'display:none' });
 
 	var overlay = svgEl('rect', {
-		x: padL, y: padT, width: plotW, height: plotH,
+		x: 0, y: padT, width: plotW, height: plotH,
 		fill: 'transparent', style: 'cursor:crosshair'
 	});
 	overlay.addEventListener('mousemove', function(ev) {
 		var rect = svg.getBoundingClientRect();
 		if (!rect.width)
 			return;
-		var relX = ((ev.clientX - rect.left) / rect.width) * W;
-		var frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+		var frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
 		var idx = Math.round(frac * (n - 1));
 		var s = samples[idx];
 		var cx = xAt(idx);
@@ -292,7 +283,7 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 		tooltip.innerHTML = '';
 		rows.forEach(function(r) { tooltip.appendChild(r); });
 		tooltip.style.display = '';
-		var leftPct = Math.max(8, Math.min(72, (cx / W) * 100));
+		var leftPct = Math.max(4, Math.min(72, (cx / W) * 100));
 		tooltip.style.left = leftPct + '%';
 	});
 	overlay.addEventListener('mouseleave', function() {
@@ -300,6 +291,18 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 		tooltip.style.display = 'none';
 	});
 	svg.appendChild(overlay);
+
+	/* Crisp HTML X-axis timestamps (start, mid, end) */
+	var xIdxs = [0, Math.floor((n - 1) / 2), n - 1];
+	var xAxisEl = E('div', { 'class': 'mw-chart-xaxis' }, xIdxs.map(function(xi) {
+		return E('span', {}, fmtTimeShort(samples[xi].ts));
+	}));
+
+	var plotBox = E('div', { 'class': 'mw-chart-plot' }, [
+		svg,
+		threshLabelEl,
+		tooltip
+	].filter(Boolean));
 
 	/* Legend */
 	var legendItems = wanList.map(function(w, wi) {
@@ -315,8 +318,12 @@ function renderTimeSeriesChart(history, wanList, metric, opts) {
 		]));
 	}
 
-	wrap.appendChild(svg);
-	wrap.appendChild(tooltip);
+	wrap.appendChild(E('div', { 'class': 'mw-chart-grid' }, [
+		yAxisEl,
+		plotBox,
+		E('div', {}),
+		xAxisEl
+	]));
 	wrap.appendChild(E('div', { 'class': 'mw-chart-legend' }, legendItems));
 	return wrap;
 }
@@ -654,7 +661,7 @@ function renderFlowPipeline(model, vpState) {
 function renderTcnConvGraph(model, vpState) {
 	var st = vpState || {};
 	var SEQ_LEN = 16;
-	var CH_COLORS = ['#5e72e4', '#11cdef', '#fb6340', '#8965e0', '#f5365c'];
+	var CH_COLORS = ['var(--v-chart-2, #5e72e4)', 'var(--v-chart-4, #11cdef)', 'var(--v-chart-3, #fb6340)', 'var(--v-chart-5, #8965e0)', 'var(--v-chart-6, #f5365c)'];
 	var CH_NAMES = ['RX', 'TX', 'ΔR', 'JT', 'LS'];
 
 	function timeTag(t) {
@@ -1092,7 +1099,7 @@ function renderTcnConvGraph(model, vpState) {
 			drawRail(24, 50, 'var(--mw-good)', 'GLOBAL POOL', 'Avg(8) ⊕ Max(8)', '→ 16-d readout');
 			drawRail(120, 52, 'var(--mw-accent)', 'CONV1D L2 · d=2', 'k=3 · 8→8 + ReLU', '200 params (w2+b2)');
 			drawRail(218, 52, 'var(--mw-info)', 'CONV1D L1 · d=1', 'k=3 · 5→8 + ReLU', '128 params (w1+b1)');
-			drawRail(316, 62, '#8965e0', 'INPUT X[16×5]', '32s window (2s/step)', null);
+			drawRail(316, 62, 'var(--v-chart-5, #8965e0)', 'INPUT X[16×5]', '32s window (2s/step)', null);
 			/* 5-channel mini legend inside Input rail */
 			for (var ci = 0; ci < 5; ci++) {
 				var lx = 22 + ci * 25;

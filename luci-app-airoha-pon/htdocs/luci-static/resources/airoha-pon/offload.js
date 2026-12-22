@@ -94,15 +94,18 @@ function toNum(v, fallback) {
 function ensureStyle() {
 	if (typeof document === 'undefined')
 		return;
-	if (!document.querySelector('link[data-airoha-pon="offload"]')) {
-		var href = (typeof L !== 'undefined' && L.resource)
-			? L.resource('airoha-pon/offload.css')
-			: '/luci-static/resources/airoha-pon/offload.css';
+	var href = ((typeof L !== 'undefined' && L.resource)
+		? L.resource('airoha-pon/offload.css')
+		: '/luci-static/resources/airoha-pon/offload.css') + '?v=20261222c';
+	var existing = document.querySelector('link[data-airoha-pon="offload"]');
+	if (!existing) {
 		var link = document.createElement('link');
 		link.rel = 'stylesheet';
 		link.href = href;
 		link.setAttribute('data-airoha-pon', 'offload');
 		document.head.appendChild(link);
+	} else if (existing.getAttribute('href') !== href) {
+		existing.setAttribute('href', href);
 	}
 }
 
@@ -483,17 +486,40 @@ function verticalConduit(dirCls, colorCls, speedCls) {
 function cpuBridgeSvg(cpuCls, ms) {
 	var svg = svgEl('svg', {
 		'class': 'ah-off-cpu-svg ' + cpuCls,
-		viewBox: '0 0 600 44',
+		viewBox: '0 0 1000 64',
 		preserveAspectRatio: 'none',
 		'aria-hidden': 'true'
 	});
 	var style = phaseStyle(ms);
-	['M 92 44 C 92 16, 132 12, 178 12', 'M 422 12 C 468 12, 508 16, 508 44'].forEach(function (d) {
+	[
+		'M 220 64 L 220 26 C 220 10, 234 4, 254 4 L 340 4',
+		'M 660 4 L 746 4 C 766 4, 780 10, 780 26 L 780 60'
+	].forEach(function (d) {
 		svg.appendChild(svgEl('path', { d: d, 'class': 'ah-off-cpu-rail' }));
 		if (ms)
 			svg.appendChild(svgEl('path', { d: d, 'class': 'ah-off-cpu-flow', style: style }));
 	});
 	return svg;
+}
+
+function computeClusterLoadPct(npuDetail) {
+	if (!npuDetail || !npuDetail.ok)
+		return null;
+	if (npuDetail.avg_util_pct != null && isFinite(Number(npuDetail.avg_util_pct)))
+		return Math.max(0, Math.min(100, Number(npuDetail.avg_util_pct)));
+	var harts = Array.isArray(npuDetail.harts) ? npuDetail.harts : [];
+	var onlineHarts = harts.filter(function (h) { return h && h.online; });
+	if (onlineHarts.length > 0) {
+		var sum = onlineHarts.reduce(function (acc, h) {
+			return acc + Math.max(0, Math.min(100, toNum(h.util_pct, 0)));
+		}, 0);
+		return Math.max(0, Math.min(100, sum / onlineHarts.length));
+	}
+	var raw = toNum(npuDetail.total_util_pct, 0);
+	var online = toNum(npuDetail.online, 0);
+	if (raw > 100 && online > 1)
+		raw = raw / online;
+	return Math.max(0, Math.min(100, raw));
 }
 
 function classifyHartRole(h) {
@@ -580,7 +606,10 @@ function buildNpuPanel(npuDetail, hartCount, npuSummary, controlMode) {
 	var total = hasDetail ? toNum(npuDetail.total, harts.length || hartCount) : (npuSummary ? toNum(npuSummary.total, hartCount) : hartCount);
 	var wifiProfile = hasDetail ? toNum(npuDetail.wifi_profile, 0) : 0;
 	var mbTimeouts = hasDetail ? toNum(npuDetail.mailbox_timeouts, 0) : 0;
-	var totalUtil = hasDetail ? toNum(npuDetail.total_util_pct, 0) : null;
+	var totalUtil = computeClusterLoadPct(npuDetail);
+	var sumUtil = harts.reduce(function (acc, h) {
+		return acc + (h && h.online ? Math.max(0, Math.min(100, toNum(h.util_pct, 0))) : 0);
+	}, 0);
 
 	var groups = { dpi_dba: [], sqm: [], tunnel_m2u: [], wfo: [] };
 	var otherHarts = [];
@@ -608,7 +637,12 @@ function buildNpuPanel(npuDetail, hartCount, npuSummary, controlMode) {
 
 	var badges = [];
 	if (totalUtil != null)
-		badges.push(E('span', { 'class': 'ah-off-mod-tag' }, [_('Load %s%%').format(totalUtil.toFixed(1))]));
+		badges.push(E('span', {
+			'class': 'ah-off-mod-tag',
+			title: online > 0
+				? _('Cluster avg %s%% (%d online harts · sum %s%% / %d%%)').format(totalUtil.toFixed(1), online, sumUtil.toFixed(1), online * 100)
+				: null
+		}, [_('Load %s%%').format(totalUtil.toFixed(1))]));
 	if (otherHarts.length) {
 		var ctrlNames = otherHarts.map(function (h) {
 			var r = formatHartRoleLabel(h);
@@ -936,19 +970,25 @@ function buildDiagram(ctx) {
 			E('div', { 'class': 'ah-off-board' }, [
 				E('div', { 'class': 'ah-off-top-row' }, [
 					cpuBridgeSvg(cpuCls, cpuMs),
+					E('span', { 'class': 'ah-off-cpu-anchor is-rx ' + cpuCls, 'aria-hidden': 'true' }),
+					E('span', { 'class': 'ah-off-cpu-tip is-up ' + cpuCls, 'aria-hidden': 'true' }),
+					E('span', { 'class': 'ah-off-cpu-tip is-down ' + cpuCls, 'aria-hidden': 'true' }),
 					E('div', { 'class': 'ah-off-cpu-pill ' + (hwReady ? '' : 'is-active') }, [
 						E('span', { 'class': 'ah-off-cpu-name' }, [_('CPU · Cortex-A53 ×4 · Netfilter / Control Plane')]),
 						E('span', { 'class': 'ah-off-cpu-desc' }, [cpuSub])
 					]),
 					E('div', { 'class': 'ah-off-top-links' }, [
-						E('span', { 'class': 'ah-off-top-tag' }, [hwReady ? _('CDM1/CDM2 Slow-path RX') : _('CPU RX')]),
+						E('span', { 'class': 'ah-off-top-tag' }, ['↑ ' + (hwReady ? _('CDM1/CDM2 Slow-path RX') : _('CPU RX'))]),
 						E('div', { 'class': 'ah-off-bind ' + (hwReady ? 'is-active' : 'is-muted') }, [
-							E('span', { 'class': 'ah-off-bind-line' }, [
-								hwReady ? E('span', { 'class': 'ah-off-bind-dot', style: bindStyle }) : null
+							E('span', { 'class': 'ah-off-bind-wrap' }, [
+								E('span', { 'class': 'ah-off-bind-line' }, [
+									hwReady ? E('span', { 'class': 'ah-off-bind-dot', style: bindStyle }) : null
+								]),
+								E('span', { 'class': 'ah-off-bind-arrow' })
 							]),
 							E('span', { 'class': 'ah-off-bind-txt' }, [hwReady ? _('CPU Direct-Program PPE1/2 + QDMA ACNT') : _('HW Offload Off')])
 						]),
-						E('span', { 'class': 'ah-off-top-tag' }, [hwReady ? _('CDM1/CDM2 Slow-path TX') : _('CPU TX')])
+						E('span', { 'class': 'ah-off-top-tag' }, ['↓ ' + (hwReady ? _('CDM1/CDM2 Slow-path TX') : _('CPU TX'))])
 					])
 				]),
 				E('div', { 'class': 'ah-off-arch' }, [
@@ -1119,9 +1159,10 @@ function buildFacts(ctx) {
 			if (h.online && r && roleSet.indexOf(r) === -1)
 				roleSet.push(r);
 		});
+		var clusterPct = computeClusterLoadPct(npuDetail);
 		var npuParts = [
 			_('%d/%d Online').format(toNum(npuDetail.online, 0), toNum(npuDetail.total, 0)),
-			_('Cluster Load %s%%').format(toNum(npuDetail.total_util_pct, 0).toFixed(1))
+			_('Cluster Load %s%%').format((clusterPct != null ? clusterPct : 0).toFixed(1))
 		];
 		if (roleSet.length)
 			npuParts.push(_('Roles: %s').format(roleSet.join(', ')));

@@ -257,6 +257,7 @@ return view.extend({
 				function(data) { renderLive(data); refreshNpuBadge(); },
 				formNode,
 				{
+					statusScope: 'ports',
 					extraControls: [
 						function() { return npuBadgeMount; }
 					]

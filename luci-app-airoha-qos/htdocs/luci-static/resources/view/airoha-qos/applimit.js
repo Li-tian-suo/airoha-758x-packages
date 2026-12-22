@@ -252,9 +252,22 @@ return view.extend({
 		var categories = catalog.categories || [];
 		var apps = catalog.apps || [];
 		var catById = {};
+		var catLabelById = {};
 		var appById = {};
-		categories.forEach(function(c) { catById[c.id] = c; });
-		apps.forEach(function(a) { appById[a.id] = a; });
+		categories.forEach(function(c) {
+			catById[c.id] = c;
+			catLabelById[c.id] = c.name ? _(c.name) : c.id;
+		});
+		for (var ai = 0; ai < apps.length; ai++) {
+			var aa = apps[ai];
+			appById[aa.id] = aa;
+			if (aa._search == null) {
+				var disp = aa.name ? _(aa.name) : aa.id;
+				var cname = catLabelById[aa.cat] || aa.cat || '';
+				aa._dispName = disp;
+				aa._search = (String(aa.name || '') + ' ' + disp + ' ' + String(aa.id || '') + ' ' + cname + ' ' + String(aa.cat || '')).toLowerCase();
+			}
+		}
 
 		var state = {
 			data: initData,
@@ -411,15 +424,13 @@ return view.extend({
 
 						/* Filter catalog apps (checked apps pinned to top so selections stay visible) */
 						var q = (draft.appQuery || '').trim().toLowerCase();
-						var filtered = apps.filter(function(a) {
-							if (draft.appCat && a.cat !== draft.appCat) return false;
-							if (!q) return true;
-							var cname = (catById[a.cat] && catById[a.cat].name) ? _(catById[a.cat].name) : (a.cat || '');
-							return String(a.name || '').toLowerCase().indexOf(q) >= 0 ||
-								String(_(a.name || '')).toLowerCase().indexOf(q) >= 0 ||
-								String(a.id || '').toLowerCase().indexOf(q) >= 0 ||
-								String(cname).toLowerCase().indexOf(q) >= 0;
-						});
+						var filtered = [];
+						for (var fi = 0; fi < apps.length; fi++) {
+							var fa = apps[fi];
+							if (draft.appCat && fa.cat !== draft.appCat) continue;
+							if (q && fa._search.indexOf(q) < 0) continue;
+							filtered.push(fa);
+						}
 						if (draft.app_ids.length) {
 							filtered.sort(function(a, b) {
 								var sa = selSet[a.id] ? 0 : 1;
@@ -430,7 +441,7 @@ return view.extend({
 
 						var rows = filtered.slice(0, 80).map(function(a) {
 							var checked = !!selSet[a.id];
-							var cname = (catById[a.cat] && catById[a.cat].name) ? _(catById[a.cat].name) : a.cat;
+							var cname = catLabelById[a.cat] || a.cat;
 							var cb = E('input', {
 								type: 'checkbox',
 								checked: checked ? 'checked' : null,
@@ -442,7 +453,7 @@ return view.extend({
 								click: function() { toggleAppId(a.id); }
 							}, [
 								cb,
-								E('span', { class: 'aq-applim-pick-name' }, [a.name ? _(a.name) : a.id]),
+								E('span', { class: 'aq-applim-pick-name' }, [a._dispName || a.id]),
 								E('span', { class: 'aq-applim-pick-meta' }, [
 									_('%s · %d domains / %d ports').format(cname, a.d_cnt || 0, (a.t_cnt || 0) + (a.u_cnt || 0))
 								])
@@ -463,13 +474,22 @@ return view.extend({
 						]);
 					})));
 
+					var searchTimer = null;
 					var searchInp = E('input', {
 						type: 'search',
 						value: draft.appQuery,
 						placeholder: _('Search apps, e.g., 爱奇艺 / 优酷 / 腾讯视频 / 抖音 / 百度网盘…'),
 						compositionstart: function() { composing = true; },
 						compositionend: function(ev) { composing = false; draft.appQuery = ev.target.value; refreshChipsAndList(); },
-						input: function(ev) { if (composing) return; draft.appQuery = ev.target.value; refreshChipsAndList(); }
+						input: function(ev) {
+							if (composing) return;
+							draft.appQuery = ev.target.value;
+							if (searchTimer) window.clearTimeout(searchTimer);
+							searchTimer = window.setTimeout(function() {
+								searchTimer = null;
+								refreshChipsAndList();
+							}, 110);
+						}
 					});
 
 					var extraDomInp = E('textarea', {
@@ -1154,6 +1174,7 @@ return view.extend({
 			null,
 			{
 				interval: 4,
+				skipInitialFetch: true,
 				fetcher: function() { return callApplimitStatus(); },
 				extraControls: [
 					function(refresh) {
@@ -1168,7 +1189,7 @@ return view.extend({
 		);
 		/* Ensure latest common.css cache-buster even if browser held an older common.js */
 		var cssLink = document.getElementById('airoha-qos-css');
-		var wantHref = L.resource('airoha-qos/common.css') + '?v=20261220d';
+		var wantHref = L.resource('airoha-qos/common.css') + '?v=' + (qos.CSS_VER || '20261222b');
 		if (cssLink && cssLink.getAttribute('href') !== wantHref)
 			cssLink.setAttribute('href', wantHref);
 		return pageEl;

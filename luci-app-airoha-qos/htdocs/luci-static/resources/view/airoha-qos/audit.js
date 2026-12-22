@@ -27,8 +27,8 @@ var callAuditSetDeviceName = (qos && typeof qos.callAuditSetDeviceName === 'func
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
 var VIZ_COLORS = [
-	'#2e63ff', '#059669', '#475569', '#b45309',
-	'#4338ca', '#be123c', '#0284c7', '#64748b'
+	'var(--v-chart-1, #059669)', 'var(--v-chart-2, #2e63ff)', 'var(--v-chart-3, #d97706)', 'var(--v-chart-4, #0891b2)',
+	'var(--v-chart-5, #7c3aed)', 'var(--v-chart-6, #be123c)', 'var(--v-text-2, #475569)', 'var(--v-text-3, #64748b)'
 ];
 
 function svgEl(tag, attrs, children) {
@@ -224,7 +224,7 @@ return view.extend({
 
 	render: function(loaded) {
 		/* Ensure latest common.css cache-buster even if browser held an older common.js */
-		var wantHref = L.resource('airoha-qos/common.css') + '?v=20261220d';
+		var wantHref = L.resource('airoha-qos/common.css') + '?v=' + (qos.CSS_VER || '20261222b');
 		var cssLink = document.head && document.head.querySelector('link[href*="airoha-qos/common.css"]');
 		if (cssLink && cssLink.getAttribute('href') !== wantHref)
 			cssLink.setAttribute('href', wantHref);
@@ -460,7 +460,10 @@ return view.extend({
 			}
 		}
 
+		var eventsReqSeq = 0;
+
 		function fetchEvents() {
+			var reqSeq = ++eventsReqSeq;
 			state.eventsLoading = true;
 			var lim = state.tab === 'visual' ? 12 : state.pageLimit;
 			var off = state.tab === 'visual' ? 0 : state.pageOffset;
@@ -475,6 +478,8 @@ return view.extend({
 				Number(state.filterTsFrom || 0),
 				Number(state.filterTsTo || 0)
 			).then(function(res) {
+				if (reqSeq !== eventsReqSeq)
+					return;
 				state.eventsLoading = false;
 				if (res && res.ok) {
 					state.events = res.items || [];
@@ -490,6 +495,8 @@ return view.extend({
 				if (state.tab === 'logs' || state.tab === 'visual')
 					renderTabBody();
 			}).catch(function() {
+				if (reqSeq !== eventsReqSeq)
+					return;
 				state.eventsLoading = false;
 				if (state.tab === 'logs' || state.tab === 'visual')
 					renderTabBody();
@@ -825,14 +832,16 @@ return view.extend({
 			});
 			var maxY = Math.max(100000, peakDl, peakUl) * 1.15;
 
+			var colDl = 'var(--v-chart-1, #059669)';
+			var colUl = 'var(--v-chart-2, #2e63ff)';
 			var defs = svgEl('defs', {}, [
 				svgEl('linearGradient', { id: 'aqGradDl', x1: '0', y1: '0', x2: '0', y2: '1' }, [
-					svgEl('stop', { offset: '0%', 'stop-color': '#059669', 'stop-opacity': '0.15' }),
-					svgEl('stop', { offset: '100%', 'stop-color': '#059669', 'stop-opacity': '0.01' })
+					svgEl('stop', { offset: '0%', 'stop-color': colDl, 'stop-opacity': '0.18' }),
+					svgEl('stop', { offset: '100%', 'stop-color': colDl, 'stop-opacity': '0.01' })
 				]),
 				svgEl('linearGradient', { id: 'aqGradUl', x1: '0', y1: '0', x2: '0', y2: '1' }, [
-					svgEl('stop', { offset: '0%', 'stop-color': '#2e63ff', 'stop-opacity': '0.14' }),
-					svgEl('stop', { offset: '100%', 'stop-color': '#2e63ff', 'stop-opacity': '0.01' })
+					svgEl('stop', { offset: '0%', 'stop-color': colUl, 'stop-opacity': '0.16' }),
+					svgEl('stop', { offset: '100%', 'stop-color': colUl, 'stop-opacity': '0.01' })
 				])
 			]);
 
@@ -854,8 +863,8 @@ return view.extend({
 				x1: 0, y1: padT, x2: 0, y2: padT + plotH,
 				stroke: 'var(--aq-accent)', 'stroke-width': '1', 'stroke-dasharray': '3 2', visibility: 'hidden'
 			});
-			var dotDl = svgEl('circle', { r: '4', fill: '#059669', stroke: '#ffffff', 'stroke-width': '1.5', visibility: 'hidden' });
-			var dotUl = svgEl('circle', { r: '4', fill: '#2e63ff', stroke: '#ffffff', 'stroke-width': '1.5', visibility: 'hidden' });
+			var dotDl = svgEl('circle', { r: '4', fill: colDl, stroke: 'var(--aq-surface)', 'stroke-width': '1.5', visibility: 'hidden' });
+			var dotUl = svgEl('circle', { r: '4', fill: colUl, stroke: 'var(--aq-surface)', 'stroke-width': '1.5', visibility: 'hidden' });
 
 			if (hist.length >= 2) {
 				var ptsDl = [], ptsUl = [];
@@ -883,8 +892,8 @@ return view.extend({
 				};
 				nodes.push(svgEl('path', { d: areaD(ptsDl), fill: 'url(#aqGradDl)' }));
 				nodes.push(svgEl('path', { d: areaD(ptsUl), fill: 'url(#aqGradUl)' }));
-				nodes.push(svgEl('path', { d: lineD(ptsDl), fill: 'none', stroke: '#059669', 'stroke-width': '2', 'stroke-linejoin': 'round' }));
-				nodes.push(svgEl('path', { d: lineD(ptsUl), fill: 'none', stroke: '#2e63ff', 'stroke-width': '2', 'stroke-linejoin': 'round' }));
+				nodes.push(svgEl('path', { d: lineD(ptsDl), fill: 'none', stroke: colDl, 'stroke-width': '2', 'stroke-linejoin': 'round' }));
+				nodes.push(svgEl('path', { d: lineD(ptsUl), fill: 'none', stroke: colUl, 'stroke-width': '2', 'stroke-linejoin': 'round' }));
 
 				/* X-axis start/mid/end timestamps */
 				[0, Math.floor((n - 1) / 2), n - 1].forEach(function(ti) {
@@ -989,11 +998,11 @@ return view.extend({
 					E('div', { class: 'aq-viz-inner aq-viz-spark-body' }, [
 						E('div', { class: 'aq-viz-spark-meta' }, [
 							E('span', { style: 'display:inline-flex;align-items:center;gap:5px' }, [
-								E('span', { class: 'aq-viz-dot', style: 'background:#059669' }),
+								E('span', { class: 'aq-viz-dot', style: 'background:' + colDl }),
 								E('strong', {}, [_('Download: %s').format(qos.formatBps(state.totalDlBps))])
 							]),
 							E('span', { style: 'display:inline-flex;align-items:center;gap:5px' }, [
-								E('span', { class: 'aq-viz-dot', style: 'background:#2e63ff' }),
+								E('span', { class: 'aq-viz-dot', style: 'background:' + colUl }),
 								E('strong', {}, [_('Upload: %s').format(qos.formatBps(state.totalUlBps))])
 							]),
 							E('span', { class: 'aq-note', style: 'margin:0 0 0 auto' }, [_('Hover curve for exact sample')])
@@ -1442,8 +1451,8 @@ return view.extend({
 						}
 					}, [
 						svgEl('rect', { x: bx.toFixed(1), y: padT, width: barW.toFixed(1), height: plotH, fill: isSel ? 'var(--aq-accent-soft)' : 'transparent', rx: '2' }),
-						genH > 0 ? svgEl('rect', { x: bx.toFixed(1), y: (padT + plotH - totH).toFixed(1), width: barW.toFixed(1), height: genH.toFixed(1), rx: '2', fill: '#2e63ff', opacity: isSel ? '1' : '0.72' }) : null,
-						appH > 0 ? svgEl('rect', { x: bx.toFixed(1), y: (padT + plotH - appH).toFixed(1), width: barW.toFixed(1), height: appH.toFixed(1), rx: '2', fill: '#059669' }) : null
+						genH > 0 ? svgEl('rect', { x: bx.toFixed(1), y: (padT + plotH - totH).toFixed(1), width: barW.toFixed(1), height: genH.toFixed(1), rx: '2', fill: 'var(--v-chart-2, #2e63ff)', opacity: isSel ? '1' : '0.72' }) : null,
+						appH > 0 ? svgEl('rect', { x: bx.toFixed(1), y: (padT + plotH - appH).toFixed(1), width: barW.toFixed(1), height: appH.toFixed(1), rx: '2', fill: 'var(--v-chart-1, #059669)' }) : null
 					]);
 					hNodes.push(gBar);
 				});
@@ -1468,11 +1477,11 @@ return view.extend({
 
 			/* 4b. Protocol / Engine Segmented Bar */
 			var protoDefs = [
-				{ k: 'tls_sni', label: _('TLS SNI'), cnt: Number(srcs.tls_sni || 0), color: '#059669' },
-				{ k: 'quic_sni', label: _('QUIC SNI'), cnt: Number(srcs.quic_sni || 0), color: '#11cdef' },
-				{ k: 'audit_sni', label: _('Audit SNI'), cnt: Number(srcs.audit_sni || 0), color: '#2e63ff' },
-				{ k: 'http_host', label: _('HTTP Host'), cnt: Number(srcs.http_host || 0), color: '#fb6340' },
-				{ k: 'audit_dns', label: _('DNS Query'), cnt: Number(srcs.audit_dns || 0), color: '#8965e0' }
+				{ k: 'tls_sni', label: _('TLS SNI'), cnt: Number(srcs.tls_sni || 0), color: 'var(--v-chart-1, #059669)' },
+				{ k: 'quic_sni', label: _('QUIC SNI'), cnt: Number(srcs.quic_sni || 0), color: 'var(--v-chart-4, #11cdef)' },
+				{ k: 'audit_sni', label: _('Audit SNI'), cnt: Number(srcs.audit_sni || 0), color: 'var(--v-chart-2, #2e63ff)' },
+				{ k: 'http_host', label: _('HTTP Host'), cnt: Number(srcs.http_host || 0), color: 'var(--v-chart-3, #fb6340)' },
+				{ k: 'audit_dns', label: _('DNS Query'), cnt: Number(srcs.audit_dns || 0), color: 'var(--v-chart-5, #8965e0)' }
 			].filter(function(p) { return p.cnt > 0; });
 			var protoSum = 0;
 			protoDefs.forEach(function(p) { protoSum += p.cnt; });
@@ -1534,11 +1543,11 @@ return view.extend({
 		}
 
 		function engineColor(src) {
-			if (src === 'tls_sni' || src === 'oaf_bytes') return '#2e63ff';
-			if (src === 'quic_sni') return '#11cdef';
-			if (src === 'http_host') return '#059669';
-			if (src === 'audit_sni' || src === 'audit_dns') return '#8965e0';
-			return '#fb6340';
+			if (src === 'tls_sni' || src === 'oaf_bytes') return 'var(--v-chart-2, #2e63ff)';
+			if (src === 'quic_sni') return 'var(--v-chart-4, #11cdef)';
+			if (src === 'http_host') return 'var(--v-chart-1, #059669)';
+			if (src === 'audit_sni' || src === 'audit_dns') return 'var(--v-chart-5, #8965e0)';
+			return 'var(--v-chart-3, #fb6340)';
 		}
 
 		function formatDurationCompact(sec) {
@@ -1566,11 +1575,11 @@ return view.extend({
 			}
 
 			var series = [
-				{ k: 'matched', color: '#2e63ff', label: _('TLS App') },
-				{ k: 'quic', color: '#11cdef', label: _('QUIC') },
-				{ k: 'http', color: '#059669', label: _('HTTP') },
-				{ k: 'sni_dns', color: '#8965e0', label: _('SNI / DNS') },
-				{ k: 'bt_bulk', color: '#fb6340', label: _('BT / Bulk') }
+				{ k: 'matched', color: 'var(--v-chart-2, #2e63ff)', label: _('TLS App') },
+				{ k: 'quic', color: 'var(--v-chart-4, #11cdef)', label: _('QUIC') },
+				{ k: 'http', color: 'var(--v-chart-1, #059669)', label: _('HTTP') },
+				{ k: 'sni_dns', color: 'var(--v-chart-5, #8965e0)', label: _('SNI / DNS') },
+				{ k: 'bt_bulk', color: 'var(--v-chart-3, #fb6340)', label: _('BT / Bulk') }
 			];
 
 			var maxTot = 1;
@@ -3031,7 +3040,7 @@ return view.extend({
 			renderFilterBar();
 			if (state.tab === 'visual' || state.tab === 'ranking' || state.tab === 'devices')
 				renderTabBody();
-			if (state.tab === 'visual' && hasActiveFilters())
+			if (state.tab === 'visual' && hasActiveFilters() && !state.eventsLoading)
 				fetchEvents();
 			if (!state.cfgDirty)
 				renderConfigCard();
@@ -3052,6 +3061,7 @@ return view.extend({
 			null,
 			{
 				interval: 4,
+				skipInitialFetch: true,
 				fetcher: callAuditStatus,
 				hideApply: true,
 				eyebrow: _('Airoha AN7581 DPI Audit · kmod-airoha-dpi Group Stats + QUIC/TLS First-Packet DPI'),

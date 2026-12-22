@@ -342,14 +342,14 @@ return view.extend({
 					E('div', { 'class': 'ah-field-label', style: 'margin-bottom:4px' }, [_('Captured Kernel Ring Context (%d lines)').format(item.kmsg.length)]),
 					E('pre', {
 						'class': 'ah-mono',
-						style: 'margin:0;padding:10px;font-size:11.5px;line-height:1.45;overflow-x:auto;max-height:240px;background:#0b1120;color:#e2e8f0;border-radius:8px;border:1px solid var(--ah-border,#334155)'
+						style: 'margin:0;padding:10px;font-size:11.5px;line-height:1.45;overflow-x:auto;max-height:240px;background:var(--ah-elevated,#0b1120);color:var(--ah-text,#e2e8f0);border-radius:8px;border:1px solid var(--ah-line-strong,#334155)'
 					}, [item.kmsg.join('\n')])
 				]));
 			}
 
 			dom.content(faultDetailHost, [
 				E('div', {
-					style: 'margin-top:10px;padding:12px;border-radius:10px;border:1px solid var(--ah-border,#334155);background:var(--ah-elevated,rgba(148,163,184,0.08))'
+					style: 'margin-top:10px;padding:12px;border-radius:10px;border:1px solid var(--ah-line-strong,#334155);background:var(--ah-elevated,rgba(148,163,184,0.08))'
 				}, kids)
 			]);
 		}
@@ -539,7 +539,7 @@ return view.extend({
 		var serdesEyeCanvas = E('canvas', {
 			width: 724,
 			height: 444,
-			style: 'width:100%;max-width:724px;height:auto;border-radius:10px;border:1px solid var(--ah-border,#334155);background:#0b1120;display:block'
+			style: 'width:100%;max-width:724px;height:auto;border-radius:10px;border:1px solid var(--ah-line-strong,#334155);background:#0b1120;display:block'
 		});
 		var serdesEyeMeta = E('div', { 'class': 'ah-stack', style: 'gap:6px;margin-top:8px' });
 		serdesEyeHost.appendChild(serdesEyeCanvas);
@@ -587,7 +587,7 @@ return view.extend({
 				var eoTitle = er.mode === 'optimize'
 					? _('RX LEQ Peaking Auto-Optimize Result (%s · lane%d)').format(er.pcs, er.lane)
 					: _('EO Scan Result (%s · lane%d)').format(er.pcs, er.lane);
-				kids.push(E('div', { style: 'padding:10px 12px;border-radius:10px;border:1px solid var(--ah-border,#e2e8f0);background:var(--ah-elevated,rgba(148,163,184,0.08))' }, [
+				kids.push(E('div', { style: 'padding:10px 12px;border-radius:10px;border:1px solid var(--ah-line-strong,#e2e8f0);background:var(--ah-elevated,rgba(148,163,184,0.08))' }, [
 					E('div', { 'class': 'ah-between', style: 'margin-bottom:8px;flex-wrap:wrap;gap:6px' }, [
 						E('strong', { style: 'font-size:13px' }, [eoTitle]),
 						ahui.pill(eo.eo_done ? _('EO Locked') : _('EO Not Locked'), eo.eo_done ? 'ok' : 'warn')
@@ -606,7 +606,7 @@ return view.extend({
 				var pr = serdesState.prbsResult.prbs;
 				var prActive = !!(pr.tx_en || pr.rx_check_en);
 				var prFlags = 'compare=' + (pr.compare || 0) + ' · fail=' + (pr.fail || 0) + ' · done=' + (pr.done || 0);
-				kids.push(E('div', { style: 'padding:10px 12px;border-radius:10px;border:1px solid var(--ah-border,#e2e8f0);background:var(--ah-elevated,rgba(148,163,184,0.08))' }, [
+				kids.push(E('div', { style: 'padding:10px 12px;border-radius:10px;border:1px solid var(--ah-line-strong,#e2e8f0);background:var(--ah-elevated,rgba(148,163,184,0.08))' }, [
 					E('div', { 'class': 'ah-between', style: 'margin-bottom:8px;flex-wrap:wrap;gap:6px' }, [
 						E('strong', { style: 'font-size:13px' }, [_('PRBS Checker State (%s · lane%d)').format(serdesState.prbsResult.pcs, serdesState.prbsResult.lane)]),
 						ahui.pill(prActive ? _('Active') : _('Idle (Traffic Safe)'), prActive ? 'warn' : 'ok')
@@ -929,7 +929,11 @@ return view.extend({
 
 		refreshBtn.addEventListener('click', refresh);
 		renderAll();
-		poll.add(refresh, 5);
+		poll.add(function() {
+			if (typeof document !== 'undefined' && document.hidden) return;
+			return refresh();
+		}, 5);
+		ahui.onVisible(function() { refresh(); });
 
 		return ahui.page([
 			headerHost,

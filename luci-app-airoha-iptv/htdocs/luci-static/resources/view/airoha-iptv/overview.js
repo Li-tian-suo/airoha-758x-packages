@@ -107,12 +107,23 @@ function navLink(label, route, iconName) {
 	}, kids);
 }
 
+var IPTV_OV_CACHE_KEY = 'ah_iptv_ov_v1';
+
 return view.extend({
 	load: function() {
-		return callSafe(callOverview);
+		var cached = ahui.cacheGet(IPTV_OV_CACHE_KEY, 300000);
+		if (cached && !cached.__rpcError)
+			return Promise.resolve({ data: cached, fromCache: true });
+		return callSafe(callOverview).then(function(res) {
+			if (res && !res.__rpcError)
+				ahui.cacheSet(IPTV_OV_CACHE_KEY, res);
+			return { data: res, fromCache: false };
+		});
 	},
 
-	render: function(initial) {
+	render: function(loaded) {
+		var fromCache = !!(loaded && loaded.fromCache);
+		var initial = (loaded && loaded.data !== undefined) ? loaded.data : loaded;
 		var lastData = (initial && !initial.__rpcError) ? initial : null;
 		var formLoaded = false;
 		var lastPreset = '';
@@ -587,6 +598,7 @@ return view.extend({
 			refreshBtn.disabled = true;
 			pending = callSafe(callOverview).then(function(res) {
 				if (res && !res.__rpcError) {
+					ahui.cacheSet(IPTV_OV_CACHE_KEY, res);
 					lastData = res;
 					lastUpdated = new Date();
 					if (!formLoaded) {
@@ -655,7 +667,14 @@ return view.extend({
 			hydrateDraft();
 		renderControls();
 		refreshLiveContainers();
-		poll.add(refreshLive, 5);
+		if (fromCache)
+			refreshLive();
+		poll.add(function() {
+			if (typeof document !== 'undefined' && document.hidden)
+				return;
+			return refreshLive();
+		}, 5);
+		ahui.onVisible(function() { refreshLive(); });
 
 		return ahui.page([
 			headerHost,

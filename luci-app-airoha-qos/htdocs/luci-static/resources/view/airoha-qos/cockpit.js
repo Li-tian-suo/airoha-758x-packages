@@ -186,7 +186,7 @@ return view.extend({
 				].concat(qPresets.map(function(p) {
 					return E('button', {
 						type: 'button',
-						class: 'btn cbi-button aq-btn-sm' + (curPreset === p.id ? ' cbi-button-apply' : ''),
+						class: 'btn cbi-button aq-btn-sm aq-preset-chip' + (curPreset === p.id ? ' is-active' : ''),
 						disabled: !canWrite ? 'disabled' : null,
 						click: function() { applyQueuePreset(p.id, lastRefresh); }
 					}, [p.label]);
@@ -284,7 +284,7 @@ return view.extend({
 							E('p', { class: 'aq-note aq-preset-desc' }, [sc.desc]),
 							E('button', {
 								type: 'button',
-								class: 'btn cbi-button aq-preset-action ' + (sc.id === 'clear' ? 'cbi-button-remove' : 'cbi-button-apply'),
+								class: 'btn cbi-button aq-preset-action' + (sc.id === 'clear' ? ' is-danger' : ''),
 								disabled: !canWrite ? 'disabled' : null,
 								click: function() { applyScenario(sc.id, sc.title, lastRefresh); }
 							}, [sc.id === 'clear' ? _('Reset Now') : _('Apply Scenario')])
@@ -308,6 +308,7 @@ return view.extend({
 			function(data) { renderLive(data); refreshNpuBadge(); },
 			null,
 			{
+				statusScope: 'cockpit',
 				extraControls: [
 					function() { return npuBadgeMount; },
 					function(refreshFn) {

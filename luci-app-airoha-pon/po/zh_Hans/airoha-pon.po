@@ -2070,6 +2070,9 @@ msgstr "点击“刷新流表”以查看实时 PPE1/PPE2 表项。"
 msgid "Cluster Load %s%%"
 msgstr "集群负载 %s%%"
 
+msgid "Cluster avg %s%% (%d online harts · sum %s%% / %d%%)"
+msgstr "集群平均 %s%%（%d 核在线 · 合计 %s%% / %d%%）"
+
 msgid "DPI & xPON DBA"
 msgstr "DPI 与 xPON DBA"
 
@@ -2578,7 +2581,7 @@ msgid "QDMA0 4Ch×8Q (LAN) · QDMA1 32T×8Q (PON)"
 msgstr "QDMA0 4Ch×8Q（LAN）· QDMA1 32T×8Q（PON）"
 
 msgid "QDMA0/1 & ACNT"
-msgstr "QDMA0/1 调度与计量"
+msgstr "QDMA0/1 调度"
 
 msgid "Schedule / TX"
 msgstr "调度 / 出队"
@@ -3377,3 +3380,96 @@ msgstr "%d 点超时"
 
 msgid "Selected SerDes lane is inactive or has no active RX clock — select a locked lane (SigDet + Lock) to capture the 2D eye diagram."
 msgstr "所选 SerDes 通道未激活或无接收时钟——请选择已锁定通道（SigDet + Lock）后再采集二维眼图。"
+
+msgid "Hardware breathing (Airoha 0-CPU PWM)"
+msgstr "硬件零 CPU 呼吸灯（Airoha PWM）"
+
+msgid "CPU dispatches parameters once, then the AN7581 hardware PWM auto-flash engine takes over the GPIO pin autonomously at 0% CPU load."
+msgstr "CPU 仅在生效时下发一次参数，随后由 AN7581 硬件 PWM 自动波形引擎直接接管引脚并独立运行，稳态 0% CPU 占用。"
+
+msgid "Hardware PWM Offload"
+msgstr "硬件 PWM 接管"
+
+msgid "Checking hardware PWM pin mapping..."
+msgstr "正在检测硬件 PWM 引脚映射..."
+
+msgid "AN7581 hardware PWM auto-flash engine (0% CPU after dispatch)."
+msgstr "AN7581 硬件 PWM 自动波形引擎（参数下发后稳态 0% CPU 占用）。"
+
+msgid "Hardware PWM breathing sysfs node (/sys/class/pwm/pwmchip0/device/breathing) is not available on this device."
+msgstr "当前设备未检测到硬件 PWM 呼吸灯 sysfs 接口（/sys/class/pwm/pwmchip0/device/breathing）。"
+
+msgid "Select a SoC GPIO LED above to check hardware PWM pin mapping."
+msgstr "请在上方选择 SoC GPIO 指示灯以检测硬件 PWM 引脚映射。"
+
+msgid "%s -> SoC GPIO %d (PWM slot %d · 0%% CPU hardware handoff supported)%s"
+msgstr "%s → SoC GPIO %d（PWM 槽位 %d · 支持 0%% CPU 硬件接管）%s"
+
+msgid "Hardware active"
+msgstr "硬件运行中"
+
+msgid "Slot conflict with \"%s\" (GPIO %d) on flash-map slot %d — only one can breathe at a time."
+msgstr "与 \"%s\"（GPIO %d）共用硬件 PWM 槽位 %d，两者不能同时启用呼吸灯。"
+
+msgid "%s -> SoC GPIO %d (AN7581 GPIO 32–35 have no hardware PWM engine; select another LED)."
+msgstr "%s → SoC GPIO %d（AN7581 的 GPIO 32–35 无硬件 PWM 模块，请选择其他指示灯）。"
+
+msgid "%s is controlled by an external/switch PHY rather than a PWM-capable AN7581 SoC GPIO."
+msgstr "%s 由交换机 PHY 引脚独立驱动，非支持硬件 PWM 的 AN7581 SoC GPIO。"
+
+msgid "Hardware PWM waveform generators: %d / %d breathing active · 0%% CPU steady-state."
+msgstr "硬件 PWM 波形发生器：%d / %d 路呼吸运行中 · 稳态 0%% CPU 占用。"
+
+msgid "Breathing Preset"
+msgstr "呼吸节奏预设"
+
+msgid "Quickly populate hardware PWM period, step, and amplitude values."
+msgstr "一键填充硬件 PWM 周期、步进与亮度幅度参数。"
+
+msgid "Custom parameters"
+msgstr "自定义参数"
+
+msgid "Gentle / Slow (32ms · step 16 · amp 2)"
+msgstr "柔和慢呼吸（32ms · 步进 16 · 幅度 2）"
+
+msgid "Standard (20ms · step 10 · amp 4)"
+msgstr "标准呼吸（20ms · 步进 10 · 幅度 4）"
+
+msgid "Energetic / Fast (12ms · step 6 · amp 8)"
+msgstr "明快呼吸（12ms · 步进 6 · 幅度 8）"
+
+msgid "Pulse (8ms · step 3 · amp 12)"
+msgstr "律动脉冲（8ms · 步进 3 · 幅度 12）"
+
+msgid "PWM Period (ms)"
+msgstr "PWM 周期 (ms)"
+
+msgid "Base PWM carrier period in milliseconds (4–1000 ms, hardware tick is 4 ms)."
+msgstr "基础 PWM 载波周期（4–1000 毫秒，硬件步长精度 4 ms）。"
+
+msgid "Expecting an integer between 4 and 1000."
+msgstr "请输入 4 至 1000 之间的整数。"
+
+msgid "Hardware PWM breathing engine is not available on this device."
+msgstr "当前设备不支持硬件 PWM 呼吸灯引擎。"
+
+msgid "LED \"%s\" uses GPIO %d, which does not support hardware PWM on AN7581 (GPIO 32–35 are GPIO-only)."
+msgstr "指示灯 \"%s\" 对应 GPIO %d，AN7581 的 GPIO 32–35 不具备硬件 PWM 能力。"
+
+msgid "LED \"%s\" is not backed by a PWM-capable AN7581 SoC GPIO."
+msgstr "指示灯 \"%s\" 非支持硬件 PWM 的 AN7581 SoC GPIO。"
+
+msgid "Hardware PWM slot conflict: \"%s\" (GPIO %d) and \"%s\" (GPIO %d) share flash-map slot %d."
+msgstr "硬件 PWM 槽位冲突：\"%s\"（GPIO %d）与 \"%s\"（GPIO %d）共用硬件槽位 %d。"
+
+msgid "Breathing Step"
+msgstr "呼吸步进"
+
+msgid "PWM cycles held per brightness step (0–65535). Larger values breathe slower."
+msgstr "每级亮度保持的 PWM 周期数（0–65535），数值越大呼吸越慢。"
+
+msgid "Brightness Amplitude Step"
+msgstr "亮度幅度步长"
+
+msgid "Duty-cycle delta per step (0–255). Smaller values produce smoother transitions."
+msgstr "每步变化的占空比增量（0–255），数值越小明暗过渡越细腻。"

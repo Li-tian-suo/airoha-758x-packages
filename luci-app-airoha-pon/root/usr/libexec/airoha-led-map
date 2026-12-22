@@ -1,0 +1,224 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Resolve Linux /sys/class/leds/* names to AN7581/AN7583 SoC GPIO pins,
+// PWM breathing capability, and hardware flash-map slot indices from
+// Device Tree (with /sys/kernel/debug/gpio fallback).
+
+'use strict';
+
+import { lsdir, readfile, stat } from 'fs';
+
+const COLOR_NAMES = [
+	'white', 'red', 'green', 'blue', 'amber', 'violet', 'yellow', 'ir',
+	'multi', 'rgb', 'purple', 'orange', 'pink', 'cyan', 'lime', 'emerald',
+	'magenta'
+];
+
+function read_be32(buf, off) {
+	if (!buf || length(buf) < off + 4)
+		return null;
+	return (ord(buf, off) << 24) |
+	       (ord(buf, off + 1) << 16) |
+	       (ord(buf, off + 2) << 8) |
+	       ord(buf, off + 3);
+}
+
+function read_dt_str(path) {
+	const raw = readfile(path);
+	if (raw == null)
+		return null;
+	const nul = index(raw, '\x00');
+	return trim(nul >= 0 ? substr(raw, 0, nul) : raw);
+}
+
+function find_pinctrl_phandles() {
+	const set = {};
+	const roots = [
+		'/sys/firmware/devicetree/base/soc/system-controller@1fbf0200/pinctrl',
+		'/sys/firmware/devicetree/base/system-controller@1fbf0200/pinctrl'
+	];
+	for (let p in roots) {
+		const raw = readfile(p + '/phandle');
+		const ph = read_be32(raw, 0);
+		if (ph != null && ph != 0)
+			set[ph] = true;
+	}
+	if (length(keys(set)) > 0)
+		return set;
+
+	// Broad single-level scan under /soc/system-controller*
+	const soc = '/sys/firmware/devicetree/base/soc';
+	for (let d in (lsdir(soc) ?? [])) {
+		if (index(d, 'system-controller') < 0)
+			continue;
+		const p = soc + '/' + d + '/pinctrl';
+		const raw = readfile(p + '/phandle');
+		const ph = read_be32(raw, 0);
+		if (ph != null && ph != 0)
+			set[ph] = true;
+	}
+	return set;
+}
+
+function pwm_slot_for_gpio(gpio) {
+	if (gpio < 0)
+		return null;
+	if (gpio < 16)
+		return gpio;
+	if (gpio <= 23)
+		return (gpio & 0xf) + 8;
+	if (gpio <= 31)
+		return gpio & 0xf;
+	if (gpio >= 36 && gpio <= 43)
+		return gpio - 28;
+	if (gpio >= 44 && gpio <= 51)
+		return gpio - 36;
+	return null;
+}
+
+function make_entry(gpio) {
+	if (gpio == null || gpio < 0) {
+		return {
+			gpio: null,
+			pwm_capable: false,
+			slot: null,
+			reason: 'not_soc_gpio'
+		};
+	}
+	const slot = pwm_slot_for_gpio(gpio);
+	if (slot == null) {
+		return {
+			gpio: gpio,
+			pwm_capable: false,
+			slot: null,
+			reason: 'gpio_no_pwm'
+		};
+	}
+	return {
+		gpio: gpio,
+		pwm_capable: true,
+		slot: slot,
+		reason: 'ok'
+	};
+}
+
+function scan_dt_gpio_leds(pinctrl_phandles) {
+	const map = {};
+	const base = '/sys/firmware/devicetree/base';
+	const has_ph = length(keys(pinctrl_phandles)) > 0;
+
+	for (let top in (lsdir(base) ?? [])) {
+		const dir = base + '/' + top;
+		const st = stat(dir);
+		if (!st || st.type != 'directory')
+			continue;
+		const compat = read_dt_str(dir + '/compatible');
+		if (compat != 'gpio-leds')
+			continue;
+
+		for (let child in (lsdir(dir) ?? [])) {
+			const cdir = dir + '/' + child;
+			const cst = stat(cdir);
+			if (!cst || cst.type != 'directory')
+				continue;
+
+			const gp = readfile(cdir + '/gpios');
+			if (!gp || length(gp) < 8)
+				continue;
+			const ph = read_be32(gp, 0);
+			const pin = read_be32(gp, 4);
+			if (pin == null)
+				continue;
+			if (has_ph && !pinctrl_phandles[ph])
+				continue;
+
+			let led_name = read_dt_str(cdir + '/label');
+			if (!led_name) {
+				const col_raw = readfile(cdir + '/color');
+				const col_id = read_be32(col_raw, 0);
+				const col_str = (col_id != null && col_id >= 0 && col_id < length(COLOR_NAMES))
+					? COLOR_NAMES[col_id] : '';
+				let fn_str = read_dt_str(cdir + '/function') ?? '';
+				const enum_raw = readfile(cdir + '/function-enumerator');
+				const enum_id = read_be32(enum_raw, 0);
+				if (fn_str && enum_id != null)
+					fn_str = fn_str + '-' + enum_id;
+				if (col_str && fn_str)
+					led_name = col_str + ':' + fn_str;
+				else if (fn_str)
+					led_name = ':' + fn_str;
+				else if (col_str)
+					led_name = col_str + ':';
+				else
+					led_name = child;
+			}
+			if (led_name)
+				map[led_name] = pin;
+		}
+	}
+	return map;
+}
+
+function scan_debugfs_gpio() {
+	const map = {};
+	const raw = readfile('/sys/kernel/debug/gpio');
+	if (!raw)
+		return map;
+
+	let in_soc = false;
+	for (let line in split(raw, /\r?\n/)) {
+		if (index(line, 'gpiochip') == 0) {
+			in_soc = (index(line, 'pinctrl') >= 0 && index(line, '1fbf0200') >= 0);
+			continue;
+		}
+		if (!in_soc)
+			continue;
+		const m = match(line, /^\s*gpio-([0-9]+)\s+\([^|]*\|([^)]+)\)/);
+		if (!m)
+			continue;
+		const pin = int(m[1]);
+		const label = trim(m[2]);
+		if (label && pin >= 0)
+			map[label] = pin;
+	}
+	return map;
+}
+
+function build_led_map() {
+	const pinctrl_ph = find_pinctrl_phandles();
+	const dt_map = scan_dt_gpio_leds(pinctrl_ph);
+	const dbg_map = scan_debugfs_gpio();
+	const out = {};
+
+	for (let led in sort(lsdir('/sys/class/leds') ?? [])) {
+		let pin = (dt_map[led] != null) ? dt_map[led] : dbg_map[led];
+		out[led] = make_entry(pin);
+	}
+	return out;
+}
+
+const map = build_led_map();
+
+if (length(ARGV) >= 1 && ARGV[0] == '--json') {
+	print(sprintf('%J\n', map));
+	exit(0);
+}
+
+if (length(ARGV) >= 1) {
+	const info = map[ARGV[0]];
+	if (info && info.pwm_capable) {
+		print(sprintf('%d\n', info.gpio));
+		exit(0);
+	}
+	exit(1);
+}
+
+for (let led in sort(keys(map))) {
+	const e = map[led];
+	print(sprintf('%s\t%s\t%s\t%s\n',
+		led,
+		e.gpio != null ? sprintf('%d', e.gpio) : '-',
+		e.pwm_capable ? 'pwm' : e.reason,
+		e.slot != null ? sprintf('slot%d', e.slot) : '-'));
+}

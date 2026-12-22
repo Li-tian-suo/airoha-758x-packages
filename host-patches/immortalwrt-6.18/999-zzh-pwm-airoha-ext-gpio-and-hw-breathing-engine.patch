@@ -1,26 +1,37 @@
-SPDX-License-Identifier: GPL-2.0-only
-pwm: airoha: add extended GPIO16..51 PWM, 0-CPU HW breathing engine and fan control
+# SPDX-License-Identifier: GPL-2.0-only
+pwm: airoha: add extended GPIO16..51 PWM, 0-CPU HW breathing engine, LED trigger and fan control
 
 Extend pwm-airoha backward-compatibly to 65 channels covering GPIO16..31 and
 GPIO36..51 via GPIO_FLASH_MODE_CFG_EXT (0x68) with flash-map slot conflict
-protection, and expose the 8-generator hardware auto-flash breathing LED
-engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
+protection, expose the 8-generator hardware auto-flash breathing LED engine
+(0xa0..0xb8, using 0x00b0 shared amplitude register and preferring gen0..3
+allocation on AN7581 silicon where 0x00b4 is a read-only mirror) and FAN_EN
+(0xbc) via sysfs, and register a native Linux LED trigger ("airoha-breathing")
+that hands DT-mapped SoC GPIO LEDs directly to hardware PWM and releases them
+automatically on trigger deactivation.
 
 --- a/drivers/pwm/pwm-airoha.c
 +++ b/drivers/pwm/pwm-airoha.c
-@@ -23,9 +23,11 @@
+@@ -19,13 +19,18 @@
+ #include <linux/err.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/leds.h>
+ #include <linux/math64.h>
  #include <linux/mfd/syscon.h>
  #include <linux/module.h>
  #include <linux/mod_devicetable.h>
 +#include <linux/mutex.h>
++#include <linux/of.h>
  #include <linux/platform_device.h>
  #include <linux/pwm.h>
  #include <linux/regmap.h>
++#include <linux/slab.h>
 +#include <linux/sysfs.h>
  #include <linux/types.h>
  
  #define AIROHA_PWM_REG_SGPIO_LED_DATA		0x0024
-@@ -45,6 +47,9 @@
+@@ -45,6 +50,9 @@
  #define AIROHA_PWM_SERIAL_GPIO_FLASH_MODE	BIT(1)
  #define AIROHA_PWM_SERIAL_GPIO_MODE_74HC164	BIT(0)
  
@@ -30,7 +41,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  #define AIROHA_PWM_REG_GPIO_FLASH_PRD_SET(_n)	(0x003c + (4 * (_n)))
  #define AIROHA_PWM_REG_GPIO_FLASH_PRD_SHIFT(_n) (16 * (_n))
  #define AIROHA_PWM_GPIO_FLASH_PRD_LOW		GENMASK(15, 8)
-@@ -58,10 +63,26 @@
+@@ -58,10 +66,26 @@
  /* Register map is equal to GPIO flash map */
  #define AIROHA_PWM_REG_SIPO_FLASH_MAP(_n)	(0x0054 + (4 * (_n)))
  
@@ -46,7 +57,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +#define AIROHA_PWM_AUTO_FLASH_STEP_SHIFT(_n)	(16 * (_n))
 +#define AIROHA_PWM_AUTO_FLASH_STEP_MASK		GENMASK(15, 0)
 +
-+#define AIROHA_PWM_REG_AUTO_FLASH_AMP(_n)	(0x00b0 + (4 * (_n)))
++#define AIROHA_PWM_REG_AUTO_FLASH_AMP		0x00b0
 +#define AIROHA_PWM_AUTO_FLASH_AMP_SHIFT(_n)	(8 * (_n))
 +#define AIROHA_PWM_AUTO_FLASH_AMP_MASK		GENMASK(7, 0)
 +
@@ -57,7 +68,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  /* GPIO/SIPO flash map handles 8 pins in one register */
  #define AIROHA_PWM_PINS_PER_FLASH_MAP		8
  /* Cycle(Period) registers handles 4 generators in one 32-bit register */
-@@ -70,25 +91,37 @@
+@@ -70,25 +94,38 @@
  #define AIROHA_PWM_BUCKET_PER_FLASH_PROD	2
  
  #define AIROHA_PWM_NUM_BUCKETS			8
@@ -96,21 +107,26 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  };
  
  struct airoha_pwm {
++	struct device *dev;
  	struct regmap *regmap;
 +	struct mutex lock;
  
  	DECLARE_BITMAP(initialized, AIROHA_PWM_MAX_CHANNELS);
  
-@@ -96,6 +129,8 @@
+@@ -96,6 +133,12 @@
  
  	/* Cache bucket used by each pwm channel */
  	u8 channel_bucket[AIROHA_PWM_MAX_CHANNELS];
 +	/* Track which GPIO hwpwm currently owns each of the 16 GPIO flash-map slots */
 +	u8 slot_owner[AIROHA_PWM_NUM_FLASH_SLOTS];
++
++#ifdef CONFIG_LEDS_TRIGGERS
++	struct led_trigger breath_trig;
++#endif
  };
  
  /* The PWM hardware supports periods between 4 ms and 1 s */
-@@ -107,12 +142,62 @@
+@@ -107,12 +150,62 @@
  /* Duty cycle is relative with 255 corresponding to 100% */
  #define AIROHA_PWM_DUTY_FULL		255
  
@@ -174,7 +190,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  		unsigned int sipohwpwm = hwpwm - AIROHA_PWM_NUM_GPIO;
  
  		offset = sipohwpwm / AIROHA_PWM_PINS_PER_FLASH_MAP;
-@@ -122,8 +207,11 @@
+@@ -122,8 +215,11 @@
  		*shift = AIROHA_PWM_REG_GPIO_FLASH_MAP_SHIFT(hwpwm_bit);
  		*addr = AIROHA_PWM_REG_SIPO_FLASH_MAP(offset);
  	} else {
@@ -188,7 +204,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  
  		/* One FLASH_MAP register handles 8 pins */
  		*shift = AIROHA_PWM_REG_GPIO_FLASH_MAP_SHIFT(hwpwm_bit);
-@@ -131,6 +219,39 @@
+@@ -131,6 +227,39 @@
  	}
  }
  
@@ -228,7 +244,16 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  static u32 airoha_pwm_get_period_ticks_from_ns(u32 period_ns)
  {
  	return period_ns / AIROHA_PWM_PERIOD_TICK_NS;
-@@ -214,6 +335,10 @@
+@@ -208,12 +337,17 @@
+ 		u32 bucket_period_ticks = bucket->period_ticks;
+ 		u32 bucket_duty_ticks = bucket->duty_ticks;
+ 
+-		/* If found, save an unused bucket to return it later */
++		/* If found, save first unused bucket (prefer gen0..3 for independent amp bytes) */
+ 		if (!bucket->used) {
+-			unused = i;
++			if (unused < 0)
++				unused = i;
  			continue;
  		}
  
@@ -239,7 +264,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  		/* We found a matching bucket, exit early */
  		if (duty_ticks == bucket_duty_ticks &&
  		    period_ticks == bucket_period_ticks)
-@@ -265,6 +390,49 @@
+@@ -265,6 +399,53 @@
  	return unused >= 0 ? unused : best;
  }
  
@@ -249,7 +274,11 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +{
 +	u32 step_reg = AIROHA_PWM_REG_AUTO_FLASH_STEP(bucket / 2);
 +	u32 step_shift = AIROHA_PWM_AUTO_FLASH_STEP_SHIFT(bucket % 2);
-+	u32 amp_reg = AIROHA_PWM_REG_AUTO_FLASH_AMP(bucket / 4);
++	/*
++	 * On AN7581 silicon, offset 0x00b4 is a read-only mirror of 0x00b0:
++	 * the four amplitude bytes in 0x00b0 are shared by generator pairs
++	 * (gen0/4, gen1/5, gen2/6, gen3/7).
++	 */
 +	u32 amp_shift = AIROHA_PWM_AUTO_FLASH_AMP_SHIFT(bucket % 4);
 +	int ret;
 +
@@ -260,7 +289,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +		if (ret)
 +			return ret;
 +
-+		ret = regmap_update_bits(pc->regmap, amp_reg,
++		ret = regmap_update_bits(pc->regmap, AIROHA_PWM_REG_AUTO_FLASH_AMP,
 +					 AIROHA_PWM_AUTO_FLASH_AMP_MASK << amp_shift,
 +					 ((u32)amp) << amp_shift);
 +		if (ret)
@@ -289,7 +318,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  static void airoha_pwm_release_bucket_config(struct airoha_pwm *pc,
  					     unsigned int hwpwm)
  {
-@@ -275,7 +443,10 @@
+@@ -275,7 +456,10 @@
  		return;
  
  	bucket = pc->channel_bucket[hwpwm];
@@ -301,7 +330,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  }
  
  static int airoha_pwm_apply_bucket_config(struct airoha_pwm *pc, unsigned int bucket,
-@@ -446,12 +617,18 @@
+@@ -446,12 +630,18 @@
  	return regmap_set_bits(pc->regmap, addr, AIROHA_PWM_GPIO_FLASH_EN << shift);
  }
  
@@ -323,7 +352,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  	bucket = airoha_pwm_consume_generator(pc, duty_ticks, period_ticks,
  					      hwpwm);
  	if (bucket < 0)
-@@ -463,6 +640,16 @@
+@@ -463,6 +653,16 @@
  		return ret;
  	}
  
@@ -340,7 +369,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  	__set_bit(hwpwm, pc->initialized);
  	pc->channel_bucket[hwpwm] = bucket;
  
-@@ -476,7 +663,7 @@
+@@ -476,7 +676,7 @@
  	 * Skip reconfiguring the shift register if the related hwpwm
  	 * is disabled (as it doesn't need to be mapped).
  	 */
@@ -349,19 +378,19 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  		ret = airoha_pwm_sipo_init(pc);
  		if (ret) {
  			airoha_pwm_release_bucket_config(pc, hwpwm);
-@@ -487,13 +674,30 @@
+@@ -487,13 +687,30 @@
  	return 0;
  }
  
 -static void airoha_pwm_disable(struct airoha_pwm *pc, struct pwm_device *pwm)
 +static int airoha_pwm_config(struct airoha_pwm *pc, struct pwm_device *pwm,
 +			     u32 period_ticks, u32 duty_ticks)
- {
++{
 +	return airoha_pwm_config_hwpwm(pc, pwm->hwpwm, period_ticks, duty_ticks);
 +}
 +
 +static void airoha_pwm_disable_hwpwm(struct airoha_pwm *pc, unsigned int hwpwm)
-+{
+ {
 +	int gpio = airoha_pwm_hwpwm_to_gpio(hwpwm);
 +	int slot = gpio >= 0 ? airoha_pwm_gpio_to_slot(gpio) : -1;
 +
@@ -384,7 +413,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  
  	/* If no SIPO is used, disable the shift register chip */
  	if (!bitmap_read(pc->initialized,
-@@ -502,6 +706,11 @@
+@@ -502,6 +719,11 @@
  				  AIROHA_PWM_SERIAL_GPIO_FLASH_MODE);
  }
  
@@ -396,7 +425,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  static int airoha_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
  			    const struct pwm_state *state)
  {
-@@ -509,6 +718,8 @@
+@@ -509,6 +731,8 @@
  	u32 period_ticks, duty_ticks;
  	u32 period_ns, duty_ns;
  
@@ -405,7 +434,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  	if (!state->enabled) {
  		airoha_pwm_disable(pc, pwm);
  		return 0;
-@@ -548,9 +759,27 @@
+@@ -548,9 +772,27 @@
  {
  	struct airoha_pwm *pc = pwmchip_get_drvdata(chip);
  	int ret, hwpwm = pwm->hwpwm;
@@ -433,7 +462,7 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  	airoha_pwm_get_flash_map_addr_and_shift(hwpwm, &addr, &shift);
  
  	ret = regmap_read(pc->regmap, addr, &val);
-@@ -573,6 +802,122 @@
+@@ -573,6 +815,342 @@
  	.get_state = airoha_pwm_get_state,
  };
  
@@ -450,12 +479,11 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +	for (i = 0; i < AIROHA_PWM_NUM_BUCKETS; i++) {
 +		u32 step_reg = AIROHA_PWM_REG_AUTO_FLASH_STEP(i / 2);
 +		u32 step_shift = AIROHA_PWM_AUTO_FLASH_STEP_SHIFT(i % 2);
-+		u32 amp_reg = AIROHA_PWM_REG_AUTO_FLASH_AMP(i / 4);
 +		u32 amp_shift = AIROHA_PWM_AUTO_FLASH_AMP_SHIFT(i % 4);
 +		u32 step_val = 0, amp_val = 0;
 +
 +		regmap_read(pc->regmap, step_reg, &step_val);
-+		regmap_read(pc->regmap, amp_reg, &amp_val);
++		regmap_read(pc->regmap, AIROHA_PWM_REG_AUTO_FLASH_AMP, &amp_val);
 +
 +		len += sysfs_emit_at(buf, len,
 +				     "gen%d: used=%d period_ticks=%u duty=%u breath_en=%u step=%u amp=%u\n",
@@ -469,6 +497,29 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +	len += sysfs_emit_at(buf, len,
 +			     "# write: \"<gen 0..7> <0|1> [step 0..65535] [amp 0..255]\" or \"gpio <num> <0|1> [period_ms] [step] [amp]\"\n");
 +	return len;
++}
++
++static int airoha_pwm_apply_gpio_breathing(struct airoha_pwm *pc, int hwpwm,
++					   unsigned int period_ms, u16 step,
++					   u8 amp)
++{
++	int ret;
++
++	period_ms = clamp_t(unsigned int, period_ms, 4, 1000);
++
++	if (test_bit(hwpwm, pc->initialized))
++		airoha_pwm_disable_hwpwm(pc, hwpwm);
++
++	ret = airoha_pwm_config_hwpwm(pc, hwpwm, period_ms / 4, 128);
++	if (ret)
++		return ret;
++
++	ret = airoha_pwm_config_breathing_hw(pc, pc->channel_bucket[hwpwm],
++					     true, step, amp);
++	if (ret)
++		airoha_pwm_disable_hwpwm(pc, hwpwm);
++
++	return ret;
 +}
 +
 +static ssize_t breathing_store(struct device *dev,
@@ -498,13 +549,8 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +			return count;
 +		}
 +
-+		period_ms = clamp_t(unsigned int, period_ms, 4, 1000);
-+		ret = airoha_pwm_config_hwpwm(pc, hwpwm, period_ms / 4, 128);
-+		if (ret)
-+			return ret;
-+
-+		ret = airoha_pwm_config_breathing_hw(pc, pc->channel_bucket[hwpwm],
-+						     true, (u16)step, (u8)amp);
++		ret = airoha_pwm_apply_gpio_breathing(pc, hwpwm, period_ms,
++						      (u16)step, (u8)amp);
 +		return ret ? ret : count;
 +	}
 +
@@ -516,6 +562,209 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
 +	return ret ? ret : count;
 +}
 +static DEVICE_ATTR_RW(breathing);
++
++#ifdef CONFIG_LEDS_TRIGGERS
++struct airoha_breath_trig_data {
++	struct airoha_pwm *pc;
++	int hwpwm;
++	unsigned int period_ms;
++	u16 step;
++	u8 amp;
++};
++
++static int airoha_breath_trig_resolve_hwpwm(struct airoha_pwm *pc,
++					    struct led_classdev *led_cdev)
++{
++	struct device_node *led_np = dev_of_node(led_cdev->dev);
++	struct device_node *scu_np = dev_of_node(pc->dev->parent);
++	struct device_node *parent_np;
++	struct of_phandle_args args;
++	int hwpwm;
++
++	if (!led_np || !scu_np)
++		return -EINVAL;
++
++	if (of_parse_phandle_with_args(led_np, "gpios", "#gpio-cells", 0, &args))
++		return -EINVAL;
++
++	parent_np = of_get_parent(args.np);
++	of_node_put(args.np);
++
++	if (args.args_count < 1 || parent_np != scu_np) {
++		of_node_put(parent_np);
++		return -EINVAL;
++	}
++	of_node_put(parent_np);
++
++	hwpwm = airoha_pwm_gpio_to_hwpwm(args.args[0]);
++	return hwpwm;
++}
++
++static ssize_t period_ms_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct airoha_breath_trig_data *td = led_trigger_get_drvdata(dev);
++
++	if (!td)
++		return -ENODEV;
++	guard(mutex)(&td->pc->lock);
++	return sysfs_emit(buf, "%u\n", td->period_ms);
++}
++
++static ssize_t period_ms_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t size)
++{
++	struct airoha_breath_trig_data *td = led_trigger_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	if (!td)
++		return -ENODEV;
++	ret = kstrtouint(buf, 0, &val);
++	if (ret || val < 4 || val > 1000)
++		return -EINVAL;
++
++	guard(mutex)(&td->pc->lock);
++	ret = airoha_pwm_apply_gpio_breathing(td->pc, td->hwpwm, val,
++					      td->step, td->amp);
++	if (ret)
++		return ret;
++	td->period_ms = val;
++	return size;
++}
++static DEVICE_ATTR_RW(period_ms);
++
++static ssize_t step_show(struct device *dev,
++			 struct device_attribute *attr, char *buf)
++{
++	struct airoha_breath_trig_data *td = led_trigger_get_drvdata(dev);
++
++	if (!td)
++		return -ENODEV;
++	guard(mutex)(&td->pc->lock);
++	return sysfs_emit(buf, "%u\n", td->step);
++}
++
++static ssize_t step_store(struct device *dev,
++			  struct device_attribute *attr,
++			  const char *buf, size_t size)
++{
++	struct airoha_breath_trig_data *td = led_trigger_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	if (!td)
++		return -ENODEV;
++	ret = kstrtouint(buf, 0, &val);
++	if (ret || val > 65535)
++		return -EINVAL;
++
++	guard(mutex)(&td->pc->lock);
++	ret = airoha_pwm_apply_gpio_breathing(td->pc, td->hwpwm, td->period_ms,
++					      (u16)val, td->amp);
++	if (ret)
++		return ret;
++	td->step = (u16)val;
++	return size;
++}
++static DEVICE_ATTR_RW(step);
++
++static ssize_t amp_show(struct device *dev,
++			struct device_attribute *attr, char *buf)
++{
++	struct airoha_breath_trig_data *td = led_trigger_get_drvdata(dev);
++
++	if (!td)
++		return -ENODEV;
++	guard(mutex)(&td->pc->lock);
++	return sysfs_emit(buf, "%u\n", td->amp);
++}
++
++static ssize_t amp_store(struct device *dev,
++			 struct device_attribute *attr,
++			 const char *buf, size_t size)
++{
++	struct airoha_breath_trig_data *td = led_trigger_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	if (!td)
++		return -ENODEV;
++	ret = kstrtouint(buf, 0, &val);
++	if (ret || val > 255)
++		return -EINVAL;
++
++	guard(mutex)(&td->pc->lock);
++	ret = airoha_pwm_apply_gpio_breathing(td->pc, td->hwpwm, td->period_ms,
++					      td->step, (u8)val);
++	if (ret)
++		return ret;
++	td->amp = (u8)val;
++	return size;
++}
++static DEVICE_ATTR_RW(amp);
++
++static struct attribute *airoha_breath_trig_attrs[] = {
++	&dev_attr_period_ms.attr,
++	&dev_attr_step.attr,
++	&dev_attr_amp.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(airoha_breath_trig);
++
++static int airoha_breath_trig_activate(struct led_classdev *led_cdev)
++{
++	struct airoha_pwm *pc = container_of(led_cdev->trigger,
++					     struct airoha_pwm, breath_trig);
++	struct airoha_breath_trig_data *td;
++	int hwpwm, ret;
++
++	hwpwm = airoha_breath_trig_resolve_hwpwm(pc, led_cdev);
++	if (hwpwm < 0)
++		return hwpwm;
++
++	td = kzalloc(sizeof(*td), GFP_KERNEL);
++	if (!td)
++		return -ENOMEM;
++
++	td->pc = pc;
++	td->hwpwm = hwpwm;
++	td->period_ms = 20;
++	td->step = 10;
++	td->amp = 4;
++
++	led_set_brightness(led_cdev, LED_OFF);
++
++	{
++		guard(mutex)(&pc->lock);
++		ret = airoha_pwm_apply_gpio_breathing(pc, hwpwm, td->period_ms,
++						      td->step, td->amp);
++	}
++	if (ret) {
++		kfree(td);
++		return ret;
++	}
++
++	led_set_trigger_data(led_cdev, td);
++	return 0;
++}
++
++static void airoha_breath_trig_deactivate(struct led_classdev *led_cdev)
++{
++	struct airoha_breath_trig_data *td = led_get_trigger_data(led_cdev);
++
++	if (!td)
++		return;
++
++	{
++		guard(mutex)(&td->pc->lock);
++		airoha_pwm_disable_hwpwm(td->pc, td->hwpwm);
++	}
++	led_set_trigger_data(led_cdev, NULL);
++	kfree(td);
++}
++#endif /* CONFIG_LEDS_TRIGGERS */
 +
 +static ssize_t fan_en_show(struct device *dev,
 +			   struct device_attribute *attr, char *buf)
@@ -556,10 +805,11 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  static int airoha_pwm_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
-@@ -586,11 +931,15 @@
+@@ -586,15 +1164,30 @@
  
  	chip->ops = &airoha_pwm_ops;
  	pc = pwmchip_get_drvdata(chip);
++	pc->dev = dev;
 +	mutex_init(&pc->lock);
 +	memset(pc->slot_owner, AIROHA_PWM_SLOT_FREE, sizeof(pc->slot_owner));
  
@@ -572,7 +822,21 @@ engine (0xa0..0xb8) and FAN_EN (0xbc) via sysfs.
  	ret = devm_pwmchip_add(dev, chip);
  	if (ret)
  		return dev_err_probe(dev, ret, "Failed to add PWM chip\n");
-@@ -609,6 +958,7 @@
+ 
++#ifdef CONFIG_LEDS_TRIGGERS
++	pc->breath_trig.name = "airoha-breathing";
++	pc->breath_trig.activate = airoha_breath_trig_activate;
++	pc->breath_trig.deactivate = airoha_breath_trig_deactivate;
++	pc->breath_trig.groups = airoha_breath_trig_groups;
++	ret = devm_led_trigger_register(dev, &pc->breath_trig);
++	if (ret)
++		dev_warn(dev, "Failed to register airoha-breathing LED trigger: %d\n", ret);
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -609,6 +1202,7 @@
  		.name = "pwm-airoha",
  		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
  		.of_match_table = airoha_pwm_of_match,

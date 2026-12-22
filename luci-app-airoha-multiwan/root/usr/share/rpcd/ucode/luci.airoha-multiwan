@@ -16,10 +16,80 @@ const APPLY_BIN = '/usr/libexec/airoha-multiwan-apply';
 let _compact_cat_cache = { ref: null, data: null };
 let _learn_fb_cache = { ts: 0, data: null };
 let _ap_fb_cache = { ts: 0, data: null };
+let _dnsmasq_nftset_cache = null;
 
 function invalidate_ro_caches() {
 	_learn_fb_cache = { ts: 0, data: null };
 	_ap_fb_cache = { ts: 0, data: null };
+	hw.invalidate_hw_caches();
+}
+
+function probe_dnsmasq_nftset() {
+	if (_dnsmasq_nftset_cache != null)
+		return _dnsmasq_nftset_cache;
+	let bin = access('/usr/sbin/dnsmasq', 'x') ? '/usr/sbin/dnsmasq'
+		: (access('/sbin/dnsmasq', 'x') ? '/sbin/dnsmasq' : null);
+	if (!bin) {
+		_dnsmasq_nftset_cache = false;
+		return false;
+	}
+	let p = popen(bin + ' --version 2>&1', 'r');
+	let out = p ? (p.read('all') || '') : '';
+	if (p) p.close();
+	_dnsmasq_nftset_cache = catalog_mod.parse_dnsmasq_nftset_support(out);
+	return _dnsmasq_nftset_cache;
+}
+
+function build_preview_inproc(u) {
+	let cfg = topo.load_config(u);
+	let netifd = hw.read_netifd_interfaces();
+	let fe_tel = hw.read_fe_telemetry();
+	let ew = topo.discover_existing_wans(u, netifd, cfg);
+	let env = {
+		present_ports: topo.present_lan_ports(),
+		iptv_v2: topo.inspect_iptv_v2(u),
+		qos_v2: topo.inspect_qos_v2(u),
+		pon_bridge: topo.inspect_pon_bridge(u),
+		unmanaged_network: topo.inspect_unmanaged_network(u),
+		existing_wans: ew.by_iface,
+		netdevs: hw.read_existing_netdevs(),
+		has_kmod_macvlan: hw.has_kmod_macvlan(),
+		macvlan_hw_offload: hw.detect_macvlan_hw_offload(fe_tel, null).supported
+	};
+	let compiled = topo.compile_topology(cfg, env);
+	let trk = hw.read_trackd_state();
+	let health = trk.wans || {};
+	let prt = trk.pools || {};
+	let app_cat = catalog_mod.load_app_catalog();
+	let sd_info = catalog_mod.resolve_wan_split_dns(compiled, netifd, health);
+	let ap_st = autopilot.load_autopilot_state();
+	let ap_vrules = autopilot.build_autopilot_virtual_rules(ap_st, cfg, health);
+	let dm = catalog_mod.render_dnsmasq_nftset_conf(compiled, cfg, app_cat, sd_info, health, ap_vrules, {
+		nftset_supported: probe_dnsmasq_nftset()
+	});
+	if (dm.warning)
+		push(compiled.warnings, dm.warning);
+	let nft_text = nft.render_nft_ruleset(compiled, cfg, health, {
+		hot_reload: false,
+		pool_runtimes: prt,
+		catalog: app_cat,
+		split_dns_pins: dm.output_pins,
+		tcn_factors: trk.tcn_factors || {},
+		autopilot_vrules: ap_vrules
+	});
+	let ip_rules = nft.build_ip_rules(compiled);
+	return {
+		ok: compiled.ok,
+		errors: compiled.errors,
+		warnings: compiled.warnings,
+		plan: compiled.plan,
+		service_meta: compiled.service_meta,
+		ip_rules: ip_rules,
+		nft_preview: nft_text,
+		dnsmasq_preview: dm.conf,
+		split_dns_rules: dm.split_dns_rules,
+		split_dns_info: sd_info
+	};
 }
 
 function spawn_bg(cmd) {
@@ -457,7 +527,8 @@ return {
 
 		preview: {
 			call: function() {
-				return run_json([APPLY_BIN, 'preview']);
+				let u = cursor();
+				return build_preview_inproc(u);
 			}
 		},
 

@@ -2254,7 +2254,7 @@ msgstr "智能均衡叠加"
 msgid "Smart Spill"
 msgstr "满载溢流"
 
-msgid "Software"
+msgid "SW Forwarding"
 msgstr "软件转发"
 
 msgid "Standby — Enable to Activate"

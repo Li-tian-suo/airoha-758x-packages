@@ -196,6 +196,7 @@ return view.extend({
 				function(next) { renderLiveDos(next); },
 				formNode,
 				{
+					statusScope: 'dos',
 					extraControls: [
 						function(refreshFn) {
 							lastRefresh = refreshFn;

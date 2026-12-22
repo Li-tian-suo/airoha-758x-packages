@@ -94,12 +94,25 @@ function find_pon_data_path() {
 	return '/sys/bus/platform/devices/xpon/data_path';
 }
 
+let _soc_ctl_checked = false;
+let _soc_ctl_bin = null;
+let _xpon_state_cache = { ts: 0, data: null };
+let _ft_cache = { ts: 0, data: null };
+
+function invalidate_caches() {
+	_xpon_state_cache = { ts: 0, data: null };
+	_ft_cache = { ts: 0, data: null };
+}
+
 function run_soc_ctl(args) {
-	let cli = access('/usr/sbin/airoha-soc-ctl', 'x') ? '/usr/sbin/airoha-soc-ctl' :
-		  (access('/usr/bin/airoha-soc-ctl', 'x') ? '/usr/bin/airoha-soc-ctl' : null);
-	if (!cli)
+	if (!_soc_ctl_checked) {
+		_soc_ctl_checked = true;
+		_soc_ctl_bin = access('/usr/sbin/airoha-soc-ctl', 'x') ? '/usr/sbin/airoha-soc-ctl' :
+			(access('/usr/bin/airoha-soc-ctl', 'x') ? '/usr/bin/airoha-soc-ctl' : null);
+	}
+	if (!_soc_ctl_bin)
 		return null;
-	let out = run_capture(cli + ' --json ' + args + ' 2>&1');
+	let out = run_capture(_soc_ctl_bin + ' --json ' + args + ' 2>&1');
 	if (!out || trim(out) == '')
 		return null;
 	try {
@@ -111,12 +124,19 @@ function run_soc_ctl(args) {
 }
 
 function read_telemetry() {
+	let now_s = time();
 	let fe_dir = find_fe_debug_dir();
 	let fe_state = pb.parse_fe_state(readfile(fe_dir + '/state'));
 	let fe_flows = pb.parse_fe_bridge_flows(readfile(fe_dir + '/flows') ?? readfile(fe_dir + '/bind'));
 	if (!fe_state.available) {
 		let ppe_ov = run_soc_ctl('ppe overview');
-		let xp_st = run_soc_ctl('xpon state');
+		let xp_st;
+		if (_xpon_state_cache.ts > 0 && (now_s - _xpon_state_cache.ts) < 5) {
+			xp_st = _xpon_state_cache.data;
+		} else {
+			xp_st = run_soc_ctl('xpon state');
+			_xpon_state_cache = { ts: now_s, data: xp_st };
+		}
 		if (ppe_ov != null || access('/sys/kernel/debug/ppe/bind', 'r')) {
 			fe_state.available = true;
 			fe_state.enabled = true;
@@ -140,22 +160,28 @@ function read_telemetry() {
 				fe_state.bindings = fe_flows.total;
 		}
 	}
-	let ft_inet_json = run_capture('/usr/sbin/nft --terse --json list flowtables inet 2>/dev/null');
-	let ft_br_json = run_capture('/usr/sbin/nft --terse --json list flowtables bridge 2>/dev/null');
-	let ft_text = '';
-	if (!fe_state.available || fe_state.bindings == 0)
-		ft_text = run_capture('/usr/sbin/nft list flowtables inet 2>/dev/null; /usr/sbin/nft list flowtables bridge 2>/dev/null');
-	let ft = pb.parse_flowtables(ft_inet_json, fe_state, ft_text);
-	let ft_br = pb.parse_flowtables(ft_br_json, fe_state, ft_text);
-	if (ft_br.available) {
-		ft.available = true;
-		if (ft_br.hw_offload)
-			ft.hw_offload = true;
-		for (let d in ft_br.devices)
-			if (index(ft.devices, d) < 0)
-				push(ft.devices, d);
-		for (let f in ft_br.flowtables)
-			push(ft.flowtables, f);
+	let ft;
+	if (_ft_cache.data != null && (now_s - _ft_cache.ts) < 8) {
+		ft = _ft_cache.data;
+	} else {
+		let ft_inet_json = run_capture('/usr/sbin/nft --terse --json list flowtables inet 2>/dev/null');
+		let ft_br_json = run_capture('/usr/sbin/nft --terse --json list flowtables bridge 2>/dev/null');
+		let ft_text = '';
+		if (!fe_state.available || fe_state.bindings == 0)
+			ft_text = run_capture('/usr/sbin/nft list flowtables inet 2>/dev/null; /usr/sbin/nft list flowtables bridge 2>/dev/null');
+		ft = pb.parse_flowtables(ft_inet_json, fe_state, ft_text);
+		let ft_br = pb.parse_flowtables(ft_br_json, fe_state, ft_text);
+		if (ft_br.available) {
+			ft.available = true;
+			if (ft_br.hw_offload)
+				ft.hw_offload = true;
+			for (let d in ft_br.devices)
+				if (index(ft.devices, d) < 0)
+					push(ft.devices, d);
+			for (let f in ft_br.flowtables)
+				push(ft.flowtables, f);
+		}
+		_ft_cache = { ts: now_s, data: ft };
 	}
 	let pon_dp = pb.parse_pon_data_path(readfile(find_pon_data_path()));
 	let mcast_raw = read_trim(pb.MCAST_HW_SYSFS);
@@ -686,10 +712,12 @@ function rpc_save_config(req) {
 		u.set('airoha_pon_bridge', bid, 'igmp_snooping', pb.is_truthy(b.igmp_snooping ?? '0') ? '1' : '0');
 	}
 	u.commit('airoha_pon_bridge');
+	invalidate_caches();
 	return { ok: true, warnings: check.warnings };
 }
 
 function rpc_apply() {
+	invalidate_caches();
 	let u = cursor();
 	let cfg = pb.load_config(u);
 	let tel = read_telemetry();
@@ -724,6 +752,7 @@ function rpc_apply() {
 }
 
 function rpc_rollback() {
+	invalidate_caches();
 	let u = cursor();
 	if (u.load('airoha_pon_bridge')) {
 		u.set('airoha_pon_bridge', 'global', 'global');
@@ -740,6 +769,7 @@ function rpc_rollback() {
 }
 
 function rpc_apply_sysfs() {
+	invalidate_caches();
 	let u = cursor();
 	let cfg = pb.load_config(u);
 	if (!cfg.global.enabled)

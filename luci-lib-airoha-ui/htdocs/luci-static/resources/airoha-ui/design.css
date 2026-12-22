@@ -13,8 +13,8 @@
 
 .ah-page,
 .ah-widget {
-	--ah-font: var(--v-font, "Plus Jakarta Sans", "Inter", "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-	--ah-mono: var(--v-mono, "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+	--ah-font: var(--v-font, "Plus Jakarta Sans", "Inter", "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+	--ah-mono: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", monospace;
 
 	/* 8px spatial scale */
 	--ah-sp-1: 4px;
@@ -32,32 +32,40 @@
 	--ah-r-pill: 999px;
 
 	/* Light neutral palette (default) */
-	--ah-canvas: var(--v-bg, var(--background-color-low, #f5f5f7));
+	--ah-canvas: var(--v-bg, var(--background-color, var(--background-color-low, #f5f5f7)));
 	--ah-surface: var(--v-surface, var(--surface-color, var(--background-color-high, #ffffff)));
 	--ah-elevated: var(--v-surface-3, var(--surface-muted, #f2f2f5));
 	--ah-hover: rgba(15, 23, 42, 0.035);
-	--ah-line: var(--v-line, rgba(15, 23, 42, 0.07));
-	--ah-line-strong: var(--v-line-2, rgba(15, 23, 42, 0.13));
-	--ah-shadow: var(--v-shadow, 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03));
+	--ah-line: var(--v-line, var(--border-color, rgba(15, 23, 42, 0.07)));
+	--ah-line-strong: var(--v-line-2, var(--control-border, rgba(15, 23, 42, 0.13)));
+	--ah-shadow: var(--v-shadow, var(--section-shadow, 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03)));
 
 	/* Text hierarchy */
 	--ah-text: var(--v-text, var(--text-strong, var(--text-color-highest, #111827)));
-	--ah-text-2: var(--v-text-2, var(--text-color-high, #4b5563));
+	--ah-text-2: var(--v-text-2, var(--text-color, var(--text-color-high, #4b5563)));
 	--ah-text-3: var(--v-text-3, var(--muted-text, var(--text-color-medium, #71717a)));
 
 	/* Single product accent (<= 5% area) */
 	--ah-accent: var(--v-accent-text, var(--primary, var(--primary-color-high, #2563eb)));
 	--ah-accent-fill: var(--v-accent-fill, var(--primary, var(--primary-color-high, #2563eb)));
-	--ah-accent-ink: var(--v-accent-fill-ink, var(--on-primary-color, #ffffff));
-	--ah-accent-soft: var(--v-accent-soft, rgba(37, 99, 235, 0.10));
+	--ah-accent-ink: var(--v-accent-fill-ink, var(--text-on-accent, var(--on-primary-color, #ffffff)));
+	--ah-accent-soft: var(--v-accent-soft, color-mix(in srgb, var(--ah-accent) 11%, transparent));
 
-	/* Desaturated semantic states */
-	--ah-ok: #059669;
-	--ah-ok-soft: rgba(5, 150, 105, 0.10);
-	--ah-warn: #d97706;
-	--ah-warn-soft: rgba(217, 119, 6, 0.11);
-	--ah-err: #e11d48;
-	--ah-err-soft: rgba(225, 29, 72, 0.10);
+	/* Desaturated semantic states (inherit Vantage tokens cleanly) */
+	--ah-ok: var(--v-ok, #059669);
+	--ah-ok-soft: var(--v-ok-soft, rgba(5, 150, 105, 0.10));
+	--ah-warn: var(--v-warn, #d97706);
+	--ah-warn-soft: var(--v-warn-soft, rgba(217, 119, 6, 0.11));
+	--ah-err: var(--v-err, #e11d48);
+	--ah-err-soft: var(--v-err-soft, rgba(225, 29, 72, 0.10));
+	--ah-info: var(--v-info, #1c64c4);
+	--ah-info-soft: var(--v-info-soft, rgba(28, 100, 196, 0.10));
+	--ah-chart-1: var(--v-chart-1, #2563eb);
+	--ah-chart-2: var(--v-chart-2, #059669);
+	--ah-chart-3: var(--v-chart-3, #d97706);
+	--ah-chart-4: var(--v-chart-4, #0891b2);
+	--ah-chart-5: var(--v-chart-5, #7c3aed);
+	--ah-chart-6: var(--v-chart-6, #e11d48);
 
 	font-family: var(--ah-font);
 	color: var(--ah-text);
@@ -83,25 +91,27 @@ html[data-argon-mode="dark"] .ah-page,
 html[data-argon-mode="dark"] .ah-widget,
 body.dark .ah-page,
 body.dark .ah-widget {
-	--ah-canvas: var(--v-bg, #0d0d0f);
+	--ah-canvas: var(--v-bg, var(--background-color, #0d0d0f));
 	--ah-surface: var(--v-surface, var(--surface-color, #161618));
 	--ah-elevated: var(--v-surface-3, var(--surface-muted, #222225));
 	--ah-hover: rgba(255, 255, 255, 0.04);
-	--ah-line: var(--v-line, rgba(255, 255, 255, 0.06));
-	--ah-line-strong: var(--v-line-2, rgba(255, 255, 255, 0.12));
-	--ah-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 18px rgba(0, 0, 0, 0.22);
-	--ah-text: var(--v-text, #fafafa);
-	--ah-text-2: var(--v-text-2, #a1a1aa);
-	--ah-text-3: var(--v-text-3, #71717a);
-	--ah-accent: var(--v-accent-text, var(--primary, #60a5fa));
+	--ah-line: var(--v-line, var(--border-color, rgba(255, 255, 255, 0.06)));
+	--ah-line-strong: var(--v-line-2, var(--control-border, rgba(255, 255, 255, 0.12)));
+	--ah-shadow: var(--v-shadow, 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 18px rgba(0, 0, 0, 0.22));
+	--ah-text: var(--v-text, var(--text-strong, #fafafa));
+	--ah-text-2: var(--v-text-2, var(--text-color, #a1a1aa));
+	--ah-text-3: var(--v-text-3, var(--muted-text, #71717a));
+	--ah-accent: var(--v-accent-text, var(--dark-link-color, var(--primary, #60a5fa)));
 	--ah-accent-fill: var(--v-accent-fill, var(--primary, #3b82f6));
-	--ah-accent-soft: var(--v-accent-soft, rgba(96, 165, 250, 0.14));
-	--ah-ok: #34d399;
-	--ah-ok-soft: rgba(52, 211, 153, 0.12);
-	--ah-warn: #fbbf24;
-	--ah-warn-soft: rgba(251, 191, 36, 0.12);
-	--ah-err: #fb7185;
-	--ah-err-soft: rgba(251, 113, 133, 0.12);
+	--ah-accent-soft: var(--v-accent-soft, color-mix(in srgb, var(--ah-accent) 16%, transparent));
+	--ah-ok: var(--v-ok, #34d399);
+	--ah-ok-soft: var(--v-ok-soft, rgba(52, 211, 153, 0.12));
+	--ah-warn: var(--v-warn, #fbbf24);
+	--ah-warn-soft: var(--v-warn-soft, rgba(251, 191, 36, 0.12));
+	--ah-err: var(--v-err, #fb7185);
+	--ah-err-soft: var(--v-err-soft, rgba(251, 113, 133, 0.12));
+	--ah-info: var(--v-info, #6cb4ff);
+	--ah-info-soft: var(--v-info-soft, rgba(108, 180, 255, 0.12));
 }
 
 @media (prefers-color-scheme: dark) {
@@ -109,25 +119,27 @@ body.dark .ah-widget {
 	html[data-argon-mode="normal"] .ah-widget,
 	html[data-vt-look-theme]:not([data-darkmode="false"]) .ah-page,
 	html[data-vt-look-theme]:not([data-darkmode="false"]) .ah-widget {
-		--ah-canvas: var(--v-bg, #0d0d0f);
+		--ah-canvas: var(--v-bg, var(--background-color, #0d0d0f));
 		--ah-surface: var(--v-surface, var(--surface-color, #161618));
 		--ah-elevated: var(--v-surface-3, var(--surface-muted, #222225));
 		--ah-hover: rgba(255, 255, 255, 0.04);
-		--ah-line: var(--v-line, rgba(255, 255, 255, 0.06));
-		--ah-line-strong: var(--v-line-2, rgba(255, 255, 255, 0.12));
-		--ah-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 18px rgba(0, 0, 0, 0.22);
-		--ah-text: var(--v-text, #fafafa);
-		--ah-text-2: var(--v-text-2, #a1a1aa);
-		--ah-text-3: var(--v-text-3, #71717a);
-		--ah-accent: var(--v-accent-text, var(--primary, #60a5fa));
+		--ah-line: var(--v-line, var(--border-color, rgba(255, 255, 255, 0.06)));
+		--ah-line-strong: var(--v-line-2, var(--control-border, rgba(255, 255, 255, 0.12)));
+		--ah-shadow: var(--v-shadow, 0 1px 2px rgba(0, 0, 0, 0.28), 0 6px 18px rgba(0, 0, 0, 0.22));
+		--ah-text: var(--v-text, var(--text-strong, #fafafa));
+		--ah-text-2: var(--v-text-2, var(--text-color, #a1a1aa));
+		--ah-text-3: var(--v-text-3, var(--muted-text, #71717a));
+		--ah-accent: var(--v-accent-text, var(--dark-link-color, var(--primary, #60a5fa)));
 		--ah-accent-fill: var(--v-accent-fill, var(--primary, #3b82f6));
-		--ah-accent-soft: var(--v-accent-soft, rgba(96, 165, 250, 0.14));
-		--ah-ok: #34d399;
-		--ah-ok-soft: rgba(52, 211, 153, 0.12);
-		--ah-warn: #fbbf24;
-		--ah-warn-soft: rgba(251, 191, 36, 0.12);
-		--ah-err: #fb7185;
-		--ah-err-soft: rgba(251, 113, 133, 0.12);
+		--ah-accent-soft: var(--v-accent-soft, color-mix(in srgb, var(--ah-accent) 16%, transparent));
+		--ah-ok: var(--v-ok, #34d399);
+		--ah-ok-soft: var(--v-ok-soft, rgba(52, 211, 153, 0.12));
+		--ah-warn: var(--v-warn, #fbbf24);
+		--ah-warn-soft: var(--v-warn-soft, rgba(251, 191, 36, 0.12));
+		--ah-err: var(--v-err, #fb7185);
+		--ah-err-soft: var(--v-err-soft, rgba(251, 113, 133, 0.12));
+		--ah-info: var(--v-info, #6cb4ff);
+		--ah-info-soft: var(--v-info-soft, rgba(108, 180, 255, 0.12));
 	}
 }
 
@@ -153,6 +165,36 @@ body.dark .ah-widget {
 	flex-direction: column;
 	gap: var(--ah-sp-4);
 	padding: var(--ah-sp-2) 0 var(--ah-sp-6);
+}
+
+/* Argon compatibility resets (prevent global h2/h3/h4 card chrome, button 2.5rem height, checkbox float) */
+html[data-argon-mode] #view > .ah-page {
+	gap: var(--ah-sp-4);
+}
+.ah-page h2,
+.ah-page h3,
+.ah-page h4,
+.ah-widget h2,
+.ah-widget h3,
+.ah-widget h4 {
+	padding: 0;
+	border: 0;
+	border-radius: 0;
+	background: none;
+	box-shadow: none;
+	width: auto;
+}
+html[data-argon-mode] :is(.ah-page, .ah-widget) label > input[type="checkbox"],
+html[data-argon-mode] :is(.ah-page, .ah-widget) label > input[type="radio"] {
+	position: static;
+	top: auto;
+	right: auto;
+	margin: 0;
+	vertical-align: middle;
+	flex: none;
+}
+html[data-argon-mode] .ah-page select {
+	padding-right: 2.25rem;
 }
 
 /* Page header */
@@ -195,6 +237,18 @@ body.dark .ah-widget {
 	letter-spacing: -0.02em;
 	color: var(--ah-text);
 	line-height: 1.25;
+}
+
+.ah-header h2.ah-title.vt-repeat {
+	position: static !important;
+	width: auto !important;
+	height: auto !important;
+	min-height: 0 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+	overflow: visible !important;
+	clip-path: none !important;
+	white-space: normal !important;
 }
 
 .ah-subtitle {
@@ -420,8 +474,12 @@ body.dark .ah-widget {
 	font-family: inherit;
 	font-size: 13px;
 	font-weight: 500;
+	line-height: 1.35;
+	height: auto;
+	min-height: 0;
 	padding: 5px 14px;
 	border-radius: var(--ah-r-pill);
+	box-shadow: none;
 	cursor: pointer;
 	display: inline-flex;
 	align-items: center;
@@ -546,17 +604,35 @@ body.dark .ah-widget {
 .ah-page textarea,
 .ah-input {
 	width: 100%;
+	max-width: none;
+	height: auto;
 	min-height: 34px;
 	padding: 6px 10px;
 	border-radius: var(--ah-r-ctl);
 	border: 1px solid var(--ah-line-strong);
-	background: var(--ah-elevated);
+	background-color: var(--ah-elevated);
 	color: var(--ah-text);
 	font-family: inherit;
 	font-size: 13px;
 	line-height: 1.4;
 	outline: none;
-	transition: border-color 140ms ease, background 140ms ease;
+	box-shadow: none;
+	transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ah-page select {
+	padding-right: 28px;
+}
+
+.ah-card-compact .ah-row > select {
+	min-height: 30px;
+	height: 30px;
+	padding: 3px 28px 3px 10px;
+}
+
+.ah-card-compact .ah-row > .ah-btn-sm {
+	height: 30px;
+	min-height: 30px;
 }
 
 .ah-page textarea {
@@ -570,7 +646,7 @@ body.dark .ah-widget {
 .ah-page select:focus,
 .ah-page textarea:focus {
 	border-color: var(--ah-accent);
-	background: var(--ah-surface);
+	background-color: var(--ah-surface);
 }
 
 .ah-check {
@@ -761,11 +837,59 @@ body.dark .ah-widget {
 	border-bottom-right-radius: var(--ah-r-pill);
 }
 
+.ah-sparkline-wrap {
+	position: relative;
+	width: 100%;
+	height: 44px;
+	padding: 0 5px;
+	box-sizing: border-box;
+	overflow: visible;
+}
+
+.ah-sparkline-stage {
+	position: relative;
+	width: 100%;
+	height: 100%;
+	overflow: visible;
+}
+
 .ah-sparkline {
 	width: 100%;
 	height: 44px;
 	display: block;
 	overflow: visible;
+}
+
+.ah-sparkline-stage > .ah-sparkline {
+	height: 100%;
+}
+
+.ah-sparkline-guide {
+	position: absolute;
+	bottom: 1px;
+	width: 0;
+	border-left: 1px dashed var(--ah-accent);
+	opacity: 0.28;
+	transform: translateX(-0.5px);
+	pointer-events: none;
+}
+
+.ah-sparkline-dot {
+	position: absolute;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--ah-surface);
+	border: 1.75px solid var(--ah-accent);
+	transform: translate(-50%, -50%);
+	pointer-events: none;
+	box-sizing: border-box;
+}
+
+.ah-sparkline-dot-sm {
+	width: 7px;
+	height: 7px;
+	border-width: 1.5px;
 }
 
 .ah-state-rail {
@@ -802,6 +926,10 @@ body.dark .ah-widget {
 
 /* Mode / option selector cards */
 .ah-choice-card {
+	height: auto;
+	min-height: 0;
+	line-height: 1.4;
+	text-align: left;
 	padding: var(--ah-sp-4);
 	border-radius: var(--ah-r-inner);
 	background: var(--ah-elevated);
@@ -882,6 +1010,13 @@ body.dark .ah-widget {
 	display: inline-flex;
 	align-items: center;
 	gap: 8px;
+	height: auto;
+	min-height: 0;
+	line-height: 1.3;
+	border: 0;
+	padding: 0;
+	background: transparent;
+	box-shadow: none;
 	cursor: pointer;
 	user-select: none;
 }
@@ -983,8 +1118,12 @@ body.dark .ah-widget {
 	font-family: inherit;
 	font-size: 12px;
 	font-weight: 500;
+	line-height: 1.35;
+	height: auto;
+	min-height: 0;
 	padding: 4px 10px;
 	border-radius: var(--ah-r-pill);
+	box-shadow: none;
 	cursor: pointer;
 	font-variant-numeric: tabular-nums;
 	transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -1117,10 +1256,24 @@ body.dark .ah-widget {
 }
 
 /* Dual-series SVG chart */
+.ah-chart-wrap {
+	position: relative;
+	width: 100%;
+	height: 140px;
+	padding: 0 6px;
+	box-sizing: border-box;
+	overflow: visible;
+}
+
 .ah-chart-svg {
 	width: 100%;
 	height: 140px;
 	display: block;
+	overflow: visible;
+}
+
+.ah-sparkline-stage > .ah-chart-svg {
+	height: 100%;
 }
 
 /* Native LuCI CBI form.Map integration card */

@@ -313,14 +313,21 @@ function ensureMenuFresh() {
 	}).catch(function() {});
 }
 
+var MW_CSS_VER = '20261222b';
+
 function ensureCss() {
 	ensureMenuFresh();
-	if (document.getElementById('airoha-multiwan-css'))
+	var href = L.resource('airoha-multiwan/common.css') + '?v=' + MW_CSS_VER;
+	var existing = document.getElementById('airoha-multiwan-css');
+	if (existing) {
+		if (existing.getAttribute('href') !== href)
+			existing.setAttribute('href', href);
 		return;
+	}
 	var link = document.createElement('link');
 	link.id = 'airoha-multiwan-css';
 	link.rel = 'stylesheet';
-	link.href = L.resource('airoha-multiwan/common.css') + '?v=20261217v240r9';
+	link.href = href;
 	document.head.appendChild(link);
 }
 

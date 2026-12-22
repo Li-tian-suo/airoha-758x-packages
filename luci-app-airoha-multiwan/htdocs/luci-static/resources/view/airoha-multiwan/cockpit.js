@@ -6,6 +6,35 @@
 'require airoha-multiwan.common as mw';
 'require airoha-multiwan.charts as charts';
 
+var MW_CACHE_KEY = 'ah_mwan_cockpit_v1';
+
+function readCockpitCache() {
+	try {
+		if (!window.sessionStorage)
+			return null;
+		var raw = window.sessionStorage.getItem(MW_CACHE_KEY);
+		if (!raw)
+			return null;
+		var obj = JSON.parse(raw);
+		if (!obj || !obj.d || (Date.now() - (obj.ts || 0)) > 300000)
+			return null;
+		return obj.d;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeCockpitCache(arr) {
+	try {
+		if (!window.sessionStorage || !arr || !arr[0] || !arr[0].ok)
+			return;
+		window.sessionStorage.setItem(MW_CACHE_KEY, JSON.stringify({
+			ts: Date.now(),
+			d: [ arr[0], arr[1] || {}, arr[2] || null, arr[3] || {}, arr[4] || null ]
+		}));
+	} catch (e) {}
+}
+
 return view.extend({
 	handleSaveApply: null,
 	handleSave: null,
@@ -13,6 +42,9 @@ return view.extend({
 
 	load: function() {
 		mw.ensureCss();
+		var cached = readCockpitCache();
+		if (cached)
+			return Promise.resolve([ cached[0], cached[1], cached[2], cached[3], cached[4], true ]);
 		return Promise.all([ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ]).then(function(triple) {
 			var st0 = triple[0] || {};
 			if (mw.getUiMode(st0) === 'pro') {
@@ -20,10 +52,14 @@ return view.extend({
 					mw.callLearnStatus().catch(function() { return {}; }),
 					mw.callProInspect().catch(function() { return null; })
 				]).then(function(extra) {
-					return [ triple[0], triple[1], extra[0], triple[2], extra[1] ];
+					var res = [ triple[0], triple[1], extra[0], triple[2], extra[1], false ];
+					writeCockpitCache(res);
+					return res;
 				});
 			}
-			return [ triple[0], triple[1], null, triple[2], null ];
+			var res = [ triple[0], triple[1], null, triple[2], null, false ];
+			writeCockpitCache(res);
+			return res;
 		});
 	},
 
@@ -652,14 +688,14 @@ return view.extend({
 
 		/* 3. Interactive SVG Traffic Steering Pipeline */
 		var pipeSources = [
-			{ id: 'src_lan', title: _('LAN Clients & Rules'), sub: (cfg.rules || []).filter(function(r) { return r.enabled; }).length + ' ' + _('active rules'), color: '#5e72e4' }
+			{ id: 'src_lan', title: _('LAN Clients & Rules'), sub: (cfg.rules || []).filter(function(r) { return r.enabled; }).length + ' ' + _('active rules'), color: 'var(--mw-accent)' }
 		];
 		if (g.p2p_accel_enabled) {
 			pipeSources.push({
 				id: 'src_p2p',
 				title: _('P2P / Multi-Thread'),
 				sub: mw.fmtCount(tSum.p2p_packets || 0) + ' pkts · ' + (tSum.p2p_ep_count || 0) + ' eps',
-				color: '#fb6340'
+				color: 'var(--mw-warn)'
 			});
 		}
 
@@ -675,11 +711,11 @@ return view.extend({
 				id: 'pool_' + p.id,
 				title: p.name || p.id,
 				sub: sub,
-				color: prt.overflow_active ? '#fb6340' : '#11cdef'
+				color: prt.overflow_active ? 'var(--mw-warn)' : 'var(--mw-info)'
 			};
 		});
 		if (!pipePools.length) {
-			pipePools.push({ id: 'pool_main', title: _('Main Routing Table'), sub: _('Direct Metric'), color: '#626f80' });
+			pipePools.push({ id: 'pool_main', title: _('Main Routing Table'), sub: _('Direct Metric'), color: 'var(--mw-muted)' });
 		}
 
 		var pipeWans = wanList.map(function(w) {
@@ -695,10 +731,10 @@ return view.extend({
 		var pipeEdges = [];
 		pipePools.forEach(function(pp) {
 			var isDef = (pp.id === 'pool_' + g.default_pool) || !g.default_pool;
-			pipeEdges.push({ from: 'src_lan', to: pp.id, weight_pct: isDef ? 55 : 25, color: '#5e72e4', active: true });
+			pipeEdges.push({ from: 'src_lan', to: pp.id, weight_pct: isDef ? 55 : 25, color: 'var(--mw-accent)', active: true });
 		});
 		if (g.p2p_accel_enabled && g.p2p_accel_pool) {
-			pipeEdges.push({ from: 'src_p2p', to: 'pool_' + g.p2p_accel_pool, weight_pct: 45, color: '#fb6340', active: (tSum.p2p_packets || 0) > 0, dashed: true });
+			pipeEdges.push({ from: 'src_p2p', to: 'pool_' + g.p2p_accel_pool, weight_pct: 45, color: 'var(--mw-warn)', active: (tSum.p2p_packets || 0) > 0, dashed: true });
 		}
 		if (enabledPools.length) {
 			enabledPools.forEach(function(p) {
@@ -1359,7 +1395,7 @@ return view.extend({
 						E('div', { 'class': 'mw-hero-pills' }, [
 							mw.badge(mw.scenePresetLabel(g.scene_preset), 'accent'),
 							mw.badge(_('Lines Online') + ' ' + onlineCnt + '/' + wanList.length, onlineCnt > 0 ? 'good' : ''),
-							mw.badge(ft.hw_offload ? _('0% CPU Offload') : _('Software'), ft.hw_offload ? 'good' : 'warn'),
+							mw.badge(ft.hw_offload ? _('0% CPU Offload') : _('SW Forwarding'), ft.hw_offload ? 'good' : 'warn'),
 							mw.badge(g.autopilot_enabled ? _('Auto-Pilot On') : _('Auto-Pilot Off'), g.autopilot_enabled ? 'info' : '')
 						])
 					])
@@ -1828,6 +1864,7 @@ return view.extend({
 		var lrn0 = (initial && initial[2]) || null;
 		var ap0 = (initial && initial[3]) || {};
 		var insp0 = (initial && initial[4]) || null;
+		var fromCache = !!(initial && initial[5]);
 		var g = (st0.config && st0.config.global) || {};
 		var initMode = mw.getUiMode(st0);
 		var state = {
@@ -1939,14 +1976,46 @@ return view.extend({
 		renderHeader();
 		this.rerender(state, { forceDetail: true });
 
+		var pollInFlight = false;
+		function refreshFullNow(forceDetail) {
+			if (pollInFlight)
+				return Promise.resolve();
+			pollInFlight = true;
+			var reqs = [ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ];
+			if (state.uiMode === 'pro') {
+				reqs.push(mw.callLearnStatus().catch(function() { return {}; }));
+				reqs.push(mw.callProInspect().catch(function() { return null; }));
+			}
+			return Promise.all(reqs).then(function(res) {
+				if (res[0] && res[0].ok) state.status = res[0];
+				if (res[1] && res[1].ok) state.telemetry = res[1];
+				if (res[2] && res[2].ok) state.autopilot = res[2];
+				if (res[3] && res[3].ok) {
+					state.learn = res[3];
+					state.learnLoaded = true;
+				}
+				if (res[4])
+					state.proInspect = res[4];
+				writeCockpitCache([ state.status, state.telemetry, state.learnLoaded ? state.learn : null, state.autopilot, state.proInspect ]);
+				renderHeader();
+				self.rerender(state, { liveOnly: false, forceDetail: !!forceDetail });
+			}, function() {}).finally(function() {
+				pollInFlight = false;
+			});
+		}
+
+		if (fromCache)
+			refreshFullNow(false);
+
 		/* Adaptive visibility-aware polling: slow & quiet in standby, fast live-slot-only updates when active */
 		var pollSec = g.enabled ? Math.max(3, Math.min(10, Number(g.telemetry_interval) || 3)) : 12;
 		poll.add(function() {
-			if (document.hidden)
+			if (document.hidden || pollInFlight)
 				return Promise.resolve();
 			state.tick++;
 			var curG = (state.status && state.status.config && state.status.config.global) || g;
 			if (!curG.enabled) {
+				pollInFlight = true;
 				return mw.callTelemetry().then(function(t) {
 					if (!t || !t.ok)
 						return;
@@ -1956,31 +2025,29 @@ return view.extend({
 						state.lastIdleFlows = nf;
 						self.rerender(state, { liveOnly: true });
 					}
-				}, function() {});
+				}, function() {}).finally(function() {
+					pollInFlight = false;
+				});
 			}
 			var needFull = (state.tick % 5 === 0);
 			if (!needFull) {
+				pollInFlight = true;
 				return mw.callTelemetry().then(function(t) {
 					if (t && t.ok) {
 						state.telemetry = t;
 						self.rerender(state, { liveOnly: true });
 					}
-				}, function() {});
+				}, function() {}).finally(function() {
+					pollInFlight = false;
+				});
 			}
-			var reqs = [ mw.callStatus(), mw.callTelemetry(), mw.callAutopilotStatus() ];
-			if (state.uiMode === 'pro')
-				reqs.push(mw.callLearnStatus());
-			return Promise.all(reqs).then(function(res) {
-				if (res[0] && res[0].ok) state.status = res[0];
-				if (res[1] && res[1].ok) state.telemetry = res[1];
-				if (res[2] && res[2].ok) state.autopilot = res[2];
-				if (res[3] && res[3].ok) {
-					state.learn = res[3];
-					state.learnLoaded = true;
-				}
-				self.rerender(state, { liveOnly: false });
-			}, function() {});
+			return refreshFullNow(false);
 		}, pollSec);
+
+		document.addEventListener('visibilitychange', function() {
+			if (!document.hidden && !pollInFlight)
+				refreshFullNow(false);
+		});
 
 		return rootEl;
 	}

@@ -431,7 +431,7 @@ return view.extend({
 		var combinedLive = E('div', {}, [ liveMount, npuMount ]);
 
 		function triggerRefresh() {
-			q.callStatus().then(function(next) {
+			q.callStatusScoped('offload').then(function(next) {
 				if (next) renderLiveOffload(liveMount, next, triggerRefresh);
 			});
 		}
@@ -445,7 +445,7 @@ return view.extend({
 				refreshNpu();
 			},
 			null,
-			{ hideApply: true }
+			{ hideApply: true, statusScope: 'offload' }
 		);
 	}
 });

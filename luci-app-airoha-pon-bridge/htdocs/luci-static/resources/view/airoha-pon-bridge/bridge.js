@@ -39,14 +39,22 @@ var callRollback = rpc.declare({
 	expect: {}
 });
 
+var PB_CSS_VER = '20261222b';
+var PB_CACHE_KEY = 'ah_pon_bridge_v1';
+
 function ensureCss() {
 	ahui.loadCss();
-	if (document.getElementById('airoha-pon-bridge-css'))
+	var href = L.resource('airoha-pon-bridge/common.css') + '?v=' + PB_CSS_VER;
+	var existing = document.getElementById('airoha-pon-bridge-css');
+	if (existing) {
+		if (existing.getAttribute('href') !== href)
+			existing.setAttribute('href', href);
 		return;
+	}
 	var link = document.createElement('link');
 	link.id = 'airoha-pon-bridge-css';
 	link.rel = 'stylesheet';
-	link.href = L.resource('airoha-pon-bridge/common.css') + '?v=1.0.0b';
+	link.href = href;
 	document.head.appendChild(link);
 }
 
@@ -207,7 +215,14 @@ return view.extend({
 
 	load: function() {
 		ensureCss();
-		return callStatus();
+		var cached = ahui.cacheGet(PB_CACHE_KEY, 300000);
+		if (cached && cached.ok)
+			return Promise.resolve({ data: cached, fromCache: true });
+		return callStatus().then(function(res) {
+			if (res && res.ok)
+				ahui.cacheSet(PB_CACHE_KEY, res);
+			return { data: res, fromCache: false };
+		});
 	},
 
 	getDiscoveredVlanItems: function() {
@@ -522,8 +537,11 @@ return view.extend({
 
 	refreshStatus: function(resetDraft) {
 		var self = this;
-		return callStatus().then(function(res) {
+		if (self._refreshInFlight)
+			return self._refreshInFlight;
+		self._refreshInFlight = callStatus().then(function(res) {
 			if (res && res.ok) {
+				ahui.cacheSet(PB_CACHE_KEY, res);
 				self.data = res;
 				if (resetDraft || !self.dirty) {
 					self.draft = cloneObj(res.config);
@@ -532,7 +550,10 @@ return view.extend({
 				}
 				self.renderAll();
 			}
-		}).catch(function() {});
+		}).catch(function() {}).finally(function() {
+			self._refreshInFlight = null;
+		});
+		return self._refreshInFlight;
 	},
 
 	schedulePostApplyRefreshes: function() {
@@ -1534,9 +1555,11 @@ return view.extend({
 		]));
 	},
 
-	render: function(initialData) {
+	render: function(initialLoaded) {
 		var self = this;
 		ensureCss();
+		var fromCache = !!(initialLoaded && initialLoaded.fromCache);
+		var initialData = (initialLoaded && initialLoaded.data !== undefined) ? initialLoaded.data : initialLoaded;
 		this.data = initialData || { config: { global: {}, bridges: [] } };
 		this.draft = cloneObj(this.data.config || {
 			global: {
@@ -1555,11 +1578,18 @@ return view.extend({
 		this.rootEl = E('div', {});
 		this.renderAll();
 
+		if (fromCache)
+			this.refreshStatus(false);
+
 		poll.add(function() {
-			if (self.modalOpen || self.busy)
+			if ((typeof document !== 'undefined' && document.hidden) || self.modalOpen || self.busy)
 				return;
 			return self.refreshStatus(false);
 		}, 5);
+		ahui.onVisible(function() {
+			if (!self.modalOpen && !self.busy)
+				self.refreshStatus(false);
+		});
 
 		return this.rootEl;
 	}

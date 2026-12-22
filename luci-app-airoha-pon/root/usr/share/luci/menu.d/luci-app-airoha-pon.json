@@ -79,21 +79,5 @@
 				"luci-app-airoha-pon"
 			]
 		}
-	},
-	"admin/system/airoha-leds": {
-		"title": "Hardware Breathing LED",
-		"order": 61,
-		"action": {
-			"type": "view",
-			"path": "system/airoha-leds"
-		},
-		"depends": {
-			"acl": [
-				"luci-app-airoha-pon"
-			],
-			"fs": {
-				"/sys/class/pwm/pwmchip0/device/breathing": "file"
-			}
-		}
 	}
 }

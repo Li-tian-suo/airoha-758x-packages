@@ -1,0 +1,117 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# OpenWrt LED trigger handler for Airoha AN7581/AN7583 0-CPU Hardware PWM
+# Breathing Engine. Sourced by /etc/init.d/led load_led() when UCI
+# option trigger 'airoha-breathing' is configured.
+
+BREATH_SYSFS="/sys/class/pwm/pwmchip0/device/breathing"
+BREATH_STATE="/var/run/airoha-led-breathing.state"
+
+airoha_breathing_clamp() {
+	local val="$1" min="$2" max="$3" def="$4"
+	case "$val" in
+		''|*[!0-9]*) val="$def" ;;
+	esac
+	[ "$val" -lt "$min" ] && val="$min"
+	[ "$val" -gt "$max" ] && val="$max"
+	echo "$val"
+}
+
+airoha_breathing_apply() {
+	local cfg="$1"
+	local period_ms step amp gpio_pin cur_trig cur_br
+
+	[ -n "$sysfs" ] && [ -e "/sys/class/leds/${sysfs}/brightness" ] || return 0
+
+	config_get period_ms "$cfg" period_ms "20"
+	config_get step "$cfg" step "10"
+	config_get amp "$cfg" amp "4"
+
+	period_ms="$(airoha_breathing_clamp "$period_ms" 4 1000 20)"
+	step="$(airoha_breathing_clamp "$step" 0 65535 10)"
+	amp="$(airoha_breathing_clamp "$amp" 0 255 4)"
+
+	echo "setting up led ${name} (airoha hardware breathing)"
+
+	# Save prior LED state in /var/run/led.state so removing this UCI rule
+	# restores the LED's boot trigger and brightness cleanly.
+	cur_trig="$(sed -ne 's/^.*\[\(.*\)\].*$/\1/p' "/sys/class/leds/${sysfs}/trigger" 2>/dev/null)"
+	[ -n "$cur_trig" ] || cur_trig="none"
+	cur_br="$(cat "/sys/class/leds/${sysfs}/brightness" 2>/dev/null)"
+	[ -n "$cur_br" ] || cur_br="0"
+	printf "%s\t%s\t%d" "$sysfs" "$cur_trig" "$cur_br" >> /var/run/led.state
+	[ -e "/sys/class/leds/${sysfs}/multi_intensity" ] && {
+		printf "\t%s" "$(sed 's/\ /:/g' "/sys/class/leds/${sysfs}/multi_intensity")" >> /var/run/led.state
+	}
+	printf "\n" >> /var/run/led.state
+
+	# Path A: Use native kernel led_trigger 'airoha-breathing' if compiled in.
+	if grep -qw "airoha-breathing" "/sys/class/leds/${sysfs}/trigger" 2>/dev/null; then
+		if echo "airoha-breathing" > "/sys/class/leds/${sysfs}/trigger" 2>/dev/null; then
+			[ -w "/sys/class/leds/${sysfs}/period_ms" ] && echo "$period_ms" > "/sys/class/leds/${sysfs}/period_ms" 2>/dev/null
+			[ -w "/sys/class/leds/${sysfs}/step" ] && echo "$step" > "/sys/class/leds/${sysfs}/step" 2>/dev/null
+			[ -w "/sys/class/leds/${sysfs}/amp" ] && echo "$amp" > "/sys/class/leds/${sysfs}/amp" 2>/dev/null
+			logger -t led "airoha-breathing: kernel trigger armed '${sysfs}' (period=${period_ms}ms step=${step} amp=${amp})"
+			return 0
+		fi
+		logger -t led "airoha-breathing: kernel trigger rejected '${sysfs}' (non-PWM GPIO or slot/generator conflict)"
+		return 1
+	fi
+
+	# Path B: Direct CPU-to-hardware handoff via pwm-airoha sysfs interface.
+	if [ ! -w "$BREATH_SYSFS" ]; then
+		logger -t led "airoha-breathing: ${BREATH_SYSFS} unavailable for '${sysfs}'"
+		return 1
+	fi
+
+	gpio_pin="$(/usr/libexec/airoha-led-map "$sysfs" 2>/dev/null)"
+	case "$gpio_pin" in
+		''|*[!0-9]*)
+			logger -t led "airoha-breathing: LED '${sysfs}' is not mapped to a PWM-capable AN7581 GPIO"
+			return 1
+			;;
+	esac
+
+	# Detach Linux software LED trigger before muxing pin to hardware PWM.
+	echo "none" > "/sys/class/leds/${sysfs}/trigger" 2>/dev/null
+	echo "0" > "/sys/class/leds/${sysfs}/brightness" 2>/dev/null
+
+	if printf 'gpio %d 1 %d %d %d\n' "$gpio_pin" "$period_ms" "$step" "$amp" > "$BREATH_SYSFS" 2>/dev/null; then
+		# Compatibility guard for pre-fix kernels where gen4..7 wrote the
+		# read-only 0x00b4 alias instead of 0x00b0: detect any newly active
+		# gen4..7 whose read-back amp does not match and program its paired
+		# 0x00b0 byte via gen(g-4) without enabling gen(g-4).
+		local pticks=$((period_ms / 4))
+		[ "$pticks" -lt 1 ] && pticks=1
+		local alloc_gen mirror_gen mirror_en
+		alloc_gen="$(awk -v pt="$pticks" -v st="$step" -v am="$amp" '
+			/^gen[4-7]:/ && $0 ~ ("used=1 period_ticks=" pt " ") && $0 ~ ("breath_en=1 step=" st " ") {
+				sub(/^gen/, "", $1); sub(/:$/, "", $1);
+				if ($0 !~ ("amp=" am "$")) { print $1; exit }
+			}
+		' "$BREATH_SYSFS" 2>/dev/null)"
+		if [ -n "$alloc_gen" ]; then
+			mirror_gen=$((alloc_gen - 4))
+			mirror_en="$(awk -v g="gen${mirror_gen}:" '$1 == g && /breath_en=1/ { print 1 }' "$BREATH_SYSFS" 2>/dev/null)"
+			if [ -z "$mirror_en" ]; then
+				printf '%d 1 0 %d\n' "$mirror_gen" "$amp" > "$BREATH_SYSFS" 2>/dev/null
+				printf '%d 0\n' "$mirror_gen" > "$BREATH_SYSFS" 2>/dev/null
+			fi
+		fi
+
+		# Track active hardware-breathing pin for clean release on reload/turnoff.
+		if [ -f "$BREATH_STATE" ]; then
+			awk -F '\t' -v s="$sysfs" '$1 != s' "$BREATH_STATE" > "${BREATH_STATE}.tmp"
+			mv "${BREATH_STATE}.tmp" "$BREATH_STATE"
+		fi
+		printf "%s\t%d\n" "$sysfs" "$gpio_pin" >> "$BREATH_STATE"
+		logger -t led "airoha-breathing: handed off '${sysfs}' (GPIO ${gpio_pin}) to hardware PWM (period=${period_ms}ms step=${step} amp=${amp}, 0% CPU)"
+		return 0
+	fi
+
+	logger -t led "airoha-breathing: hardware PWM rejected '${sysfs}' (GPIO ${gpio_pin} — flash-map slot conflict or all 8 generators busy)"
+	return 1
+}
+
+airoha_breathing_apply "$1"

@@ -62,17 +62,26 @@ function renderKvObject(obj) {
 	}));
 }
 
+var PON_DIAG_CACHE_KEY = 'ah_pon_diag_v1';
+
 return view.extend({
 	load: function() {
+		var cached = ahui.cacheGet(PON_DIAG_CACHE_KEY, 300000);
+		if (cached && cached.diag)
+			return Promise.resolve([cached.diag, cached.opt || null, true]);
 		return Promise.all([
 			callSafe(callDiagnostics),
-			callSafe(callOptical)
+			callSafe(callOptical),
+			Promise.resolve(false)
 		]);
 	},
 
 	render: function(loaded) {
 		var lastDiag = (loaded && loaded[0] && !loaded[0].__rpcError) ? loaded[0] : null;
 		var lastOpt = (loaded && loaded[1] && !loaded[1].__rpcError) ? loaded[1] : null;
+		var fromCache = !!(loaded && loaded[2]);
+		if (!fromCache && lastDiag)
+			ahui.cacheSet(PON_DIAG_CACHE_KEY, { diag: lastDiag, opt: lastOpt });
 		var lastUpdated = (lastDiag || lastOpt) ? new Date() : null;
 		var pending = null;
 
@@ -404,8 +413,11 @@ return view.extend({
 			]).then(function(res) {
 				if (res[0] && !res[0].__rpcError) lastDiag = res[0];
 				if (res[1] && !res[1].__rpcError) lastOpt = res[1];
-				if ((res[0] && !res[0].__rpcError) || (res[1] && !res[1].__rpcError))
+				if ((res[0] && !res[0].__rpcError) || (res[1] && !res[1].__rpcError)) {
 					lastUpdated = new Date();
+					if (lastDiag)
+						ahui.cacheSet(PON_DIAG_CACHE_KEY, { diag: lastDiag, opt: lastOpt });
+				}
 				renderAll();
 			}).finally(function() {
 				pending = null;
@@ -416,7 +428,14 @@ return view.extend({
 
 		refreshBtn.addEventListener('click', refresh);
 		renderAll();
-		poll.add(refresh, 5);
+		if (fromCache)
+			refresh();
+		poll.add(function() {
+			if (typeof document !== 'undefined' && document.hidden)
+				return;
+			return refresh();
+		}, 5);
+		ahui.onVisible(function() { refresh(); });
 
 		return ahui.page([
 			headerHost,

@@ -8,7 +8,7 @@
 
 'use strict';
 
-import { popen, access, open, mkdir, readfile, rename, unlink } from 'fs';
+import { glob, popen, access, open, mkdir, readfile, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 
 const CLI_PATHS = [
@@ -50,10 +50,20 @@ const ROLE_NAME_TO_ID = {
 	'tunnel-decap': 11
 };
 
+let _cli_checked = false;
+let _cli_cached = null;
+let _caps_cached = null;
+
 function cli_path() {
-	for (let p in CLI_PATHS)
-		if (access(p, 'x'))
+	if (_cli_checked)
+		return _cli_cached;
+	_cli_checked = true;
+	for (let p in CLI_PATHS) {
+		if (access(p, 'x')) {
+			_cli_cached = p;
 			return p;
+		}
+	}
 	return null;
 }
 
@@ -69,25 +79,38 @@ function shq(s) {
 	return "'" + replace('' + s, "'", "'\\''") + "'";
 }
 
-function is_running(proc_name) {
-	if (!match(proc_name, /^[A-Za-z0-9_-]+$/))
-		return false;
-	let fd = popen('pidof ' + shq(proc_name) + ' 2>/dev/null', 'r');
-	if (!fd)
-		return false;
-	let out = trim(fd.read('all') ?? '');
-	fd.close();
-	return length(out) > 0;
+function scan_running_procs(names) {
+	const want = {};
+	for (let n in names)
+		want[n] = false;
+	for (let p in (glob('/proc/[0-9]*/comm') ?? [])) {
+		const c = trim(readfile(p) ?? '');
+		if (c in want)
+			want[c] = true;
+	}
+	return want;
 }
 
 function read_engines() {
-	const out = {};
-	for (let name in ['airoha-iptv-msd', 'rtp2httpd', 'msd_lite', 'udpxy', 'omcproxy', 'airoha-iptv-m2u-joiner']) {
+	const names = ['airoha-iptv-msd', 'rtp2httpd', 'msd_lite', 'udpxy', 'omcproxy', 'airoha-iptv-m2u-joiner'];
+	const bins = {};
+	const check_names = [];
+	for (let name in names) {
 		const bin = find_bin(name);
+		bins[name] = bin;
+		if (bin != null) {
+			/* /proc/<pid>/comm is truncated to 15 chars on Linux */
+			push(check_names, substr(name, 0, 15));
+		}
+	}
+	const running_map = length(check_names) > 0 ? scan_running_procs(check_names) : {};
+	const out = {};
+	for (let name in names) {
+		const bin = bins[name];
 		out[name] = {
 			installed: bin != null,
 			path: bin,
-			running: bin != null ? is_running(name) : false
+			running: bin != null ? !!running_map[substr(name, 0, 15)] : false
 		};
 	}
 	return out;
@@ -996,7 +1019,9 @@ function overview() {
 		return res;
 	}
 
-	res.caps = wrap_run(['caps'], norm_caps);
+	if (_caps_cached == null || !_caps_cached.ok)
+		_caps_cached = wrap_run(['caps'], norm_caps);
+	res.caps = _caps_cached;
 	res.has_npu = (res.caps.ok && res.caps.data != null && (res.caps.data.harts ?? 0) > 0);
 
 	const hr = run_cli(['npu', 'status']);

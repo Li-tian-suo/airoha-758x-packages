@@ -331,6 +331,7 @@ return view.extend({
 			null,
 			{
 				interval: 2,
+				cacheKey: 'ah_qos_s_v1_conntrack',
 				fetcher: function() { return qos.callConntrack(120); },
 				extraControls: [
 					function(refreshFn) { lastRefresh = refreshFn; return null; }

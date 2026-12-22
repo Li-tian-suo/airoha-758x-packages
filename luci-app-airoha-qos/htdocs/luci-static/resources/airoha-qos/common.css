@@ -2,8 +2,8 @@
 /* Airoha AN7581 Smart Hardware SQM — Vantage, Argon & Bootstrap (Light/Dark/Mobile) Styles */
 .ahqos,
 .aq-cat-modal {
-	--aq-font: "Plus Jakarta Sans", "Inter", "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
-	--aq-mono: var(--v-mono, "JetBrains Mono", "Geist Mono", SFMono-Regular, Menlo, Consolas, ui-monospace, monospace);
+	--aq-font: var(--v-font, "Plus Jakarta Sans", "Inter", "MiSans", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+	--aq-mono: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", monospace;
 	/* Single product accent (90/8/2 ratio) */
 	--aq-accent: var(--v-accent-text, var(--primary, var(--primary-color-high, #2e63ff)));
 	--aq-accent-fill: var(--v-accent-fill, var(--primary, var(--primary-color-high, #2e63ff)));
@@ -12,40 +12,49 @@
 	--aq-accent-soft: var(--v-accent-soft, rgba(46, 99, 255, .09));
 	/* Low-saturation semantic status colors */
 	--aq-good: var(--v-ok, #059669);
-	--aq-good-soft: rgba(16, 185, 129, .10);
-	--aq-good-line: rgba(16, 185, 129, .24);
+	--aq-good-soft: var(--v-ok-soft, rgba(16, 185, 129, .10));
+	--aq-good-line: color-mix(in srgb, var(--aq-good) 28%, transparent);
 	--aq-warn: var(--v-warn, #b45309);
-	--aq-warn-soft: rgba(245, 158, 11, .11);
-	--aq-warn-line: rgba(245, 158, 11, .26);
+	--aq-warn-soft: var(--v-warn-soft, rgba(245, 158, 11, .11));
+	--aq-warn-line: color-mix(in srgb, var(--aq-warn) 28%, transparent);
 	--aq-danger: var(--v-err, #be123c);
-	--aq-danger-soft: rgba(244, 63, 94, .10);
-	--aq-danger-line: rgba(244, 63, 94, .25);
+	--aq-danger-soft: var(--v-err-soft, rgba(244, 63, 94, .10));
+	--aq-danger-line: color-mix(in srgb, var(--aq-danger) 28%, transparent);
 	--aq-info: var(--v-info, #475569);
+	/* 8-VoQ cohesive semantic palette (inherits Vantage CVD-validated chart tokens) */
+	--aq-q7: var(--v-chart-5, #6366f1);
+	--aq-q6: var(--v-chart-1, #059669);
+	--aq-q5: var(--v-chart-4, #0891b2);
+	--aq-q4: var(--v-chart-2, #2e63ff);
+	--aq-q3: var(--v-text-2, #475569);
+	--aq-q2: var(--v-text-3, #64748b);
+	--aq-q1: var(--v-chart-3, #d97706);
+	--aq-q0: var(--v-err, #be123c);
 	/* Pure neutral grayscale light polarity */
 	--aq-border: var(--v-line, rgba(15, 23, 42, .07));
 	--aq-border-2: var(--v-line-2, rgba(15, 23, 42, .11));
 	--aq-border-soft: rgba(15, 23, 42, .05);
-	--aq-grid-line: rgba(15, 23, 42, .06);
+	--aq-grid-line: var(--v-chart-grid, rgba(15, 23, 42, .06));
 	--aq-surface: var(--v-surface, #ffffff);
 	--aq-surface-2: var(--v-surface-2, #ffffff);
 	--aq-inset: var(--v-surface-3, #f5f5f7);
-	--aq-elevated: #efeff1;
+	--aq-elevated: var(--v-surface-4, #efeff1);
 	--aq-text: var(--v-text, #111827);
 	--aq-text-2: var(--v-text-2, #4b5563);
 	--aq-muted: var(--v-text-3, #6b7280);
-	--aq-thead-bg: #f7f7f8;
-	--aq-row-hover: rgba(15, 23, 42, .025);
-	--aq-btn-bg: #ffffff;
-	--aq-btn-hover: #f5f5f7;
-	--aq-btn-text: #111827;
-	--aq-btn-border: rgba(15, 23, 42, .11);
+	--aq-thead-bg: var(--v-surface-2, #f7f7f8);
+	--aq-row-hover: var(--v-hover, rgba(15, 23, 42, .025));
+	--aq-btn-bg: var(--v-surface-3, #ffffff);
+	--aq-btn-hover: var(--v-surface-4, #f5f5f7);
+	--aq-btn-text: var(--v-text, #111827);
+	--aq-btn-border: var(--v-line-2, rgba(15, 23, 42, .11));
 	--aq-shadow: var(--v-shadow, 0 1px 2px rgba(15, 23, 42, .04), 0 4px 12px rgba(15, 23, 42, .025));
 	/* Concentric corner radii: card 14px, control 8px, badge 6px */
 	--aq-radius: var(--v-r-lg, 14px);
 	--aq-radius-ctl: var(--v-r, 8px);
 	--aq-radius-sm: var(--v-r-sm, 6px);
 	color: var(--aq-text);
-	font-family: var(--v-font, var(--aq-font));
+	font-family: var(--aq-font);
 	-webkit-font-smoothing: antialiased;
 	-moz-osx-font-smoothing: grayscale;
 	min-width: 0;
@@ -88,34 +97,34 @@ html[data-argon-mode] .aq-cat-modal {
 	html[data-argon-mode="normal"] .aq-cat-modal,
 	html[data-vt-look-theme]:not([data-darkmode="false"]) .ahqos,
 	html[data-vt-look-theme]:not([data-darkmode="false"]) .aq-cat-modal {
-		--aq-border: var(--v-line, rgba(255, 255, 255, .06));
-		--aq-border-2: var(--v-line-2, rgba(255, 255, 255, .10));
+		--aq-border: var(--v-line, var(--border-color, rgba(255, 255, 255, .06)));
+		--aq-border-2: var(--v-line-2, var(--control-border, rgba(255, 255, 255, .10)));
 		--aq-border-soft: rgba(255, 255, 255, .05);
 		--aq-grid-line: rgba(255, 255, 255, .06);
-		--aq-surface: var(--v-surface, #141415);
-		--aq-surface-2: var(--v-surface-2, #1b1b1d);
-		--aq-inset: var(--v-surface-3, #222225);
-		--aq-elevated: #262629;
-		--aq-text: var(--v-text, #fafafa);
-		--aq-text-2: var(--v-text-2, #d4d4d8);
-		--aq-muted: var(--v-text-3, #a1a1aa);
+		--aq-surface: var(--v-surface, var(--surface-color, #141415));
+		--aq-surface-2: var(--v-surface-2, var(--surface-panel, #1b1b1d));
+		--aq-inset: var(--v-surface-3, var(--surface-muted, #222225));
+		--aq-elevated: var(--v-surface-4, var(--surface-active, #262629));
+		--aq-text: var(--v-text, var(--text-strong, #fafafa));
+		--aq-text-2: var(--v-text-2, var(--text-color, #d4d4d8));
+		--aq-muted: var(--v-text-3, var(--muted-text, #a1a1aa));
 		--aq-good: var(--v-ok, #34d399);
-		--aq-good-soft: rgba(16, 185, 129, .14);
-		--aq-good-line: rgba(52, 211, 153, .28);
+		--aq-good-soft: var(--v-ok-soft, rgba(16, 185, 129, .14));
+		--aq-good-line: color-mix(in srgb, var(--aq-good) 30%, transparent);
 		--aq-warn: var(--v-warn, #fbbf24);
-		--aq-warn-soft: rgba(245, 158, 11, .14);
-		--aq-warn-line: rgba(251, 191, 36, .28);
+		--aq-warn-soft: var(--v-warn-soft, rgba(245, 158, 11, .14));
+		--aq-warn-line: color-mix(in srgb, var(--aq-warn) 30%, transparent);
 		--aq-danger: var(--v-err, #fb7185);
-		--aq-danger-soft: rgba(244, 63, 94, .14);
-		--aq-danger-line: rgba(251, 113, 133, .28);
+		--aq-danger-soft: var(--v-err-soft, rgba(244, 63, 94, .14));
+		--aq-danger-line: color-mix(in srgb, var(--aq-danger) 30%, transparent);
 		--aq-info: var(--v-info, #94a3b8);
 		--aq-shadow: var(--v-shadow, 0 2px 10px rgba(0, 0, 0, .32));
-		--aq-btn-bg: #222225;
-		--aq-btn-hover: #2a2a2e;
-		--aq-btn-text: #fafafa;
-		--aq-btn-border: rgba(255, 255, 255, .10);
-		--aq-thead-bg: #1b1b1d;
-		--aq-row-hover: rgba(255, 255, 255, .035);
+		--aq-btn-bg: var(--v-surface-3, #222225);
+		--aq-btn-hover: var(--v-surface-4, #2a2a2e);
+		--aq-btn-text: var(--v-text, #fafafa);
+		--aq-btn-border: var(--v-line-2, rgba(255, 255, 255, .10));
+		--aq-thead-bg: var(--v-surface-2, #1b1b1d);
+		--aq-row-hover: var(--v-hover, rgba(255, 255, 255, .035));
 	}
 }
 :root[data-darkmode="true"] .ahqos,
@@ -124,34 +133,34 @@ html[data-argon-mode] .aq-cat-modal {
 :root[data-argon-mode="dark"] .aq-cat-modal,
 body.dark .ahqos,
 body.dark .aq-cat-modal {
-	--aq-border: var(--v-line, rgba(255, 255, 255, .06));
-	--aq-border-2: var(--v-line-2, rgba(255, 255, 255, .10));
+	--aq-border: var(--v-line, var(--border-color, rgba(255, 255, 255, .06)));
+	--aq-border-2: var(--v-line-2, var(--control-border, rgba(255, 255, 255, .10)));
 	--aq-border-soft: rgba(255, 255, 255, .05);
 	--aq-grid-line: rgba(255, 255, 255, .06);
-	--aq-surface: var(--v-surface, #141415);
-	--aq-surface-2: var(--v-surface-2, #1b1b1d);
-	--aq-inset: var(--v-surface-3, #222225);
-	--aq-elevated: #262629;
-	--aq-text: var(--v-text, #fafafa);
-	--aq-text-2: var(--v-text-2, #d4d4d8);
-	--aq-muted: var(--v-text-3, #a1a1aa);
+	--aq-surface: var(--v-surface, var(--surface-color, #141415));
+	--aq-surface-2: var(--v-surface-2, var(--surface-panel, #1b1b1d));
+	--aq-inset: var(--v-surface-3, var(--surface-muted, #222225));
+	--aq-elevated: var(--v-surface-4, var(--surface-active, #262629));
+	--aq-text: var(--v-text, var(--text-strong, #fafafa));
+	--aq-text-2: var(--v-text-2, var(--text-color, #d4d4d8));
+	--aq-muted: var(--v-text-3, var(--muted-text, #a1a1aa));
 	--aq-good: var(--v-ok, #34d399);
-	--aq-good-soft: rgba(16, 185, 129, .14);
-	--aq-good-line: rgba(52, 211, 153, .28);
+	--aq-good-soft: var(--v-ok-soft, rgba(16, 185, 129, .14));
+	--aq-good-line: color-mix(in srgb, var(--aq-good) 30%, transparent);
 	--aq-warn: var(--v-warn, #fbbf24);
-	--aq-warn-soft: rgba(245, 158, 11, .14);
-	--aq-warn-line: rgba(251, 191, 36, .28);
+	--aq-warn-soft: var(--v-warn-soft, rgba(245, 158, 11, .14));
+	--aq-warn-line: color-mix(in srgb, var(--aq-warn) 30%, transparent);
 	--aq-danger: var(--v-err, #fb7185);
-	--aq-danger-soft: rgba(244, 63, 94, .14);
-	--aq-danger-line: rgba(251, 113, 133, .28);
+	--aq-danger-soft: var(--v-err-soft, rgba(244, 63, 94, .14));
+	--aq-danger-line: color-mix(in srgb, var(--aq-danger) 30%, transparent);
 	--aq-info: var(--v-info, #94a3b8);
 	--aq-shadow: var(--v-shadow, 0 2px 10px rgba(0, 0, 0, .32));
-	--aq-btn-bg: #222225;
-	--aq-btn-hover: #2a2a2e;
-	--aq-btn-text: #fafafa;
-	--aq-btn-border: rgba(255, 255, 255, .10);
-	--aq-thead-bg: #1b1b1d;
-	--aq-row-hover: rgba(255, 255, 255, .035);
+	--aq-btn-bg: var(--v-surface-3, #222225);
+	--aq-btn-hover: var(--v-surface-4, #2a2a2e);
+	--aq-btn-text: var(--v-text, #fafafa);
+	--aq-btn-border: var(--v-line-2, rgba(255, 255, 255, .10));
+	--aq-thead-bg: var(--v-surface-2, #1b1b1d);
+	--aq-row-hover: var(--v-hover, rgba(255, 255, 255, .035));
 }
 
 /* Header & Toolbar (8px spacing rhythm) */
@@ -276,6 +285,24 @@ html[data-vt-look-theme] .ahqos .aq-card.aq-preset-card { background: var(--aq-s
 	display: flex !important; align-items: center; justify-content: center;
 	height: auto !important; min-height: var(--v-ctl-h, 36px); padding: 8px 12px;
 	border-radius: var(--aq-radius-ctl); line-height: 1.35; white-space: normal; text-align: center;
+	background: var(--aq-btn-bg); color: var(--aq-text); border: 1px solid var(--aq-border-2);
+	font-weight: 600; transition: background .15s, border-color .15s, color .15s;
+}
+.ahqos .aq-preset-card .aq-preset-action:hover:not(:disabled) {
+	background: var(--aq-accent-soft); border-color: var(--aq-accent-line); color: var(--aq-accent);
+}
+.ahqos .aq-preset-card .aq-preset-action.is-danger {
+	background: var(--aq-danger-soft); color: var(--aq-danger); border-color: var(--aq-danger-line);
+}
+.ahqos .aq-preset-card .aq-preset-action.is-danger:hover:not(:disabled) {
+	background: var(--aq-danger); color: var(--v-err-ink, #ffffff); border-color: var(--aq-danger);
+}
+.ahqos .aq-preset-chip.is-active,
+.ahqos .cbi-button.aq-preset-chip.is-active {
+	background: var(--aq-accent-soft) !important;
+	color: var(--aq-accent) !important;
+	border-color: var(--aq-accent-line) !important;
+	font-weight: 600;
 }
 
 /* Capability notice box for unavailable platform registers */
@@ -325,7 +352,7 @@ html[data-vt-look-theme] .ahqos .aq-card.aq-preset-card { background: var(--aq-s
 }
 .ahqos .aq-actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; padding-top: 12px; }
 
-/* Cockpit 8-Queue Telemetry Bars (muted cohesive palette) */
+/* Cockpit 8-Queue Telemetry Bars (Vantage-cohesive tinted queue pills) */
 .ahqos .aq-q-list { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 12px; }
 .ahqos .aq-q-row {
 	display: grid; grid-template-columns: 52px minmax(110px, 180px) 1fr 130px;
@@ -335,19 +362,23 @@ html[data-vt-look-theme] .ahqos .aq-card.aq-preset-card { background: var(--aq-s
 }
 .ahqos .aq-q-tag,
 .aq-cat-modal .aq-q-tag {
+	--q-c: var(--aq-q2);
 	display: inline-flex; align-items: center; justify-content: center;
-	padding: 2px 7px; border-radius: var(--aq-radius-sm); font-weight: 600; font-size: 11px;
-	font-family: var(--aq-mono); color: #ffffff;
+	min-width: 38px; padding: 2px 7px; border-radius: var(--aq-radius-sm);
+	font-weight: 600; font-size: 11px; font-family: var(--aq-mono);
+	background: color-mix(in srgb, var(--q-c) 14%, transparent);
+	color: var(--q-c);
+	border: 1px solid color-mix(in srgb, var(--q-c) 32%, transparent);
 	font-variant-numeric: tabular-nums lining-nums;
 }
-.ahqos .aq-q-tag.q7, .aq-cat-modal .aq-q-tag.q7 { background: #4338ca; }
-.ahqos .aq-q-tag.q6, .aq-cat-modal .aq-q-tag.q6 { background: #059669; }
-.ahqos .aq-q-tag.q5, .aq-cat-modal .aq-q-tag.q5 { background: #0284c7; }
-.ahqos .aq-q-tag.q4, .aq-cat-modal .aq-q-tag.q4 { background: #2e63ff; }
-.ahqos .aq-q-tag.q3, .aq-cat-modal .aq-q-tag.q3 { background: #475569; }
-.ahqos .aq-q-tag.q2, .aq-cat-modal .aq-q-tag.q2 { background: #64748b; }
-.ahqos .aq-q-tag.q1, .aq-cat-modal .aq-q-tag.q1 { background: #b45309; }
-.ahqos .aq-q-tag.q0, .aq-cat-modal .aq-q-tag.q0 { background: #be123c; }
+.ahqos .aq-q-tag.q7, .aq-cat-modal .aq-q-tag.q7 { --q-c: var(--aq-q7); }
+.ahqos .aq-q-tag.q6, .aq-cat-modal .aq-q-tag.q6 { --q-c: var(--aq-q6); }
+.ahqos .aq-q-tag.q5, .aq-cat-modal .aq-q-tag.q5 { --q-c: var(--aq-q5); }
+.ahqos .aq-q-tag.q4, .aq-cat-modal .aq-q-tag.q4 { --q-c: var(--aq-q4); }
+.ahqos .aq-q-tag.q3, .aq-cat-modal .aq-q-tag.q3 { --q-c: var(--aq-q3); }
+.ahqos .aq-q-tag.q2, .aq-cat-modal .aq-q-tag.q2 { --q-c: var(--aq-q2); }
+.ahqos .aq-q-tag.q1, .aq-cat-modal .aq-q-tag.q1 { --q-c: var(--aq-q1); }
+.ahqos .aq-q-tag.q0, .aq-cat-modal .aq-q-tag.q0 { --q-c: var(--aq-q0); }
 .ahqos .aq-q-tag.q-audit,
 .aq-cat-modal .aq-q-tag.q-audit {
 	background: var(--aq-inset); color: var(--aq-muted);
@@ -356,19 +387,24 @@ html[data-vt-look-theme] .ahqos .aq-card.aq-preset-card { background: var(--aq-s
 }
 .ahqos .aq-q-tag.q-block,
 .aq-cat-modal .aq-q-tag.q-block {
-	background: var(--aq-danger); color: #ffffff;
+	background: var(--aq-danger-soft); color: var(--aq-danger);
+	border: 1px solid var(--aq-danger-line);
 	font-weight: 600; font-family: inherit; padding: 2px 7px;
 }
-.ahqos .aq-q-bar { height: 8px; border-radius: 999px; background: var(--aq-inset); overflow: hidden; }
-.ahqos .aq-q-bar > span { display: block; height: 100%; border-radius: 999px; transition: width .25s ease; }
-.ahqos .aq-q-bar > span.q7 { background: #4338ca; }
-.ahqos .aq-q-bar > span.q6 { background: #059669; }
-.ahqos .aq-q-bar > span.q5 { background: #0284c7; }
-.ahqos .aq-q-bar > span.q4 { background: #2e63ff; }
-.ahqos .aq-q-bar > span.q3 { background: #475569; }
-.ahqos .aq-q-bar > span.q2 { background: #64748b; }
-.ahqos .aq-q-bar > span.q1 { background: #b45309; }
-.ahqos .aq-q-bar > span.q0 { background: #be123c; }
+.ahqos .aq-q-bar {
+	height: 8px; border-radius: 999px;
+	background: var(--aq-inset); border: 1px solid var(--aq-border);
+	overflow: hidden;
+}
+.ahqos .aq-q-bar > span { display: block; height: 100%; border-radius: 999px; transition: width .25s ease; opacity: .88; }
+.ahqos .aq-q-bar > span.q7 { background: var(--aq-q7); }
+.ahqos .aq-q-bar > span.q6 { background: var(--aq-q6); }
+.ahqos .aq-q-bar > span.q5 { background: var(--aq-q5); }
+.ahqos .aq-q-bar > span.q4 { background: var(--aq-q4); }
+.ahqos .aq-q-bar > span.q3 { background: var(--aq-q3); }
+.ahqos .aq-q-bar > span.q2 { background: var(--aq-q2); }
+.ahqos .aq-q-bar > span.q1 { background: var(--aq-q1); }
+.ahqos .aq-q-bar > span.q0 { background: var(--aq-q0); }
 
 /* Compact QDMA 8-Queue Horizontal Matrix */
 .ahqos .aq-qdma-matrix td { vertical-align: middle; }

@@ -3,6 +3,7 @@
 'use strict';
 
 import { access, glob, lsdir, popen, readfile, readlink } from 'fs';
+import { connect as ubus_connect } from 'ubus';
 import * as topo from 'airoha.multiwan_topo';
 
 export const PPE_DEBUG_DIR  = '/sys/kernel/debug/ppe';
@@ -337,9 +338,18 @@ export function parse_conntrack_offload(text) {
 }
 
 let _fe_tel_cache = { ts: 0, data: null };
+let _ft_cache = { ts: 0, inet: null, br: null };
 let _pon_tel_cache = { ts: 0, dev: '', data: null };
 let _proxy_cache = { ts: 0, data: null };
 let _kallsyms_macvlan = null;
+let _kmod_macvlan_cache = null;
+
+export function invalidate_hw_caches() {
+	_fe_tel_cache = { ts: 0, data: null };
+	_ft_cache = { ts: 0, inet: null, br: null };
+	_pon_tel_cache = { ts: 0, dev: '', data: null };
+	_proxy_cache = { ts: 0, data: null };
+};
 
 function merge_flowtable_flags(ft, fam) {
 	if (!ft.available || ft.hw_offload)
@@ -366,11 +376,17 @@ export function read_fe_telemetry(opts) {
 	let acnt = parse_ppe_acnt(acnt_raw);
 	let mrange = parse_ppe_mac_range(mrange_raw);
 
-	let ft_inet = parse_flowtables_json(run_capture('/usr/sbin/nft --terse --json list flowtables inet 2>/dev/null'));
-	merge_flowtable_flags(ft_inet, 'inet');
-
-	let ft_br = parse_flowtables_json(run_capture('/usr/sbin/nft --terse --json list flowtables bridge 2>/dev/null'));
-	merge_flowtable_flags(ft_br, 'bridge');
+	let ft_inet, ft_br;
+	if (!fresh && _ft_cache.inet && _ft_cache.br && (now - _ft_cache.ts) < 8) {
+		ft_inet = _ft_cache.inet;
+		ft_br = _ft_cache.br;
+	} else {
+		ft_inet = parse_flowtables_json(run_capture('/usr/sbin/nft --terse --json list flowtables inet 2>/dev/null'));
+		merge_flowtable_flags(ft_inet, 'inet');
+		ft_br = parse_flowtables_json(run_capture('/usr/sbin/nft --terse --json list flowtables bridge 2>/dev/null'));
+		merge_flowtable_flags(ft_br, 'bridge');
+		_ft_cache = { ts: now, inet: ft_inet, br: ft_br };
+	}
 
 	/* Synthesize AN7581 PPE resource gauges matching frontend schema */
 	let tx_acct = [];
@@ -985,10 +1001,17 @@ export function detect_transparent_proxies() {
 }
 
 export function has_kmod_macvlan() {
-	if (access('/sys/module/macvlan', 'r'))
+	if (_kmod_macvlan_cache === true)
 		return true;
+	if (access('/sys/module/macvlan', 'r')) {
+		_kmod_macvlan_cache = true;
+		return true;
+	}
 	let mods = glob('/lib/modules/*/macvlan.ko*');
-	return type(mods) == 'array' && length(mods) > 0;
+	let ok = type(mods) == 'array' && length(mods) > 0;
+	if (ok)
+		_kmod_macvlan_cache = true;
+	return ok;
 }
 
 /**
@@ -1015,15 +1038,27 @@ export function read_existing_netdevs() {
 }
 
 /**
- * Read live interface IPv4/IPv6/gateway/uptime/errors via `ubus call network.interface dump`.
+ * Read live interface IPv4/IPv6/gateway/uptime/errors via native ubus (zero fork+exec).
  */
 export function read_netifd_interfaces() {
-	let raw = run_capture('/bin/ubus call network.interface dump 2>/dev/null');
 	let by_name = {};
-	if (!raw || trim(raw) == '')
+	let d = null;
+	try {
+		let uconn = ubus_connect();
+		if (uconn) {
+			d = uconn.call('network.interface', 'dump');
+			uconn.disconnect();
+		}
+	} catch (e) { d = null; }
+	if (d == null) {
+		let raw = run_capture('/bin/ubus call network.interface dump 2>/dev/null');
+		if (raw && trim(raw) != '') {
+			try { d = json(raw); } catch (e) { d = null; }
+		}
+	}
+	if (type(d) != 'object' || d == null)
 		return by_name;
 	try {
-		let d = json(raw);
 		for (let it in (d.interface || [])) {
 			let v4 = (it['ipv4-address'] && length(it['ipv4-address']) > 0) ? it['ipv4-address'][0] : null;
 			let v6 = (it['ipv6-address'] && length(it['ipv6-address']) > 0) ? it['ipv6-address'][0] : null;

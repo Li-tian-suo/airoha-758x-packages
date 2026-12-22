@@ -326,8 +326,10 @@ return view.extend({
 		renderSwitch();
 		renderLive();
 		poll.add(function() {
-			if (!paused) return refresh();
+			if (paused || (typeof document !== 'undefined' && document.hidden)) return;
+			return refresh();
 		}, 3);
+		ahui.onVisible(function() { if (!paused) refresh(); });
 
 		return ahui.page([
 			headerHost,

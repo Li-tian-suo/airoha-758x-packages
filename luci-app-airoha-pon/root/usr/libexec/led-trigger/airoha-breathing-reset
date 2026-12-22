@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Cleanly release AN7581/AN7583 hardware PWM breathing pins back to Linux
+# gpio-leds control before /etc/init.d/led reloads, switches triggers,
+# blinks, or turns LEDs off.
+
+BREATH_SYSFS="/sys/class/pwm/pwmchip0/device/breathing"
+BREATH_STATE="/var/run/airoha-led-breathing.state"
+TARGET_LED="$1"
+
+[ -s "$BREATH_STATE" ] || exit 0
+
+TMP_STATE="${BREATH_STATE}.new"
+: > "$TMP_STATE"
+
+while IFS="$(printf '\t')" read -r led gpio; do
+	[ -n "$led" ] || continue
+	if [ -n "$TARGET_LED" ] && [ "$led" != "$TARGET_LED" ]; then
+		printf "%s\t%s\n" "$led" "$gpio" >> "$TMP_STATE"
+		continue
+	fi
+	case "$gpio" in
+		''|*[!0-9]*) continue ;;
+	esac
+	[ -w "$BREATH_SYSFS" ] && \
+		printf 'gpio %d 0\n' "$gpio" > "$BREATH_SYSFS" 2>/dev/null
+done < "$BREATH_STATE"
+
+if [ -s "$TMP_STATE" ]; then
+	mv "$TMP_STATE" "$BREATH_STATE"
+else
+	rm -f "$TMP_STATE" "$BREATH_STATE"
+fi
+
+exit 0

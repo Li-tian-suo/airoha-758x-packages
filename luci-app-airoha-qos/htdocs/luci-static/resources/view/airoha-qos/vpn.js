@@ -242,7 +242,7 @@ return view.extend({
 				refreshNpu();
 			},
 			null,
-			{ hideApply: true }
+			{ hideApply: true, statusScope: 'vpn' }
 		);
 	}
 });

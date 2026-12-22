@@ -5,6 +5,7 @@
 'require baseclass';
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
+var CSS_VER = '20261222b';
 var cssLoaded = false;
 var svgIdSeq = 0;
 
@@ -62,17 +63,54 @@ function svgEl(tag, attrs, children) {
 function loadCss() {
 	if (cssLoaded || typeof document === 'undefined')
 		return;
-	var href = (typeof L !== 'undefined' && L.resource)
+	var href = ((typeof L !== 'undefined' && L.resource)
 		? L.resource('airoha-ui/design.css')
-		: '/luci-static/resources/airoha-ui/design.css';
-	if (!document.querySelector('link[data-airoha-ui="design"]')) {
+		: '/luci-static/resources/airoha-ui/design.css') + '?v=' + CSS_VER;
+	var existing = document.querySelector('link[data-airoha-ui="design"]');
+	if (!existing) {
 		var link = document.createElement('link');
 		link.rel = 'stylesheet';
 		link.href = href;
 		link.setAttribute('data-airoha-ui', 'design');
 		document.head.appendChild(link);
+	} else if (existing.getAttribute('href') !== href) {
+		existing.setAttribute('href', href);
 	}
 	cssLoaded = true;
+}
+
+function cacheGet(key, maxAgeMs) {
+	if (!key || typeof window === 'undefined' || !window.sessionStorage)
+		return null;
+	try {
+		var raw = window.sessionStorage.getItem(key);
+		if (!raw) return null;
+		var obj = JSON.parse(raw);
+		if (!obj || typeof obj !== 'object' || obj.d == null)
+			return null;
+		if (maxAgeMs && (Date.now() - (obj.ts || 0)) > maxAgeMs)
+			return null;
+		return obj.d;
+	} catch (e) {
+		return null;
+	}
+}
+
+function cacheSet(key, data) {
+	if (!key || data == null || typeof window === 'undefined' || !window.sessionStorage)
+		return;
+	try {
+		window.sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), d: data }));
+	} catch (e) {}
+}
+
+function onVisible(fn) {
+	if (typeof document === 'undefined' || typeof fn !== 'function')
+		return;
+	document.addEventListener('visibilitychange', function () {
+		if (!document.hidden)
+			fn();
+	});
 }
 
 function icon(name, size, extraClass) {
@@ -203,21 +241,20 @@ function card(title, body, opts) {
 	return E('section', attrs, kids);
 }
 
-/* Smooth cubic Bezier SVG sparkline with subtle downward gradient and focus point. */
+/* Smooth cubic Bezier SVG sparkline with non-scaling strokes and crisp circular focus dot. */
 function sparkline(values, opts) {
 	opts = opts || {};
 	var pts = Array.isArray(values) ? values.filter(function (v) { return isFinite(Number(v)); }).map(Number) : [];
 	if (pts.length < 2) pts = [0, 0];
-	var w = opts.width || 220;
-	var h = opts.height || 44;
-	var padX = 4;
-	var padY = 5;
+	var w = 1000;
+	var h = Math.max(16, Number(opts.height) || 44);
+	var padY = Math.min(6, Math.max(4, Math.round(h * 0.12)));
 	var minV = opts.min != null ? opts.min : Math.min.apply(null, pts);
 	var maxV = opts.max != null ? opts.max : Math.max.apply(null, pts);
 	if (maxV <= minV) maxV = minV + 1;
 
 	var coords = pts.map(function (v, idx) {
-		var x = padX + (idx / (pts.length - 1)) * (w - padX * 2);
+		var x = (idx / (pts.length - 1)) * w;
 		var y = padY + (1 - (v - minV) / (maxV - minV)) * (h - padY * 2);
 		return [x, y];
 	});
@@ -240,6 +277,9 @@ function sparkline(values, opts) {
 	var areaD = pathD + ' L' + coords[coords.length - 1][0].toFixed(1) + ',' + (h - 1) +
 		' L' + coords[0][0].toFixed(1) + ',' + (h - 1) + ' Z';
 	var last = coords[coords.length - 1];
+	var lastXPct = ((last[0] / w) * 100).toFixed(3) + '%';
+	var lastYPct = ((last[1] / h) * 100).toFixed(3) + '%';
+	var padYPct = ((padY / h) * 100).toFixed(2) + '%';
 	var gradId = 'ah-grad-' + (++svgIdSeq);
 	var strokeColor = opts.color || 'var(--ah-accent)';
 
@@ -250,21 +290,41 @@ function sparkline(values, opts) {
 		])
 	]);
 
-	return svgEl('svg', {
+	var svg = svgEl('svg', {
 		'class': 'ah-sparkline',
 		viewBox: '0 0 ' + w + ' ' + h,
 		preserveAspectRatio: 'none',
 		'aria-hidden': 'true'
 	}, [
 		defs,
-		svgEl('line', {
-			x1: last[0].toFixed(1), y1: padY,
-			x2: last[0].toFixed(1), y2: h - 1,
-			stroke: strokeColor, 'stroke-width': '1', 'stroke-opacity': '0.22', 'stroke-dasharray': '2 2'
-		}),
 		svgEl('path', { d: areaD, fill: 'url(#' + gradId + ')' }),
-		svgEl('path', { d: pathD, fill: 'none', stroke: strokeColor, 'stroke-width': '1.75', 'stroke-linecap': 'round' }),
-		svgEl('circle', { cx: last[0].toFixed(1), cy: last[1].toFixed(1), r: '3', fill: 'var(--ah-surface)', stroke: strokeColor, 'stroke-width': '1.75' })
+		svgEl('path', {
+			d: pathD,
+			fill: 'none',
+			stroke: strokeColor,
+			'stroke-width': '1.75',
+			'stroke-linecap': 'round',
+			'stroke-linejoin': 'round',
+			'vector-effect': 'non-scaling-stroke'
+		})
+	]);
+
+	return E('div', {
+		'class': 'ah-sparkline-wrap',
+		style: 'height:' + h + 'px',
+		'aria-hidden': 'true'
+	}, [
+		E('div', { 'class': 'ah-sparkline-stage' }, [
+			svg,
+			E('span', {
+				'class': 'ah-sparkline-guide',
+				style: 'left:' + lastXPct + ';top:' + padYPct + ';border-left-color:' + strokeColor
+			}),
+			E('span', {
+				'class': 'ah-sparkline-dot',
+				style: 'left:' + lastXPct + ';top:' + lastYPct + ';border-color:' + strokeColor
+			})
+		])
 	]);
 }
 
@@ -603,16 +663,16 @@ function portStrip(ports) {
 	}));
 }
 
-/* Dual-series smooth Bezier SVG chart with subtle horizontal guides & dot legend. */
+/* Dual-series smooth Bezier SVG chart with non-scaling guides & circular focus dots. */
 function dualChart(seriesA, seriesB, opts) {
 	opts = opts || {};
 	var a = Array.isArray(seriesA) ? seriesA.map(Number).filter(isFinite) : [];
 	var b = Array.isArray(seriesB) ? seriesB.map(Number).filter(isFinite) : [];
 	if (a.length < 2) a = [0, 0];
 	if (b.length < 2) b = [0, 0];
-	var w = opts.width || 440;
-	var h = opts.height || 140;
-	var padL = 8, padR = 8, padT = 12, padB = 12;
+	var w = 1000;
+	var h = Math.max(60, Number(opts.height) || 140);
+	var padL = 0, padR = 0, padT = 12, padB = 12;
 	var all = a.concat(b);
 	var minV = opts.min != null ? opts.min : 0;
 	var maxV = opts.max != null ? opts.max : Math.max.apply(null, all);
@@ -644,7 +704,11 @@ function dualChart(seriesA, seriesB, opts) {
 	var colB = opts.colorB || 'var(--ah-ok)';
 	var guides = [0.25, 0.5, 0.75].map(function (f) {
 		var y = (padT + f * (h - padT - padB)).toFixed(1);
-		return svgEl('line', { x1: padL, y1: y, x2: w - padR, y2: y, stroke: 'var(--ah-text-3)', 'stroke-width': '1', 'stroke-opacity': '0.12', 'stroke-dasharray': '3 3' });
+		return svgEl('line', {
+			x1: padL, y1: y, x2: w - padR, y2: y,
+			stroke: 'var(--ah-text-3)', 'stroke-width': '1', 'stroke-opacity': '0.12',
+			'stroke-dasharray': '3 3', 'vector-effect': 'non-scaling-stroke'
+		});
 	});
 
 	var svg = svgEl('svg', { 'class': 'ah-chart-svg', viewBox: '0 0 ' + w + ' ' + h, preserveAspectRatio: 'none', 'aria-hidden': 'true' }, [
@@ -656,15 +720,31 @@ function dualChart(seriesA, seriesB, opts) {
 		])
 	].concat(guides, [
 		svgEl('path', { d: pA.area, fill: 'url(#' + gidA + ')' }),
-		svgEl('path', { d: pA.d, fill: 'none', stroke: colA, 'stroke-width': '1.75', 'stroke-linecap': 'round' }),
-		svgEl('path', { d: pB.d, fill: 'none', stroke: colB, 'stroke-width': '1.5', 'stroke-dasharray': '4 3', 'stroke-linecap': 'round' }),
-		svgEl('circle', { cx: pA.last[0].toFixed(1), cy: pA.last[1].toFixed(1), r: '3', fill: 'var(--ah-surface)', stroke: colA, 'stroke-width': '1.75' }),
-		svgEl('circle', { cx: pB.last[0].toFixed(1), cy: pB.last[1].toFixed(1), r: '2.5', fill: 'var(--ah-surface)', stroke: colB, 'stroke-width': '1.5' })
+		svgEl('path', { d: pA.d, fill: 'none', stroke: colA, 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'vector-effect': 'non-scaling-stroke' }),
+		svgEl('path', { d: pB.d, fill: 'none', stroke: colB, 'stroke-width': '1.5', 'stroke-dasharray': '4 3', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'vector-effect': 'non-scaling-stroke' })
 	]));
 
-	if (!opts.labelA && !opts.labelB) return svg;
+	var chartBox = E('div', {
+		'class': 'ah-chart-wrap',
+		style: 'height:' + h + 'px',
+		'aria-hidden': 'true'
+	}, [
+		E('div', { 'class': 'ah-sparkline-stage' }, [
+			svg,
+			E('span', {
+				'class': 'ah-sparkline-dot',
+				style: 'left:' + ((pA.last[0] / w) * 100).toFixed(3) + '%;top:' + ((pA.last[1] / h) * 100).toFixed(3) + '%;border-color:' + colA
+			}),
+			E('span', {
+				'class': 'ah-sparkline-dot ah-sparkline-dot-sm',
+				style: 'left:' + ((pB.last[0] / w) * 100).toFixed(3) + '%;top:' + ((pB.last[1] / h) * 100).toFixed(3) + '%;border-color:' + colB
+			})
+		])
+	]);
+
+	if (!opts.labelA && !opts.labelB) return chartBox;
 	return E('div', { 'class': 'ah-stack', style: 'gap:8px' }, [
-		svg,
+		chartBox,
 		E('div', { 'class': 'ah-between', style: 'font-size:12px;color:var(--ah-text-2)' }, [
 			E('div', { 'class': 'ah-row', style: 'gap:16px' }, [
 				opts.labelA ? E('span', { 'class': 'ah-row', style: 'gap:6px' }, [E('span', { 'class': 'ah-dot', style: 'background:' + colA }), E('span', {}, [String(opts.labelA)])]) : '',
@@ -677,6 +757,9 @@ function dualChart(seriesA, seriesB, opts) {
 
 return baseclass.extend({
 	loadCss: loadCss,
+	cacheGet: cacheGet,
+	cacheSet: cacheSet,
+	onVisible: onVisible,
 	icon: icon,
 	dot: dot,
 	pill: pill,

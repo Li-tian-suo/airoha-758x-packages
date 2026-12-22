@@ -2,8 +2,10 @@
 'use strict';
 
 import { access, chmod, error as fs_error, glob, mkdir, open, popen, readfile, readlink, rename, stat, unlink, writefile } from 'fs';
+import { connect as ubus_connect } from 'ubus';
 import { cursor } from 'uci';
 import * as qos from 'airoha.qos';
+import { parse_audit_line } from 'airoha.audit_event';
 import * as auditlog from 'airoha.qos_syslog';
 import * as auditnas from 'airoha.qos_nas';
 
@@ -15,9 +17,46 @@ const SCHED_INIT = '/etc/init.d/airoha-qos-sched';
 const MY_PID = readlink('/proc/self') || ('' + time());
 let last_debugfs_error = null;
 let _catalog_cache = null;
+let _audit_ring_cache = { top_seq: 0, items: [] };
+let _audit_plan_cache = { key: '', data: null };
+let _applimit_plan_cache = { key: '', data: null };
+let _audit_agg_cache = { key: '', hp_sig: '', alias_sig: '', top_seq: 0, ts: 0, data: null };
+let _audit_evgrp_cache = { key: '', ts: 0, device_groups: null };
+let _nft_slow_cache = { ts: 0, dpi_gate: false, app_sets: {}, app_ip_total: 0, dom_sig: '' };
+let _fw4_offload_cache = { ts: 0, data: null };
+let _eee_cache = {};
+let _crypto_static_cache = { ts: 0, hw_base: null, algos: [], hw_passed: 0, hw_total: 0, ghash_4x_neon: false };
+let _nic_feat_cache = { ts: 0, dev: '', nic: null };
+let _proc_run_cache = {};
+let _ppe_ov_cache = { ts: 0, data: null };
+let _fe_summary_cache = { ts: 0, data: null };
+let _fe_dbg_dir = null;
+let _soc_ctl_bin_cache = null;
+let _soc_ctl_checked = false;
+let _npu_avail_cache = null;
 
 function invalidate_catalog_cache() {
 	_catalog_cache = null;
+	_audit_plan_cache = { key: '', data: null };
+	_applimit_plan_cache = { key: '', data: null };
+	_audit_agg_cache = { key: '', hp_sig: '', alias_sig: '', top_seq: 0, ts: 0, data: null };
+	_audit_evgrp_cache = { key: '', ts: 0, device_groups: null };
+	_nft_slow_cache.ts = 0;
+}
+
+function invalidate_runtime_caches() {
+	_nft_slow_cache.ts = 0;
+	_fw4_offload_cache.ts = 0;
+	_audit_plan_cache = { key: '', data: null };
+	_applimit_plan_cache = { key: '', data: null };
+	_audit_agg_cache = { key: '', hp_sig: '', alias_sig: '', top_seq: 0, ts: 0, data: null };
+	_audit_evgrp_cache = { key: '', ts: 0, device_groups: null };
+	_eee_cache = {};
+	_nic_feat_cache.ts = 0;
+	_crypto_static_cache.ts = 0;
+	_proc_run_cache = {};
+	_ppe_ov_cache.ts = 0;
+	_fe_summary_cache.ts = 0;
 }
 
 function load_catalog_cached() {
@@ -30,8 +69,95 @@ function load_catalog_cached() {
 	if (_catalog_cache && _catalog_cache.key == key)
 		return _catalog_cache.data;
 	let data = qos.load_app_catalog();
+	let all_apps = data.apps || [];
+	let domain_total = 0, port_total = 0;
+	let compact = [];
+	for (let a in all_apps) {
+		let d_cnt = length(a.domains || []);
+		let t_cnt = length(a.tcp || []);
+		let u_cnt = length(a.udp || []);
+		domain_total += d_cnt;
+		port_total += t_cnt + u_cnt;
+		push(compact, {
+			id: a.id,
+			name: a.name,
+			cat: a.cat,
+			qos_class: a.qos_class,
+			d_cnt,
+			t_cnt,
+			u_cnt
+		});
+	}
+	data._compact = compact;
+	data._domain_total = domain_total;
+	data._port_total = port_total;
+	data._cache_key = key;
 	_catalog_cache = { key, data };
 	return data;
+}
+
+/**
+ * Incrementally read /proc/airoha_dpi/audit_log (newest-first, descending seq).
+ * Only parses lines newer than cached top_seq, turning full parses into ~1ms updates.
+ */
+function read_audit_ring_cached(limit) {
+	let cap = limit || 4096;
+	let path = qos.dpi_proc_file('audit_log');
+	let fh = open(path, 'r');
+	if (!fh) {
+		_audit_ring_cache = { top_seq: 0, items: [] };
+		return [];
+	}
+	let prev_top = _audit_ring_cache.top_seq || 0;
+	let fresh = [];
+	let first_seq = 0;
+	let hit_prev = false;
+	let line;
+	while ((line = fh.read('line')) != null) {
+		let s = trim(line);
+		if (s == '')
+			continue;
+		let tab = index(s, '\t');
+		if (tab <= 0)
+			continue;
+		let seq = +substr(s, 0, tab);
+		if (first_seq == 0)
+			first_seq = seq;
+		if (prev_top > 0 && seq == prev_top) {
+			hit_prev = true;
+			break;
+		}
+		if (prev_top > 0 && seq < prev_top && length(fresh) > 0) {
+			hit_prev = true;
+			break;
+		}
+		let item = parse_audit_line(s);
+		if (item) {
+			push(fresh, item);
+			if (length(fresh) >= cap)
+				break;
+		}
+	}
+	fh.close();
+
+	if (first_seq == 0) {
+		_audit_ring_cache = { top_seq: 0, items: [] };
+		return [];
+	}
+	if (hit_prev && first_seq == prev_top && length(fresh) == 0)
+		return _audit_ring_cache.items;
+
+	let merged = fresh;
+	if (hit_prev && length(_audit_ring_cache.items) > 0 && length(merged) < cap) {
+		let rem = cap - length(merged);
+		let tail = length(_audit_ring_cache.items) > rem
+			? slice(_audit_ring_cache.items, 0, rem)
+			: _audit_ring_cache.items;
+		for (let it in tail)
+			push(merged, it);
+	}
+	_audit_ring_cache = { top_seq: first_seq, items: merged };
+	return merged;
 }
 
 function uptime_ms() {
@@ -142,41 +268,50 @@ function discover_wan_ifnames() {
 
 	let primary = null;
 	let primary_prio = 0;
-	let raw = read_cmd_output('ubus call network.interface dump');
-	if (raw != '') {
-		let dump = null;
-		try { dump = json(raw); } catch (e) { dump = null; }
-		if (type(dump) == 'object' && type(dump.interface) == 'array') {
-			for (let iface in dump.interface) {
-				if (type(iface) != 'object')
-					continue;
-				let name = '' + (iface.interface ?? '');
-				let in_zone = !!wan_ifaces[name];
-				let has_def4 = false;
-				let has_def6 = false;
-				if (type(iface.route) == 'array') {
-					for (let r in iface.route) {
-						if (type(r) != 'object')
-							continue;
-						if (r.target == '0.0.0.0' && +r.mask == 0)
-							has_def4 = true;
-						else if (r.target == '::' && +r.mask == 0)
-							has_def6 = true;
-					}
+	let dump = null;
+	try {
+		let uconn = ubus_connect();
+		if (uconn) {
+			dump = uconn.call('network.interface', 'dump');
+			uconn.disconnect();
+		}
+	} catch (e) { dump = null; }
+	if (dump == null) {
+		let raw = read_cmd_output('ubus call network.interface dump');
+		if (raw != '') {
+			try { dump = json(raw); } catch (e) { dump = null; }
+		}
+	}
+	if (type(dump) == 'object' && type(dump.interface) == 'array') {
+		for (let iface in dump.interface) {
+			if (type(iface) != 'object')
+				continue;
+			let name = '' + (iface.interface ?? '');
+			let in_zone = !!wan_ifaces[name];
+			let has_def4 = false;
+			let has_def6 = false;
+			if (type(iface.route) == 'array') {
+				for (let r in iface.route) {
+					if (type(r) != 'object')
+						continue;
+					if (r.target == '0.0.0.0' && +r.mask == 0)
+						has_def4 = true;
+					else if (r.target == '::' && +r.mask == 0)
+						has_def6 = true;
 				}
-				if (!in_zone && !has_def4 && !has_def6)
-					continue;
-				let l3 = '' + (iface.l3_device ?? '');
-				let dev = '' + (iface.device ?? '');
-				if (l3 != '') add_dev(l3);
-				if (dev != '') add_dev(dev);
-				let cand = l3 != '' ? l3 : dev;
-				if (cand != '' && cand != 'lo' && qos.valid_netdev_name(cand) && iface.up === true) {
-					let prio = has_def4 ? 4 : (name == 'wan' ? 3 : (has_def6 ? 2 : 1));
-					if (prio > primary_prio) {
-						primary = cand;
-						primary_prio = prio;
-					}
+			}
+			if (!in_zone && !has_def4 && !has_def6)
+				continue;
+			let l3 = '' + (iface.l3_device ?? '');
+			let dev = '' + (iface.device ?? '');
+			if (l3 != '') add_dev(l3);
+			if (dev != '') add_dev(dev);
+			let cand = l3 != '' ? l3 : dev;
+			if (cand != '' && cand != 'lo' && qos.valid_netdev_name(cand) && iface.up === true) {
+				let prio = has_def4 ? 4 : (name == 'wan' ? 3 : (has_def6 ? 2 : 1));
+				if (prio > primary_prio) {
+					primary = cand;
+					primary_prio = prio;
 				}
 			}
 		}
@@ -269,11 +404,22 @@ function ethtool_bin() {
 }
 
 function soc_ctl_bin() {
+	if (_soc_ctl_checked)
+		return _soc_ctl_bin_cache;
+	_soc_ctl_checked = true;
 	for (let p in ['/usr/bin/airoha-soc-ctl', '/usr/sbin/airoha-soc-ctl', '/sbin/airoha-soc-ctl']) {
-		if (access(p, 'x'))
+		if (access(p, 'x')) {
+			_soc_ctl_bin_cache = p;
 			return p;
+		}
 	}
 	return null;
+}
+
+function npu_available() {
+	if (_npu_avail_cache == null)
+		_npu_avail_cache = (access('/usr/share/rpcd/ucode/luci.airoha-npu', 'r') == true);
+	return _npu_avail_cache;
 }
 
 function run_soc_ctl(args) {
@@ -307,6 +453,9 @@ function read_airoha_qos_hosts() {
 }
 
 function read_ppe_overview() {
+	let now_s = time();
+	if (_ppe_ov_cache.data != null && (now_s - _ppe_ov_cache.ts) < 2)
+		return _ppe_ov_cache.data;
 	let d = run_soc_ctl(['ppe', 'overview']);
 	if (type(d) != 'object')
 		return { available: false, ppe1_present: false, ppe2_present: false, entries: 0, sram_used: 0, dram_used: 0, sram_entries: 16384, dram_entries: 16384, unbind_age: 0 };
@@ -316,7 +465,7 @@ function read_ppe_overview() {
 	let dram_used = +(d.dram_used ?? 0);
 	let sram_cap = (d.sram_entries != null && +d.sram_entries > 0) ? +d.sram_entries : sram_def;
 	let dram_cap = (d.dram_entries != null && +d.dram_entries >= 0) ? +d.dram_entries : 16384;
-	return {
+	let out = {
 		available: !!(d.ppe1_present || d.ppe2_present),
 		ppe1_present: !!d.ppe1_present,
 		ppe2_present: ppe2,
@@ -327,6 +476,8 @@ function read_ppe_overview() {
 		dram_entries: dram_cap,
 		unbind_age: +(d.unbind_age ?? 0)
 	};
+	_ppe_ov_cache = { ts: now_s, data: out };
+	return out;
 }
 
 function read_qdma_queues() {
@@ -363,6 +514,9 @@ function read_ppe_srcmac() {
 }
 
 function read_fw4_offload_info() {
+	let now_s = time();
+	if (_fw4_offload_cache.data != null && (now_s - _fw4_offload_cache.ts) < 10)
+		return _fw4_offload_cache.data;
 	let ctx = cursor();
 	ctx.load('firewall');
 	let defs = null;
@@ -390,7 +544,7 @@ function read_fw4_offload_info() {
 	let wan_info = discover_wan_ifnames();
 	let wan_dev = wan_info.primary;
 	let wan_in_ft = (wan_dev != null && wan_dev != '') ? (index(ft_devices, wan_dev) >= 0) : null;
-	return {
+	let res = {
 		flow_offloading,
 		flow_offloading_hw,
 		fullcone,
@@ -402,6 +556,8 @@ function read_fw4_offload_info() {
 		dos_chain: has_dos_chain,
 		host_limit_chain: has_hlim_chain
 	};
+	_fw4_offload_cache = { ts: now_s, data: res };
+	return res;
 }
 
 function read_hostpol_fresh() {
@@ -411,39 +567,81 @@ function read_hostpol_fresh() {
 	return read_airoha_qos_hosts();
 }
 
-function read_port_eee(ethtool, dev) {
+function read_port_eee(ethtool, dev, carrier) {
 	if (ethtool == null || substr(dev, 0, 3) != 'lan')
 		return null;
+	let now_s = time();
+	let cached = _eee_cache[dev];
+	if (cached && cached.carrier === !!carrier && (now_s - cached.ts) < 15)
+		return cached.val;
 	let raw = read_cmd_output(`${ethtool} --show-eee ${dev}`);
-	if (raw == '' || index(raw, 'EEE status:') < 0)
-		return { supported: false };
-	let tm = match(raw, /Tx LPI:\s*([0-9]+)\s*\(us\)/);
-	return {
-		supported: true,
-		enabled: index(raw, 'EEE status: enabled') >= 0,
-		active: index(raw, 'enabled - active') >= 0,
-		tx_lpi: index(raw, 'Tx LPI: enabled') >= 0 || tm != null,
-		tx_lpi_us: tm != null ? +tm[1] : null
-	};
+	let val;
+	if (raw == '' || index(raw, 'EEE status:') < 0) {
+		val = { supported: false };
+	} else {
+		let tm = match(raw, /Tx LPI:\s*([0-9]+)\s*\(us\)/);
+		val = {
+			supported: true,
+			enabled: index(raw, 'EEE status: enabled') >= 0,
+			active: index(raw, 'enabled - active') >= 0,
+			tx_lpi: index(raw, 'Tx LPI: enabled') >= 0 || tm != null,
+			tx_lpi_us: tm != null ? +tm[1] : null
+		};
+	}
+	_eee_cache[dev] = { ts: now_s, carrier: !!carrier, val };
+	return val;
 }
 
-function inspect_ni_ports() {
+function read_all_tc_qdiscs_by_dev(tc) {
+	let by_dev = {};
+	let raw = read_cmd_output(`${tc} -s qdisc show`);
+	if (raw == '')
+		return by_dev;
+	let cur_dev = '';
+	for (let line in split(raw, '\n')) {
+		if (line == '')
+			continue;
+		if (substr(line, 0, 6) == 'qdisc ') {
+			let di = index(line, ' dev ');
+			if (di > 0) {
+				let rest = substr(line, di + 5);
+				let sp = index(rest, ' ');
+				cur_dev = sp > 0 ? substr(rest, 0, sp) : trim(rest);
+				if (!exists(by_dev, cur_dev))
+					by_dev[cur_dev] = [];
+			} else {
+				cur_dev = '';
+			}
+		}
+		if (cur_dev != '')
+			push(by_dev[cur_dev], line);
+	}
+	let out = {};
+	for (let k in keys(by_dev))
+		out[k] = join('\n', by_dev[k]);
+	return out;
+}
+
+function inspect_ni_ports(include_raw) {
 	let ports = qos.discover_ni_ports();
 	let tc = tc_bin();
 	let ethtool = ethtool_bin();
+	let all_qdiscs = tc != null ? read_all_tc_qdiscs_by_dev(tc) : {};
 	for (let port in ports) {
-		port.eee = read_port_eee(ethtool, port.device);
+		port.eee = read_port_eee(ethtool, port.device, port.carrier);
 		if (tc == null) {
 			port.egress_info = { mode: 'no_tc' };
 			port.ingress_info = { mode: 'no_tc' };
 			continue;
 		}
-		let qdisc = trim(read_cmd_output(`${tc} -s qdisc show dev ${port.device}`));
+		let qdisc = trim(all_qdiscs[port.device] || '');
 		let flt = index(qdisc, 'clsact') >= 0
 			? trim(read_cmd_output(`${tc} -s filter show dev ${port.device} ingress`))
 			: '';
-		port.qdisc_raw = qdisc;
-		port.ingress_raw = flt;
+		if (include_raw !== false) {
+			port.qdisc_raw = qdisc;
+			port.ingress_raw = flt;
+		}
 
 		port.egress_info = qos.parse_tc_qdisc(qdisc);
 
@@ -478,51 +676,68 @@ function read_nft_stats() {
 	if (!nft)
 		return out;
 
-	let ft_dump = read_cmd_output(`${nft} list chain inet fw4 offload_ft`);
-	if (index(ft_dump, 'flow add @ft') < 0)
-		ft_dump = read_cmd_output(`${nft} list chain inet fw4 forward`);
-	for (let line in split(ft_dump, '\n')) {
-		if (index(line, 'flow add @ft') >= 0 &&
-		    (index(line, 'airoha-qos:dpi-gate') >= 0 || index(line, '0x80000000') >= 0)) {
-			out.dpi_gate = true;
-			break;
-		}
-	}
-
 	let raw = read_cmd_output(`${nft} -j list chain inet fw4 airoha_qos_mangle`);
-	if (raw == '')
-		return out;
-	let parsed;
-	try { parsed = json(raw); } catch (e) { return out; }
-	if (type(parsed) != 'object' || type(parsed.nftables) != 'array')
-		return out;
-
 	let dom_cos = {};
-	for (let item in parsed.nftables) {
-		if (type(item.rule) != 'object')
-			continue;
-		let cmt = item.rule.comment;
-		if (type(cmt) != 'string' || substr(cmt, 0, 16) != 'airoha-qos:')
-			continue;
-		let key = substr(cmt, 16);
-		let dm = match(key, /^__app_dom_c([0-7])$/);
-		if (dm != null)
-			dom_cos[dm[1]] = true;
-		let rec = out.rules[key] || { packets: 0, bytes: 0, instances: 0 };
-		rec.instances++;
-		for (let ex in (item.rule.expr || [])) {
-			if (type(ex.counter) == 'object') {
-				rec.packets += +(ex.counter.packets || 0);
-				rec.bytes += +(ex.counter.bytes || 0);
+	if (raw != '') {
+		let parsed;
+		try { parsed = json(raw); } catch (e) { parsed = null; }
+		if (type(parsed) == 'object' && type(parsed.nftables) == 'array') {
+			for (let item in parsed.nftables) {
+				if (type(item.rule) != 'object')
+					continue;
+				let cmt = item.rule.comment;
+				if (type(cmt) != 'string' || substr(cmt, 0, 11) != 'airoha-qos:')
+					continue;
+				let key = substr(cmt, 11);
+				if (substr(key, 0, 11) == '__app_dom_c' && length(key) == 12) {
+					let ch = substr(key, 11, 1);
+					if (ch >= '0' && ch <= '7')
+						dom_cos[ch] = true;
+				}
+				let rec = out.rules[key] || { packets: 0, bytes: 0, instances: 0 };
+				rec.instances++;
+				for (let ex in (item.rule.expr || [])) {
+					if (type(ex.counter) == 'object') {
+						rec.packets += +(ex.counter.packets || 0);
+						rec.bytes += +(ex.counter.bytes || 0);
+					}
+				}
+				out.rules[key] = rec;
 			}
 		}
-		out.rules[key] = rec;
 	}
-	for (let ck in keys(dom_cos)) {
-		let v4 = count_nft_set_elems(nft, `airoha_qos_app_c${ck}_v4`);
-		let v6 = count_nft_set_elems(nft, `airoha_qos_app_c${ck}_v6`);
-		out.app_sets['c' + ck] = { v4, v6 };
-		out.app_ip_total += v4 + v6;
+
+	let now_s = time();
+	let dom_keys = sort(keys(dom_cos));
+	let dom_sig = join(',', dom_keys);
+	if (_nft_slow_cache.ts > 0 && (now_s - _nft_slow_cache.ts) < 10 && _nft_slow_cache.dom_sig == dom_sig) {
+		out.dpi_gate = _nft_slow_cache.dpi_gate;
+		out.app_sets = _nft_slow_cache.app_sets;
+		out.app_ip_total = _nft_slow_cache.app_ip_total;
+	} else {
+		let ft_dump = read_cmd_output(`${nft} list chain inet fw4 offload_ft`);
+		if (index(ft_dump, 'flow add @ft') < 0)
+			ft_dump = read_cmd_output(`${nft} list chain inet fw4 forward`);
+		for (let line in split(ft_dump, '\n')) {
+			if (index(line, 'flow add @ft') >= 0 &&
+			    (index(line, 'airoha-qos:dpi-gate') >= 0 || index(line, '0x80000000') >= 0)) {
+				out.dpi_gate = true;
+				break;
+			}
+		}
+		for (let ck in dom_keys) {
+			let v4 = count_nft_set_elems(nft, `airoha_qos_app_c${ck}_v4`);
+			let v6 = count_nft_set_elems(nft, `airoha_qos_app_c${ck}_v6`);
+			out.app_sets['c' + ck] = { v4, v6 };
+			out.app_ip_total += v4 + v6;
+		}
+		_nft_slow_cache = {
+			ts: now_s,
+			dpi_gate: out.dpi_gate,
+			app_sets: out.app_sets,
+			app_ip_total: out.app_ip_total,
+			dom_sig
+		};
 	}
 	out.active = length(keys(out.rules)) > 0;
 	return out;
@@ -558,13 +773,24 @@ function inspect_usb_audit_dir(usb_path) {
 	return { dir, files: length(files), total_bytes, latest };
 }
 
+function fe_debugfs_file(name) {
+	if (_fe_dbg_dir == null) {
+		let c = glob('/sys/kernel/debug/*.ethernet');
+		_fe_dbg_dir = length(c) ? c[0] : '/sys/kernel/debug/airoha_fe';
+	}
+	return _fe_dbg_dir + '/' + name;
+}
+
 function read_fe_qos_summary() {
-	let candidates = glob('/sys/kernel/debug/*.ethernet/flows');
-	let path = length(candidates) ? candidates[0] : '/sys/kernel/debug/airoha_fe/flows';
-	let raw = readfile(path);
+	let now_s = time();
+	if (_fe_summary_cache.data != null && (now_s - _fe_summary_cache.ts) < 2)
+		return _fe_summary_cache.data;
+	let raw = readfile(fe_debugfs_file('flows'));
 	if (raw == null) {
-		let bind_raw = readfile('/sys/kernel/debug/ppe/bind');
+		/* Single-pass read of /sys/kernel/debug/ppe/entries (superset of bind).
+		 * Only fall back to /sys/kernel/debug/ppe/bind when entries is absent. */
 		let entries_raw = readfile('/sys/kernel/debug/ppe/entries');
+		let bind_raw = entries_raw == null ? readfile('/sys/kernel/debug/ppe/bind') : null;
 		if (bind_raw == null && entries_raw == null)
 			return null;
 		let total = 0, bound = 0, learning = 0, packets = 0, bytes = 0;
@@ -576,10 +802,10 @@ function read_fe_qos_summary() {
 			if (s == '')
 				continue;
 			let up = uc(s);
-			if (match(up, /\b(UNB|UNBOUND|LEARN|LEARNING)\b/) != null) {
+			if (index(up, 'UNB') >= 0 || index(up, 'LEARN') >= 0) {
 				total++;
 				learning++;
-			} else if (match(up, /\b(BND|BOUND)\b/) != null) {
+			} else if (index(up, 'BND') >= 0 || index(up, 'BOUND') >= 0) {
 				total++;
 				bound++;
 			} else if (index(up, 'FIN') >= 0 || match(s, /^[0-9a-fA-F]{4,6}\s+/) != null) {
@@ -591,27 +817,20 @@ function read_fe_qos_summary() {
 			let bym = match(s, /\bbytes=([0-9]+)/);
 			if (bym != null)
 				bytes += +bym[2];
-			let cm = match(s, /\bcos=([0-7])\b/);
-			if (cm != null) {
-				let c = +cm[1];
-				cos_counts[c]++;
-				cos_explicit++;
-				if (c >= 5) cos_high++;
-				else if (c >= 2) cos_normal++;
-				else cos_low++;
+			let ci = index(s, ' cos=');
+			if (ci >= 0) {
+				let ch = substr(s, ci + 5, 1);
+				if (ch >= '0' && ch <= '7') {
+					let c = +ch;
+					cos_counts[c]++;
+					cos_explicit++;
+					if (c >= 5) cos_high++;
+					else if (c >= 2) cos_normal++;
+					else cos_low++;
+				}
 			}
 		}
-		if (entries_raw != null && bind_raw != null && bound == 0) {
-			for (let line in split(trim(bind_raw), '\n')) {
-				let s = trim(line);
-				if (s == '')
-					continue;
-				let up = uc(s);
-				if (match(up, /\b(BND|BOUND)\b/) != null || match(s, /^[0-9a-fA-F]{4,6}\s+/) != null)
-					bound++;
-			}
-		}
-		return {
+		let res = {
 			source: 'ppe_debugfs',
 			total,
 			bound,
@@ -627,32 +846,49 @@ function read_fe_qos_summary() {
 			pol_host: 0,
 			pol2_bound: 0
 		};
+		_fe_summary_cache = { ts: now_s, data: res };
+		return res;
 	}
 	let total = 0, cos_explicit = 0, cos_high = 0, cos_normal = 0, cos_low = 0;
 	let pol_flow = 0, pol_host = 0, pol2_bound = 0;
 	let cos_counts = [0, 0, 0, 0, 0, 0, 0, 0];
 	for (let line in split(trim(raw), '\n')) {
-		if (line == '' || match(line, /\bdeleting=1\b/) != null)
+		if (line == '' || index(line, 'deleting=1') >= 0)
 			continue;
 		total++;
-		if (match(line, /\bcos_set=1\b/) != null)
+		if (index(line, 'cos_set=1') >= 0)
 			cos_explicit++;
-		let cm = match(line, /\bcos=([0-7])\b/);
-		let cos = cm != null ? +cm[1] : 0;
+		let ci = index(line, ' cos=');
+		let cos = 0;
+		if (ci >= 0) {
+			let ch = substr(line, ci + 5, 1);
+			if (ch >= '0' && ch <= '7')
+				cos = +ch;
+		}
 		cos_counts[cos]++;
 		if (cos >= 5) cos_high++;
 		else if (cos >= 2) cos_normal++;
 		else cos_low++;
-		let pm = match(line, /\bpol=(-?[0-9]+)\s+host=([01])\b/);
-		if (pm != null && +pm[1] >= 0) {
-			if (pm[2] == '1') pol_host++;
-			else pol_flow++;
+		let pi = index(line, ' pol=');
+		if (pi >= 0 && substr(line, pi + 5, 1) != '-') {
+			let hi = index(line, ' host=', pi + 5);
+			if (hi >= 0) {
+				if (substr(line, hi + 6, 1) == '1') pol_host++;
+				else pol_flow++;
+			}
 		}
-		let p2 = match(line, /\bpol2=([0-9]+)\b/);
-		if (p2 != null && +p2[1] > 0)
-			pol2_bound++;
+		let p2i = index(line, ' pol2=');
+		if (p2i >= 0) {
+			let rest = substr(line, p2i + 6);
+			let sp = index(rest, ' ');
+			let pv = +(sp > 0 ? substr(rest, 0, sp) : rest);
+			if (pv > 0)
+				pol2_bound++;
+		}
 	}
-	return { total, cos_explicit, cos_high, cos_normal, cos_low, cos_counts, pol_flow, pol_host, pol2_bound };
+	let res = { total, cos_explicit, cos_high, cos_normal, cos_low, cos_counts, pol_flow, pol_host, pol2_bound };
+	_fe_summary_cache = { ts: now_s, data: res };
+	return res;
 }
 
 function read_ip_to_mac_map() {
@@ -801,11 +1037,6 @@ function read_lan_device_directory(ctx) {
 	return { aliases, dhcp_names, mac_to_ipv4, ip_to_mac };
 }
 
-function fe_debugfs_file(name) {
-	let c = glob('/sys/kernel/debug/*.ethernet/' + name);
-	return length(c) ? c[0] : ('/sys/kernel/debug/airoha_fe/' + name);
-}
-
 function read_mt7530_mirror() {
 	let tc = tc_bin();
 	if (!tc)
@@ -876,11 +1107,19 @@ function read_rx_steering() {
 }
 
 function is_proc_running(comm) {
+	let now_s = time();
+	let c = _proc_run_cache[comm];
+	if (c && (now_s - c.ts) < 5)
+		return c.val;
+	let found = false;
 	for (let p in glob('/proc/[0-9]*/comm')) {
-		if (trim(readfile(p) || '') == comm)
-			return true;
+		if (trim(readfile(p) || '') == comm) {
+			found = true;
+			break;
+		}
 	}
-	return false;
+	_proc_run_cache[comm] = { ts: now_s, val: found };
+	return found;
 }
 
 function is_cmdline_running(prog_name) {
@@ -901,21 +1140,53 @@ function is_cmdline_running(prog_name) {
 }
 
 function read_crypto_status() {
-	let crypto_raw = readfile('/proc/crypto') || '';
-	let hw = qos.parse_airoha_eip93(
-		'/sys/bus/platform/devices/1fb70000.crypto',
-		crypto_raw,
-		readfile('/proc/interrupts')
-	);
-	let algos = hw.algorithms || [];
-	sort(algos, (a, b) => a.name != b.name ? (a.name < b.name ? -1 : 1) : (b.priority - a.priority));
-	let hw_passed = 0, hw_total = 0;
-	for (let a in algos) {
-		if (a.hw_engine) {
-			hw_total++;
-			if (a.selftest == 'passed') hw_passed++;
+	let now_s = time();
+	let intr_raw = readfile('/proc/interrupts') || '';
+	let hw_base, algos, hw_passed, hw_total, ghash_4x_neon;
+	if (_crypto_static_cache.ts > 0 && (now_s - _crypto_static_cache.ts) < 30 && _crypto_static_cache.hw_base != null) {
+		hw_base = _crypto_static_cache.hw_base;
+		algos = _crypto_static_cache.algos;
+		hw_passed = _crypto_static_cache.hw_passed;
+		hw_total = _crypto_static_cache.hw_total;
+		ghash_4x_neon = _crypto_static_cache.ghash_4x_neon;
+	} else {
+		let crypto_raw = readfile('/proc/crypto') || '';
+		hw_base = qos.parse_airoha_eip93(
+			'/sys/bus/platform/devices/1fb70000.crypto',
+			crypto_raw,
+			intr_raw
+		);
+		algos = hw_base.algorithms || [];
+		sort(algos, (a, b) => a.name != b.name ? (a.name < b.name ? -1 : 1) : (b.priority - a.priority));
+		hw_passed = 0;
+		hw_total = 0;
+		for (let a in algos) {
+			if (a.hw_engine) {
+				hw_total++;
+				if (a.selftest == 'passed') hw_passed++;
+			}
+		}
+		ghash_4x_neon = (index(lc(crypto_raw), 'ghash-neon') >= 0);
+		_crypto_static_cache = { ts: now_s, hw_base, algos, hw_passed, hw_total, ghash_4x_neon };
+	}
+	let eip_irqs = 0;
+	let trng_irqs = 0;
+	for (let line in split(intr_raw, '\n')) {
+		if (index(line, '1fb70000.crypto') >= 0 || index(line, 'eip93') >= 0) {
+			let cols = split(trim(line), /\s+/);
+			for (let i = 1; i < length(cols); i++) {
+				if (match(cols[i], /^[0-9]+$/)) eip_irqs += +cols[i];
+				else break;
+			}
+		} else if (index(line, '1faa1000.rng') >= 0) {
+			let cols = split(trim(line), /\s+/);
+			for (let i = 1; i < length(cols); i++) {
+				if (match(cols[i], /^[0-9]+$/)) trng_irqs += +cols[i];
+				else break;
+			}
 		}
 	}
+	let hw = { ...hw_base, irq_total: eip_irqs || hw_base.irq_total || 0 };
 	let ktls_raw = readfile('/proc/net/tls_stat');
 	let ktls_rx_inplace_raw = readfile('/sys/module/tls/parameters/rx_inplace');
 	let ktls_rx_aligned_raw = readfile('/sys/module/tls/parameters/rx_aligned_output');
@@ -940,20 +1211,8 @@ function read_crypto_status() {
 			else if (km[1] == 'TlsRxSw') ktls.rx_sw = +km[2];
 		}
 	}
-	let ghash_4x_neon = (index(lc(crypto_raw), 'ghash-neon') >= 0);
 	let trng_cur = trim(readfile('/sys/class/misc/hw_random/rng_current') || '');
 	let trng_qual_raw = readfile('/sys/class/misc/hw_random/rng_quality');
-	let trng_irqs = 0;
-	let intr_raw = readfile('/proc/interrupts') || '';
-	for (let line in split(intr_raw, '\n')) {
-		if (index(line, '1faa1000.rng') >= 0) {
-			let cols = split(trim(line), /\s+/);
-			for (let i = 1; i < length(cols); i++) {
-				if (match(cols[i], /^[0-9]+$/)) trng_irqs += +cols[i];
-				else break;
-			}
-		}
-	}
 	let trng = {
 		available: length(trng_cur) > 0 && trng_cur != 'none',
 		current: length(trng_cur) > 0 ? trng_cur : null,
@@ -995,7 +1254,7 @@ function read_vpn_interfaces() {
 	return out;
 }
 
-function read_tx_offload() {
+function read_tx_offload(ppe_opt, fw4_opt) {
 	let ethtool = ethtool_bin();
 	let ports = qos.discover_ni_ports();
 	let dev = 'lan1';
@@ -1008,28 +1267,34 @@ function read_tx_offload() {
 
 	let nic = null;
 	if (ethtool) {
-		let raw = read_cmd_output(`${ethtool} -k ${dev}`);
-		if (raw != '') {
-			let pf = (name) => {
-				for (let line in split(raw, '\n')) {
-					let s = trim(line);
-					if (substr(s, 0, length(name) + 1) == name + ':')
-						return substr(trim(substr(s, length(name) + 1)), 0, 2) == 'on';
-				}
-				return null;
-			};
-			nic = {
-				device: dev, rx_csum: pf('rx-checksumming'), tx_csum: pf('tx-checksumming'),
-				sg: pf('scatter-gather'), tso: pf('tx-tcp-segmentation'),
-				tso_v6: pf('tx-tcp6-segmentation'), gso: pf('generic-segmentation-offload'),
-				gro: pf('generic-receive-offload')
-			};
+		let now_s = time();
+		if (_nic_feat_cache.dev == dev && _nic_feat_cache.ts > 0 && (now_s - _nic_feat_cache.ts) < 10) {
+			nic = _nic_feat_cache.nic;
+		} else {
+			let raw = read_cmd_output(`${ethtool} -k ${dev}`);
+			if (raw != '') {
+				let pf = (name) => {
+					for (let line in split(raw, '\n')) {
+						let s = trim(line);
+						if (substr(s, 0, length(name) + 1) == name + ':')
+							return substr(trim(substr(s, length(name) + 1)), 0, 2) == 'on';
+					}
+					return null;
+				};
+				nic = {
+					device: dev, rx_csum: pf('rx-checksumming'), tx_csum: pf('tx-checksumming'),
+					sg: pf('scatter-gather'), tso: pf('tx-tcp-segmentation'),
+					tso_v6: pf('tx-tcp6-segmentation'), gso: pf('generic-segmentation-offload'),
+					gro: pf('generic-receive-offload')
+				};
+			}
+			_nic_feat_cache = { ts: now_s, dev, nic };
 		}
 	}
 
-	let ppe = read_ppe_overview();
+	let ppe = ppe_opt || read_ppe_overview();
 	let srcmac = read_ppe_srcmac();
-	let fw4 = read_fw4_offload_info();
+	let fw4 = fw4_opt || read_fw4_offload_info();
 	let available = {
 		tx_csum: nic != null && nic.tx_csum != null,
 		tso: nic != null && nic.tso != null,
@@ -1094,7 +1359,7 @@ function read_vpn_status() {
 	}
 	let kmods = [];
 	for (let sp in [
-		{ name: 'airoha_eip93', role: 'Airoha EIP-93 hardware crypto engine' },
+		{ name: 'crypto_hw_eip93', aliases: ['airoha_eip93', 'eip93'], role: 'Airoha EIP-93 hardware crypto engine' },
 		{ name: 'l2tp_core', role: 'L2TP core protocol stack' },
 		{ name: 'l2tp_netlink', role: 'L2TP Netlink control interface' },
 		{ name: 'l2tp_ppp', role: 'PPPoL2TP data-plane driver' },
@@ -1106,8 +1371,18 @@ function read_vpn_status() {
 		{ name: 'esp4', role: 'IPsec ESP IPv4 transform' },
 		{ name: 'esp6', role: 'IPsec ESP IPv6 transform' }
 	]) {
+		let matched_name = sp.name;
 		let m = mods[sp.name];
-		push(kmods, { name: sp.name, role: sp.role, loaded: m != null, refcnt: m ? m.refcnt : 0 });
+		if (m == null && sp.aliases) {
+			for (let al in sp.aliases) {
+				if (mods[al] != null) {
+					matched_name = al;
+					m = mods[al];
+					break;
+				}
+			}
+		}
+		push(kmods, { name: matched_name, role: sp.role, loaded: m != null, refcnt: m ? m.refcnt : 0 });
 	}
 	let pppol2tp_list = glob('/usr/lib/pppd/*/pppol2tp.so');
 	let pptp_so_list = glob('/usr/lib/pppd/*/pptp.so');
@@ -1259,13 +1534,142 @@ function read_silicon_dataplane() {
 
 const methods = {
 	status: {
-		call: function() {
+		args: { scope: '' },
+		call: function(req) {
+			let sc = (req && req.args && req.args.scope) ? ('' + req.args.scope) : '';
+			let npu_ok = npu_available();
+			let now_s = time();
+			let up_ms = uptime_ms();
+
+			if (sc == 'cockpit') {
+				let ctx = cursor();
+				ctx.load('airoha_qos');
+				let g = ctx.get_all('airoha_qos', 'global') || {};
+				let audit_mib = read_audit_mib_fresh();
+				let compact_mib = { ...audit_mib };
+				delete compact_mib.by_label;
+				return {
+					dpi: qos.parse_dpi_status(readfile(qos.dpi_proc_file('status'))),
+					dpi_apps: qos.parse_dpi_apps(readfile(qos.dpi_proc_file('apps'))),
+					autorate: qos.parse_autorate_state(readfile(qos.AUTORATE_STATE_PATH)),
+					queue_roles: qos.QUEUE_ROLES,
+					queue_preset: g.queue_preset || 'smart_default',
+					hostpol: read_hostpol_fresh(),
+					audit_mib: compact_mib,
+					airoha_qos_stats: read_airoha_qos_stats(),
+					qdma_queues: { available: soc_ctl_bin() != null },
+					fe_status: read_fe_status(),
+					ppe: read_ppe_overview(),
+					nft: read_nft_stats(),
+					fe_summary: read_fe_qos_summary(),
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'rules') {
+				return {
+					dpi: qos.parse_dpi_status(readfile(qos.dpi_proc_file('status'))),
+					dpi_apps: qos.parse_dpi_apps(readfile(qos.dpi_proc_file('apps'))),
+					audit_mib: read_audit_mib_fresh(),
+					nft: read_nft_stats(),
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'ports') {
+				return {
+					autorate: qos.parse_autorate_state(readfile(qos.AUTORATE_STATE_PATH)),
+					ni_ports: inspect_ni_ports(true),
+					hw_shaper_cascade: soc_ctl_bin() != null || access(qos.te_file('shaper'), 'r') == true,
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'dos') {
+				let ctx = cursor();
+				ctx.load('airoha_qos');
+				let g = ctx.get_all('airoha_qos', 'global') || {};
+				return {
+					dos: read_dos_nft_status(g),
+					storm: qos.parse_storm(readfile(qos.te_file('storm'))),
+					specpkt: qos.parse_specpkt(readfile(qos.te_file('specpkt'))),
+					te_flow: qos.parse_te_flow(readfile(qos.te_file('te_flow'))),
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'te') {
+				let ctx = cursor();
+				ctx.load('airoha_qos');
+				let g = ctx.get_all('airoha_qos', 'global') || {};
+				return {
+					queue_preset: g.queue_preset || 'smart_default',
+					hostpol: read_hostpol_fresh(),
+					fe_summary: read_fe_qos_summary(),
+					airoha_qos_stats: read_airoha_qos_stats(),
+					qdma_queues: read_qdma_queues(),
+					fe_status: read_fe_status(),
+					ppe: read_ppe_overview(),
+					te_flow: qos.parse_te_flow(readfile(qos.te_file('te_flow'))),
+					pie: qos.parse_pie(readfile(qos.te_file('pie'))),
+					pfc: qos.parse_pfc(readfile(qos.te_file('pfc'))),
+					l2_cls: qos.parse_l2_cls(readfile(qos.te_file('l2_cls'))),
+					cls: read_fe_cls(),
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'mirror') {
+				return {
+					mirror: read_mt7530_mirror(),
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'offload') {
+				let fw4_offload = read_fw4_offload_info();
+				let ppe = read_ppe_overview();
+				let tx_off = read_tx_offload(ppe, fw4_offload);
+				return {
+					tx_offload: tx_off,
+					ppe: tx_off.ppe,
+					srcmac: tx_off.srcmac,
+					fw4_offload,
+					pcs: read_pcs_status(),
+					fe_status: read_fe_status(),
+					silicon_dp: read_silicon_dataplane(),
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
+			if (sc == 'vpn') {
+				return {
+					vpn: read_vpn_status(),
+					npu_available: npu_ok,
+					uptime_ms: up_ms,
+					queried_at: now_s
+				};
+			}
+
 			let ctx = cursor();
 			ctx.load('airoha_qos');
 			let g = ctx.get_all('airoha_qos', 'global') || {};
 			let fw4_offload = read_fw4_offload_info();
 			let dos_info = read_dos_nft_status(g);
-			let tx_off = read_tx_offload();
+			let tx_off = read_tx_offload(null, fw4_offload);
 			return {
 				dpi: qos.parse_dpi_status(readfile(qos.dpi_proc_file('status'))),
 				dpi_apps: qos.parse_dpi_apps(readfile(qos.dpi_proc_file('apps'))),
@@ -1281,7 +1685,7 @@ const methods = {
 				ppe: tx_off.ppe,
 				srcmac: tx_off.srcmac,
 				fw4_offload,
-				npu_available: access('/usr/share/rpcd/ucode/luci.airoha-npu', 'r') == true,
+				npu_available: npu_ok,
 				te_flow: qos.parse_te_flow(readfile(qos.te_file('te_flow'))),
 				dos: dos_info,
 				pie: qos.parse_pie(readfile(qos.te_file('pie'))),
@@ -1290,7 +1694,7 @@ const methods = {
 				specpkt: qos.parse_specpkt(readfile(qos.te_file('specpkt'))),
 				l2_cls: qos.parse_l2_cls(readfile(qos.te_file('l2_cls'))),
 				cls: read_fe_cls(),
-				ni_ports: inspect_ni_ports(),
+				ni_ports: inspect_ni_ports(true),
 				hw_shaper_cascade: soc_ctl_bin() != null || access(qos.te_file('shaper'), 'r') == true,
 				nft: read_nft_stats(),
 				fe_summary: read_fe_qos_summary(),
@@ -1298,8 +1702,8 @@ const methods = {
 				tx_offload: tx_off,
 				silicon_dp: read_silicon_dataplane(),
 				vpn: read_vpn_status(),
-				uptime_ms: uptime_ms(),
-				queried_at: time()
+				uptime_ms: up_ms,
+				queried_at: now_s
 			};
 		}
 	},
@@ -1456,6 +1860,7 @@ const methods = {
 			}
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'hostpol-only']);
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, mac };
 		}
 	},
@@ -1491,6 +1896,7 @@ const methods = {
 			}
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'apply']);
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc };
 		}
 	},
@@ -1536,6 +1942,7 @@ const methods = {
 			}
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', was_enabled ? 'ports-only' : 'apply']);
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, preset: pid, strict_bands: strict_n };
 		}
 	},
@@ -1589,6 +1996,7 @@ const methods = {
 			if (!write_whole_file(target, raw, 0644))
 				return { ok: false, error: 'failed to save ' + target };
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'dpi-only']);
+			invalidate_runtime_caches();
 			return {
 				ok: rc == 0,
 				code: rc,
@@ -1608,6 +2016,7 @@ const methods = {
 			if (access(target, 'r'))
 				unlink(target);
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'dpi-only']);
+			invalidate_runtime_caches();
 			let loaded = qos.load_oaf_text();
 			return { ok: rc == 0, text: loaded.text, custom: false };
 		}
@@ -1616,6 +2025,7 @@ const methods = {
 	apply: {
 		call: function() {
 			let rc = system(['/etc/init.d/airoha-qos', 'reload']);
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc };
 		}
 	},
@@ -1725,6 +2135,7 @@ const methods = {
 			}
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'apply']);
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, preset };
 		}
 	},
@@ -1764,30 +2175,13 @@ const methods = {
 		args: { offset: 0, limit: 0 },
 		call: function(req) {
 			let cat = load_catalog_cached();
-			let all_apps = cat.apps || [];
-			let total = length(all_apps);
-			let domain_total = 0, port_total = 0;
-			for (let a in all_apps) {
-				domain_total += length(a.domains || []);
-				port_total += length(a.tcp || []) + length(a.udp || []);
-			}
+			let compact_all = cat._compact || [];
+			let total = length(compact_all);
 			let off = qos.parse_uint(req.args.offset ?? '0', 0, 100000) ?? 0;
 			let lim = qos.parse_uint(req.args.limit ?? '0', 0, 3000) ?? 0;
 			let max_single = 3000;
 			let eff_lim = lim > 0 ? lim : max_single;
-			let slice_apps = slice(all_apps, off, off + eff_lim);
-			let compact = [];
-			for (let a in slice_apps) {
-				push(compact, {
-					id: a.id,
-					name: a.name,
-					cat: a.cat,
-					qos_class: a.qos_class,
-					d_cnt: length(a.domains || []),
-					t_cnt: length(a.tcp || []),
-					u_cnt: length(a.udp || [])
-				});
-			}
+			let compact = slice(compact_all, off, off + eff_lim);
 			let next_off = off + length(compact);
 			let has_more = next_off < total;
 			return {
@@ -1796,8 +2190,8 @@ const methods = {
 				source: cat.source,
 				custom: !!cat.custom,
 				total_apps: total,
-				domain_total,
-				port_total,
+				domain_total: cat._domain_total || 0,
+				port_total: cat._port_total || 0,
 				offset: off,
 				limit: eff_lim,
 				has_more,
@@ -1937,6 +2331,7 @@ const methods = {
 					ctx.set('airoha_qos', 'dpi', 'enabled', '1');
 				ctx.commit('airoha_qos');
 				let rc = system(['/usr/libexec/airoha-qos-apply', 'apply']);
+				invalidate_runtime_caches();
 				return { ok: rc == 0, code: rc, mode, count: added, total_apps: length(cat.apps || []) };
 			} else if (mode == 'upsert_rule') {
 				let mtype = req.args.match_type == 'app' ? 'app' : 'category';
@@ -1984,6 +2379,7 @@ const methods = {
 				ctx.set('airoha_qos', 'global', 'enabled', '1');
 				ctx.commit('airoha_qos');
 				let rc = system(['/usr/libexec/airoha-qos-apply', 'apply']);
+				invalidate_runtime_caches();
 				return { ok: rc == 0, code: rc, mode, match_type: mtype, target_id: tid, cos, updated: !!existing };
 			} else if (mode == 'clear_rules') {
 				let old = [];
@@ -1992,6 +2388,7 @@ const methods = {
 					ctx.delete('airoha_qos', sid);
 				ctx.commit('airoha_qos');
 				let rc = system(['/usr/libexec/airoha-qos-apply', 'apply']);
+				invalidate_runtime_caches();
 				return { ok: rc == 0, code: rc, mode, removed: length(old) };
 			}
 			return { ok: false, error: 'Unknown mode: ' + mode };
@@ -2215,8 +2612,10 @@ const methods = {
 					if (raw) {
 						try {
 							let res = json(raw);
-							if (res && (+res.ts || 0) >= req_ts)
+							if (res && (+res.ts || 0) >= req_ts) {
+								auditnas.clear_spool_cache();
 								return res;
+							}
 						} catch (e) {}
 					}
 				}
@@ -2225,6 +2624,7 @@ const methods = {
 			let p = popen([NAS_BIN, 'flush_once'], 'r');
 			let raw = p ? trim(p.read('all') || '') : '';
 			let rc = p ? p.close() : 1;
+			auditnas.clear_spool_cache();
 			let obj = null;
 			try { obj = json(raw); } catch (e) {}
 			if (obj && type(obj) == 'object')
@@ -2262,38 +2662,43 @@ const methods = {
 			};
 
 			let dpi = qos.parse_dpi_status(readfile(qos.dpi_proc_file('status')));
-			let dpi_apps = qos.parse_dpi_apps(readfile(qos.dpi_proc_file('apps')));
 			let audit_mib = read_audit_mib_fresh();
 			let hostpol = read_hostpol_fresh();
 			let hw_hosts = read_hw_hosts_fresh();
 			let fe_summary = read_fe_qos_summary();
 			let dev_dir = read_lan_device_directory(ctx);
 			let ip_to_mac = dev_dir.ip_to_mac;
-			let events = qos.parse_audit_log(readfile(qos.dpi_proc_file('audit_log')), 4096);
-			let devices = qos.build_audit_device_profiles(events, hostpol.items, ip_to_mac, dev_dir, hw_hosts.by_mac);
-			let log_device_groups = qos.build_audit_log_device_groups(events, ip_to_mac, dev_dir, hostpol.items, hw_hosts.by_mac);
+			let events = read_audit_ring_cached(4096);
 
-			/* Build compact device name directory keyed by MAC (and IP when MAC absent) */
-			let dev_name_map = {};
-			for (let d in devices) {
-				let rec = {
-					name: d.display_name || d.ip || d.mac,
-					label: d.name_label || '',
-					suffix: d.name_suffix || '',
-					source: d.name_source || 'ip',
-					ip: d.ipv4 || d.ip || ''
-				};
-				if (d.mac != '') dev_name_map[d.mac] = rec;
-				else if (d.ip != '') dev_name_map[d.ip] = rec;
+			let now_s = time();
+			let top_seq = length(events) > 0 ? (events[0].seq || 0) : 0;
+			let hp_sig = length(hostpol.items || []) + ':' + (hostpol.entries_used || 0) + ':' + length(keys(hw_hosts.by_mac || {}));
+			let alias_sig = length(keys(dev_dir.aliases || {})) + ':' + length(keys(dev_dir.dhcp_names || {}));
+			let agg_key = `${top_seq}:${length(events)}:${hp_sig}:${alias_sig}`;
+			let agg = null;
+			let seq_delta = top_seq >= _audit_agg_cache.top_seq ? (top_seq - _audit_agg_cache.top_seq) : 9999;
+			if (_audit_agg_cache.data && _audit_agg_cache.key == agg_key && (now_s - _audit_agg_cache.ts) < 15) {
+				agg = _audit_agg_cache.data;
+			} else if (_audit_agg_cache.data && _audit_agg_cache.hp_sig == hp_sig &&
+			           _audit_agg_cache.alias_sig == alias_sig &&
+			           (now_s - _audit_agg_cache.ts) < 8 && seq_delta < 64) {
+				agg = _audit_agg_cache.data;
+				let fresh_recent = length(events) > 10 ? slice(events, 0, 10) : events;
+				for (let re in fresh_recent) {
+					if (re.mac == '' && ip_to_mac[re.src])
+						re.mac = ip_to_mac[re.src];
+				}
+				agg.recent_events = fresh_recent;
+			} else {
+				agg = qos.build_audit_dashboard_agg(events, hostpol.items, ip_to_mac, dev_dir, now_s, hw_hosts.by_mac);
+				_audit_agg_cache = { key: agg_key, hp_sig, alias_sig, top_seq, ts: now_s, data: agg };
 			}
-
-			let unique_hosts = {};
-			let src_counts = { tls_sni: 0, quic_sni: 0, http_host: 0, audit_sni: 0, audit_dns: 0, other: 0 };
-			for (let e in events) {
-				if (e.host != '') unique_hosts[e.host] = true;
-				if (exists(src_counts, e.source)) src_counts[e.source]++;
-				else src_counts.other++;
-			}
+			let devices = agg.devices;
+			let log_device_groups = agg.log_device_groups;
+			let dev_name_map = agg.dev_name_map;
+			let src_counts = agg.src_counts;
+			let visual = agg.visual;
+			let recent_events = agg.recent_events;
 
 			let storage = qos.discover_usb_storage();
 			let eff_usb = '';
@@ -2310,23 +2715,31 @@ const methods = {
 			storage.logger_running = usb_active && is_cmdline_running('airoha-audit-logger');
 			storage.usb_stats = eff_usb != '' ? inspect_usb_audit_dir(eff_usb) : null;
 
-			/* Build friendly names for DPI meter audit group slots (1..31) */
+			/* Build friendly names for DPI meter audit group slots (1..31), cached by catalog + UCI + OAF mtime */
 			let catalog = load_catalog_cached();
-			let oaf_loaded = qos.load_oaf_text();
-			let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
-			let plan = qos.build_audit_group_plan(app_secs, catalog, oaf_parsed, dsec, limit_secs);
-			let cat_name = {};
-			for (let c in (catalog.categories || []))
-				cat_name[c.id] = c.name || c.id;
-			let custom_lim_name = {};
-			for (let cl in (plan.custom_limits || []))
-				custom_lim_name[cl.label] = cl.name || cl.label;
+			let uci_st = stat('/etc/config/airoha_qos');
+			let oaf_st = stat(qos.oaf_custom_path()) || stat(qos.oaf_default_path());
+			let pkey = `${catalog._cache_key || ''}|${uci_st ? uci_st.mtime + ':' + uci_st.size : '0'}|${oaf_st ? oaf_st.mtime + ':' + oaf_st.size : '0'}`;
+			let pcache = _audit_plan_cache.key == pkey ? _audit_plan_cache.data : null;
+			if (!pcache) {
+				let oaf_loaded = qos.load_oaf_text();
+				let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
+				let plan = qos.build_audit_group_plan(app_secs, catalog, oaf_parsed, dsec, limit_secs);
+				let cat_name = {};
+				for (let c in (catalog.categories || []))
+					cat_name[c.id] = c.name || c.id;
+				let custom_lim_name = {};
+				for (let cl in (plan.custom_limits || []))
+					custom_lim_name[cl.label] = cl.name || cl.label;
+				pcache = { labels: plan.labels || {}, cat_name, custom_lim_name };
+				_audit_plan_cache = { key: pkey, data: pcache };
+			}
 			let group_meta = {};
 			for (let g in (audit_mib.groups || [])) {
-				let lbl = g.label || plan.labels['' + g.grp] || ('grp_' + g.grp);
+				let lbl = g.label || pcache.labels['' + g.grp] || ('grp_' + g.grp);
 				let friendly = lbl;
-				if (exists(custom_lim_name, lbl)) friendly = custom_lim_name[lbl];
-				else if (exists(cat_name, lbl)) friendly = cat_name[lbl];
+				if (exists(pcache.custom_lim_name, lbl)) friendly = pcache.custom_lim_name[lbl];
+				else if (exists(pcache.cat_name, lbl)) friendly = pcache.cat_name[lbl];
 				else if (substr(lbl, 0, 4) == 'oaf_' || substr(lbl, 0, 4) == 'oaf:') friendly = 'OAF · ' + substr(lbl, 4);
 				else if (substr(lbl, 0, 4) == 'app_' || substr(lbl, 0, 4) == 'app:') {
 					let ap = catalog.by_id[substr(lbl, 4)];
@@ -2341,13 +2754,6 @@ const methods = {
 				group_meta['' + g.grp] = { grp: g.grp, label: lbl, name: friendly };
 			}
 
-			let now_s = time();
-			let visual = qos.build_audit_visual_stats(events, ip_to_mac, now_s, dev_name_map);
-			let recent_events = length(events) > 10 ? slice(events, 0, 10) : events;
-			for (let re in recent_events) {
-				if (re.mac == '' && ip_to_mac[re.src])
-					re.mac = ip_to_mac[re.src];
-			}
 			let compact_mib = { ...audit_mib };
 			delete compact_mib.by_label;
 
@@ -2387,7 +2793,7 @@ const methods = {
 				ring_summary: {
 					total_in_ring: length(events),
 					unique_devices: length(devices),
-					unique_hosts: length(keys(unique_hosts)),
+					unique_hosts: agg.unique_hosts_cnt,
 					sources: src_counts
 				},
 				visual,
@@ -2408,12 +2814,6 @@ const methods = {
 			ctx.load(auditnas.PACKAGE);
 			let nas_cfg = auditnas.validate(ctx.get_all(auditnas.PACKAGE, 'nas')).config || { ram_max_entries: 4096 };
 			let ram_cap = nas_cfg.ram_max_entries > 4096 ? nas_cfg.ram_max_entries : 4096;
-			let proc_events = qos.parse_audit_log(readfile(qos.dpi_proc_file('audit_log')), 4096);
-			let all = (ram_cap > 4096 || auditnas.list_spool_segments(auditnas.SPOOL_DIR).total_events > 0)
-				? auditnas.read_extended_audit_events(proc_events, auditnas.SPOOL_DIR, ram_cap)
-				: proc_events;
-			let dev_dir = read_lan_device_directory(null);
-			let ip_to_mac = dev_dir.ip_to_mac;
 			let win = qos.parse_uint(req.args.window_sec ?? '0', 0, 86400 * 30) ?? 0;
 			let lim = qos.parse_uint(req.args.limit ?? '120', 1, 500) ?? 120;
 			let off = qos.parse_uint(req.args.offset ?? '0', 0, ram_cap) ?? 0;
@@ -2421,6 +2821,12 @@ const methods = {
 			let ts_to = req.args.ts_to != null ? +req.args.ts_to : 0;
 			let now_s = time();
 			let since_ts = ts_from > 0 ? ts_from : (win > 0 ? (now_s - win) : 0);
+			let proc_events = read_audit_ring_cached(4096);
+			let all = (ram_cap > 4096 || auditnas.list_spool_segments(auditnas.SPOOL_DIR).total_events > 0)
+				? auditnas.read_extended_audit_events(proc_events, auditnas.SPOOL_DIR, ram_cap, { since_ts })
+				: proc_events;
+			let dev_dir = read_lan_device_directory(null);
+			let ip_to_mac = dev_dir.ip_to_mac;
 
 			let dev_names = null;
 			if (trim('' + (req.args.q ?? '')) != '') {
@@ -2460,8 +2866,15 @@ const methods = {
 				queried_at: now_s
 			};
 			if (want_groups) {
-				let hw_hosts = read_hw_hosts_fresh();
-				out.device_groups = qos.build_audit_log_device_groups(res.matched, ip_to_mac, dev_dir, null, hw_hosts.by_mac);
+				let ev_top = length(res.matched) > 0 ? (res.matched[0].seq || 0) : 0;
+				let ev_key = `${ev_top}:${res.total}:${req.args.q || ''}|${req.args.device || ''}|${req.args.grp || 0}|${req.args.source || ''}|${win}|${ts_from}|${ts_to}`;
+				if (_audit_evgrp_cache.key == ev_key && _audit_evgrp_cache.device_groups != null && (now_s - _audit_evgrp_cache.ts) < 15) {
+					out.device_groups = _audit_evgrp_cache.device_groups;
+				} else {
+					let hw_hosts = read_hw_hosts_fresh();
+					out.device_groups = qos.build_audit_log_device_groups(res.matched, ip_to_mac, dev_dir, null, hw_hosts.by_mac);
+					_audit_evgrp_cache = { key: ev_key, ts: now_s, device_groups: out.device_groups };
+				}
 				if (trim('' + (req.args.device ?? '')) != '') {
 					out.target_groups = qos.build_audit_log_target_groups(res.matched);
 					out.device_timeline = qos.build_audit_device_timeline(res.matched, now_s);
@@ -2503,6 +2916,7 @@ const methods = {
 				ctx.set('airoha_qos', sid, 'name', clean);
 			}
 			ctx.commit('airoha_qos');
+			invalidate_runtime_caches();
 			return { ok: true, mac, name: clean, cleared: clean == '' };
 		}
 	},
@@ -2606,6 +3020,7 @@ const methods = {
 				if (hw_ok && (ul > 0 || dl > 0) && !live.enabled)
 					write_debugfs_cmd(path, 'enable 1');
 			}
+			invalidate_runtime_caches();
 
 			return {
 				ok: true,
@@ -2637,8 +3052,12 @@ const methods = {
 				log_ok = write_debugfs_cmd(qos.dpi_proc_file('config'), 'clear_audit');
 			if (log_ok && access(auditlog.RUN_DIR + '/syslog.active', 'r'))
 				system([SYSLOG_INIT, 'clear_queue']);
-			if (scope == 'all' || scope == 'log')
+			if (scope == 'all' || scope == 'log') {
 				system([NAS_INIT, 'clear_spool']);
+				_audit_ring_cache = { top_seq: 0, items: [] };
+				auditnas.clear_spool_cache();
+			}
+			invalidate_runtime_caches();
 			return { ok: mib_ok || hh_ok || log_ok, mib_cleared: mib_ok, hw_hosts_cleared: hh_ok, log_cleared: log_ok };
 		}
 	},
@@ -2708,6 +3127,7 @@ const methods = {
 				rc |= system([SYSLOG_INIT, 'reload']);
 				rc |= system([NAS_INIT, 'reload']);
 			}
+			invalidate_runtime_caches();
 			return {
 				ok: rc == 0,
 				code: rc,
@@ -2732,9 +3152,26 @@ const methods = {
 			let qos_enabled = qos.is_truthy(gsec.enabled ?? '1');
 			let audit_enabled = qos.is_truthy(asec.enabled ?? '1');
 			let catalog = load_catalog_cached();
-			let oaf_loaded = qos.load_oaf_text();
-			let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
-			let plan = qos.build_audit_group_plan(app_secs, catalog, oaf_parsed, dsec, qos_enabled ? limit_secs : [], now_tm);
+			let rtime = router_time_info(now_tm);
+			let uci_st = stat('/etc/config/airoha_qos');
+			let oaf_st = stat(qos.oaf_custom_path()) || stat(qos.oaf_default_path());
+			let al_key = `${catalog._cache_key || ''}|${uci_st ? uci_st.mtime + ':' + uci_st.size : '0'}|${oaf_st ? oaf_st.mtime + ':' + oaf_st.size : '0'}|${qos_enabled ? 1 : 0}|${rtime.iso_wday}:${rtime.text}`;
+			let al_cache = _applimit_plan_cache.key == al_key ? _applimit_plan_cache.data : null;
+			if (!al_cache) {
+				let oaf_loaded = qos.load_oaf_text();
+				let oaf_parsed = qos.parse_oaf_config(oaf_loaded.text || '', 5);
+				let plan = qos.build_audit_group_plan(app_secs, catalog, oaf_parsed, dsec, qos_enabled ? limit_secs : [], now_tm);
+				let cat_name = {};
+				for (let c in (catalog.categories || []))
+					cat_name[c.id] = c.name || c.id;
+				let norm_rules = [];
+				for (let s in limit_secs)
+					push(norm_rules, qos.normalize_app_limit_rule(s, catalog, now_tm));
+				al_cache = { plan, cat_name, norm_rules };
+				_applimit_plan_cache = { key: al_key, data: al_cache };
+			}
+			let plan = al_cache.plan;
+			let cat_name = al_cache.cat_name;
 			let audit_mib = read_audit_mib_fresh();
 			let is_dpi_backend = (audit_mib.backend == 'airoha_dpi_meter' || audit_mib.backend == 'airoha_qdma_acnt');
 			let dpi = qos.parse_dpi_status(readfile(qos.dpi_proc_file('status')));
@@ -2746,13 +3183,8 @@ const methods = {
 			}
 			let fe_summary = read_fe_qos_summary();
 
-			let cat_name = {};
-			for (let c in (catalog.categories || []))
-				cat_name[c.id] = c.name || c.id;
-
 			let rules = [];
-			for (let s in limit_secs) {
-				let nr = qos.normalize_app_limit_rule(s, catalog, now_tm);
+			for (let nr in al_cache.norm_rules) {
 				let is_block = (nr.action == 'block');
 				let active_now = qos_enabled && nr.effective_active;
 				let grp = active_now ? (plan.limit_to_grp[nr.id] || 0) : 0;
@@ -2843,7 +3275,7 @@ const methods = {
 				ok: true,
 				qos_enabled,
 				audit_enabled,
-				router_time: router_time_info(now_tm),
+				router_time: rtime,
 				dpi,
 				block_supported: !!(dpi && dpi.block_supported),
 				blocked_flows_total: (dpi && dpi.blocked_flows) || 0,
@@ -3079,6 +3511,7 @@ const methods = {
 				hw_applied = (rc == 0);
 			}
 			sync_scheduler_service();
+			invalidate_runtime_caches();
 			return {
 				ok: true,
 				id: sid,
@@ -3110,6 +3543,7 @@ const methods = {
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'applimit-only']);
 			sync_scheduler_service();
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, id: sid, enabled: en };
 		}
 	},
@@ -3128,6 +3562,7 @@ const methods = {
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'applimit-only']);
 			sync_scheduler_service();
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, id: sid };
 		}
 	},
@@ -3317,6 +3752,7 @@ const methods = {
 
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'hostpol-only']);
 			sync_scheduler_service();
+			invalidate_runtime_caches();
 			return {
 				ok: rc == 0,
 				code: rc,
@@ -3346,6 +3782,7 @@ const methods = {
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'hostpol-only']);
 			sync_scheduler_service();
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, id: sid, enabled: en };
 		}
 	},
@@ -3364,6 +3801,7 @@ const methods = {
 			ctx.commit('airoha_qos');
 			let rc = system(['/usr/libexec/airoha-qos-apply', 'hostpol-only']);
 			sync_scheduler_service();
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, id: sid };
 		}
 	},
@@ -3405,6 +3843,7 @@ const methods = {
 			ctx.set('airoha_qos', 'global', 'enabled', en ? '1' : '0');
 			ctx.commit('airoha_qos');
 			let rc = system(['/etc/init.d/airoha-qos', 'reload']);
+			invalidate_runtime_caches();
 			return { ok: rc == 0, code: rc, enabled: en };
 		}
 	},

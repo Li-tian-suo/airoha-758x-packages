@@ -495,69 +495,159 @@ export function list_spool_segments(spool_dir) {
 	};
 };
 
-export function read_extended_audit_events(proc_events, spool_dir, max_entries) {
+let _spool_seg_cache = {};
+let _spool_seg_order = [];
+let _spool_active_cache = { sig: '', items: [], max_ts: 0 };
+let _spool_merged_cache = { key: '', items: [] };
+
+function parse_jsonl_newest_first(txt) {
+	let items = [];
+	let max_ts = 0;
+	if (!txt || txt == '')
+		return { items, max_ts };
+	let lines = split(txt, '\n');
+	for (let i = length(lines) - 1; i >= 0; i--) {
+		let ln = trim(lines[i]);
+		if (ln == '')
+			continue;
+		let obj = null;
+		try { obj = json(ln); } catch (e) {}
+		if (!obj || obj.seq == null)
+			continue;
+		let ts = +obj.ts || 0;
+		if (ts > max_ts)
+			max_ts = ts;
+		push(items, {
+			seq: +obj.seq,
+			ts,
+			family: +obj.family || 4,
+			proto: +obj.proto || 6,
+			src: obj.src || '',
+			sport: +obj.sport || 0,
+			dst: obj.dst || '',
+			dport: +obj.dport || 0,
+			mac: obj.mac || '',
+			cos: obj.cos != null ? +obj.cos : -1,
+			source: obj.source || '',
+			audit_grp: +obj.audit_grp || 0,
+			app_id: obj.app_id || '',
+			app_name: obj.app_name || '',
+			host: obj.host || '',
+			bytes: +obj.bytes || 0
+		});
+	}
+	return { items, max_ts };
+}
+
+function load_cached_segment(seg) {
+	let key = `${seg.path}:${seg.bytes}`;
+	if (exists(_spool_seg_cache, key))
+		return _spool_seg_cache[key];
+	let p = popen(['gzip', '-dc', seg.path], 'r');
+	let txt = '';
+	if (p) {
+		txt = p.read('all') || '';
+		p.close();
+	}
+	let parsed = parse_jsonl_newest_first(txt);
+	_spool_seg_cache[key] = parsed;
+	push(_spool_seg_order, key);
+	while (length(_spool_seg_order) > 16) {
+		let old = shift(_spool_seg_order);
+		delete _spool_seg_cache[old];
+	}
+	return parsed;
+}
+
+export function clear_spool_cache() {
+	_spool_seg_cache = {};
+	_spool_seg_order = [];
+	_spool_active_cache = { sig: '', items: [], max_ts: 0 };
+	_spool_merged_cache = { key: '', items: [] };
+};
+
+export function read_extended_audit_events(proc_events, spool_dir, max_entries, opts) {
 	let cap = +max_entries || DEFAULT_RING_CAP;
+	let since_ts = (opts && opts.since_ts != null) ? +opts.since_ts : 0;
+	let plist = proc_events || [];
+	let sp = list_spool_segments(spool_dir);
+	let ast = sp.active_bytes > 0 ? stat(sp.active_path) : null;
+	let asig = ast ? `${ast.size}:${ast.mtime}` : `${sp.active_bytes}`;
+	let last_seg = length(sp.segments) > 0 ? sp.segments[length(sp.segments) - 1] : null;
+	let ptop = length(plist) > 0 && plist[0] ? (plist[0].seq || 0) : 0;
+	let mkey = `${spool_dir || ''}|${cap}|${since_ts}|${ptop}:${length(plist)}|${sp.total_events}:${length(sp.segments)}:${asig}:${last_seg ? last_seg.path + ':' + last_seg.bytes : ''}`;
+	if (_spool_merged_cache.key == mkey)
+		return _spool_merged_cache.items;
+
 	let out = [];
 	let seen = {};
-	for (let e in (proc_events || [])) {
+	let min_seq = 0;
+	for (let e in plist) {
 		if (!e || seen[e.seq]) continue;
 		seen[e.seq] = true;
 		push(out, e);
-		if (length(out) >= cap)
+		if (min_seq == 0 || e.seq < min_seq) min_seq = e.seq;
+		if (length(out) >= cap) {
+			_spool_merged_cache = { key: mkey, items: out };
 			return out;
+		}
 	}
-	let sp = list_spool_segments(spool_dir);
-	if (sp.total_events <= 0)
+	if (sp.total_events <= 0) {
+		_spool_merged_cache = { key: mkey, items: out };
 		return out;
+	}
 
-	let append_jsonl_text = (txt) => {
-		if (!txt || txt == '') return;
-		let lines = split(txt, '\n');
-		for (let i = length(lines) - 1; i >= 0; i--) {
-			let ln = trim(lines[i]);
-			if (ln == '') continue;
-			let obj = null;
-			try { obj = json(ln); } catch (e) {}
-			if (!obj || obj.seq == null || seen[obj.seq]) continue;
-			seen[obj.seq] = true;
-			push(out, {
-				seq: +obj.seq,
-				ts: +obj.ts || 0,
-				family: +obj.family || 4,
-				proto: +obj.proto || 6,
-				src: obj.src || '',
-				sport: +obj.sport || 0,
-				dst: obj.dst || '',
-				dport: +obj.dport || 0,
-				mac: obj.mac || '',
-				cos: obj.cos != null ? +obj.cos : -1,
-				source: obj.source || '',
-				audit_grp: +obj.audit_grp || 0,
-				app_id: obj.app_id || '',
-				app_name: obj.app_name || '',
-				host: obj.host || '',
-				bytes: +obj.bytes || 0
-			});
+	let append_items = (arr) => {
+		if (!arr || length(arr) == 0)
+			return;
+		let first_seq = arr[0].seq || 0;
+		/* Fast path: strictly older disjoint segment needs no per-item seen[] check */
+		if (min_seq > 0 && first_seq > 0 && first_seq < min_seq) {
+			let rem = cap - length(out);
+			let n = length(arr) < rem ? length(arr) : rem;
+			for (let i = 0; i < n; i++) {
+				let e = arr[i];
+				push(out, e);
+			}
+			let last_e = arr[n - 1];
+			if (last_e && last_e.seq < min_seq) min_seq = last_e.seq;
+			return;
+		}
+		for (let e in arr) {
+			if (seen[e.seq]) continue;
+			seen[e.seq] = true;
+			push(out, e);
+			if (min_seq == 0 || e.seq < min_seq) min_seq = e.seq;
 			if (length(out) >= cap)
 				return;
 		}
 	};
 
-	if (sp.active_bytes > 0)
-		append_jsonl_text(readfile(sp.active_path));
-	if (length(out) >= cap)
+	if (sp.active_bytes > 0) {
+		let afull = `${sp.active_path}:${asig}`;
+		if (_spool_active_cache.sig != afull) {
+			let parsed = parse_jsonl_newest_first(readfile(sp.active_path));
+			_spool_active_cache = { sig: afull, items: parsed.items, max_ts: parsed.max_ts };
+		}
+		if (since_ts <= 0 || _spool_active_cache.max_ts == 0 || _spool_active_cache.max_ts >= since_ts)
+			append_items(_spool_active_cache.items);
+	}
+	if (length(out) >= cap) {
+		_spool_merged_cache = { key: mkey, items: out };
 		return out;
+	}
 
+	/* Decompress (or read cached) sealed segments newest-first until cap or since_ts is satisfied */
 	for (let i = length(sp.segments) - 1; i >= 0; i--) {
 		let seg = sp.segments[i];
-		let p = popen(['gzip', '-dc', seg.path], 'r');
-		if (!p) continue;
-		let txt = p.read('all') || '';
-		p.close();
-		append_jsonl_text(txt);
+		let parsed = load_cached_segment(seg);
+		if (since_ts > 0 && parsed.max_ts > 0 && parsed.max_ts < since_ts)
+			break;
+		append_items(parsed.items);
 		if (length(out) >= cap)
 			break;
 	}
+	_spool_merged_cache = { key: mkey, items: out };
 	return out;
 };
 

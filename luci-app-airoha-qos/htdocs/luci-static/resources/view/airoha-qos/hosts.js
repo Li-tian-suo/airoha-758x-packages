@@ -777,6 +777,7 @@ return view.extend({
 			null,
 			{
 				interval: 4,
+				skipInitialFetch: true,
 				fetcher: function() { return callHostStatus(); },
 				extraControls: [
 					function(refresh) {
@@ -787,7 +788,7 @@ return view.extend({
 			}
 		);
 		var cssLink = document.getElementById('airoha-qos-css');
-		var wantHref = L.resource('airoha-qos/common.css') + '?v=20261220d';
+		var wantHref = L.resource('airoha-qos/common.css') + '?v=' + (q.CSS_VER || '20261222b');
 		if (cssLink && cssLink.getAttribute('href') !== wantHref)
 			cssLink.setAttribute('href', wantHref);
 		return pageEl;
