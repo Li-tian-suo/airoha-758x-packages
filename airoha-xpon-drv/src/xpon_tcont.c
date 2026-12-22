@@ -228,8 +228,8 @@ static int xpon_gpon_write_tcont(struct airoha_xpon_dev *p, u32 ch,
 				  10, XPON_TABLE_CMD_TIMEOUT_US);
 }
 
-static int xpon_gpon_write_gem(struct airoha_xpon_dev *p, u16 gem_id,
-			       bool valid)
+int xpon_gpon_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
+				 bool valid, bool encrypted)
 {
 	void __iomem *cfg = p->gpon + XPON_GPON_GEM_PORT_CFG;
 	void __iomem *sts = p->gpon + XPON_GPON_GEM_PORT_STS;
@@ -239,17 +239,19 @@ static int xpon_gpon_write_gem(struct airoha_xpon_dev *p, u16 gem_id,
 	if (valid && (gem_id == 0 || (gem_id & ~XPON_GPON_GEM_ID_MASK)))
 		return -EINVAL;
 	val = (gem_id & XPON_GPON_GEM_ID_MASK) |
-	      (valid ? XPON_GPON_GEM_VLD : 0) | XPON_GPON_GEM_CMD;
+	      (valid ? XPON_GPON_GEM_VLD : 0) |
+	      (encrypted ? XPON_GPON_GEM_ENC : 0) |
+	      XPON_GPON_GEM_CMD;
 	writel(val, cfg);
 	ret = readl_poll_timeout(sts, val,
 				 (val & XPON_GPON_GEM_STS_DONE) &&
-				 !!((val & XPON_GPON_GEM_STS_VLD)) == !!valid,
+				 (!!(val & XPON_GPON_GEM_STS_VLD) == !!valid),
 				 10, XPON_TABLE_CMD_TIMEOUT_US);
 	return ret;
 }
 
-static int xpon_xg_write_tcont(struct airoha_xpon_dev *p, u32 ch,
-			       u16 alloc_id, bool valid)
+int xpon_xg_write_tcont_unlocked(struct airoha_xpon_dev *p, u32 ch,
+				 u16 alloc_id, bool valid)
 {
 	void __iomem *cfg = p->xgpon + XPON_XG_TCONT_CFG;
 	void __iomem *sts = p->xgpon + XPON_XG_TCONT_STS;
@@ -275,7 +277,8 @@ static int xpon_xg_write_tcont(struct airoha_xpon_dev *p, u32 ch,
 	return ret;
 }
 
-static int xpon_xg_write_gem(struct airoha_xpon_dev *p, u16 gem_id, bool valid)
+int xpon_xg_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
+			       bool valid, bool unicast)
 {
 	void __iomem *cfg = p->xgpon + XPON_XG_GEM_PORT_CFG;
 	void __iomem *sts = p->xgpon + XPON_XG_GEM_PORT_STS;
@@ -285,7 +288,9 @@ static int xpon_xg_write_gem(struct airoha_xpon_dev *p, u16 gem_id, bool valid)
 	if (valid && gem_id == 0)
 		return -EINVAL;
 	val = (gem_id & XPON_XG_GEM_ID_MASK) |
-	      (valid ? XPON_XG_GEM_VLD : 0) | XPON_XG_GEM_CMD;
+	      (valid ? XPON_XG_GEM_VLD : 0) |
+	      (unicast ? XPON_XG_GEM_TYPE : 0) |
+	      XPON_XG_GEM_CMD;
 	writel(val, cfg);
 	ret = readl_poll_timeout(sts, val,
 				 (val & XPON_XG_GEM_STS_DONE) &&
@@ -356,13 +361,13 @@ int xpon_tcont_hw_write_unlocked(struct airoha_xpon_dev *p, u32 ch,
 		ret = xpon_gpon_write_tcont(p, ch, alloc_id, valid);
 		if (ret)
 			return ret;
-		return gem ? xpon_gpon_write_gem(p, gem, valid) : 0;
+		return gem ? xpon_gpon_write_gem_unlocked(p, gem, valid, false) : 0;
 	case AIROHA_PON_XGPON:
 	case AIROHA_PON_XGSPON:
-		ret = xpon_xg_write_tcont(p, ch, alloc_id, valid);
+		ret = xpon_xg_write_tcont_unlocked(p, ch, alloc_id, valid);
 		if (ret)
 			return ret;
-		return gem ? xpon_xg_write_gem(p, gem, valid) : 0;
+		return gem ? xpon_xg_write_gem_unlocked(p, gem, valid, true) : 0;
 	case AIROHA_PON_EPON_1G:
 	case AIROHA_PON_10GEPON_ASY:
 	case AIROHA_PON_10GEPON_SYM:

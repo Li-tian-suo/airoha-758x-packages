@@ -12,6 +12,8 @@
  * PCS RX_SYNC_STATUS bit31) and en7581.c:1377 (GEPON PHYRX_STATUS[3:0]).
  */
 #include <linux/jiffies.h>
+#include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 #include <linux/errno.h>
@@ -22,6 +24,9 @@
 #define AIROHA_PON_PHY_SYNC_POLL_MS	20U
 #define AIROHA_PON_PHY_READY_POLL_MS	100U
 #define AIROHA_PON_PHY_BURST_MAX	50U
+#define AIROHA_PON_PHY_XEPON_RECAL_MS	3500U
+#define AIROHA_XEPON_PCS_RX_ENABLE	0x80810302U
+#define AIROHA_XEPON_PCS_RX_DISABLE	0x80810300U
 
 int airoha_pon_phy_read_sync(struct airoha_pon_phy *p, bool *synced, bool *los)
 {
@@ -35,7 +40,8 @@ int airoha_pon_phy_read_sync(struct airoha_pon_phy *p, bool *synced, bool *los)
 		ret = airoha_pon_phy_dig_read(p, AIROHA_PON_PHY_XG_DBG_RX_SYNC_ST, &v);
 		if (ret)
 			return ret;
-		*synced = (v & AIROHA_PON_PHY_XG_SYNC_OK_BIT) != 0;
+		*synced = (v & AIROHA_PON_PHY_XG_SYNC_STATE_MASK) ==
+			  AIROHA_PON_PHY_XG_SYNC_STATE_IN;
 		ret = airoha_pon_phy_dig_read(p, AIROHA_PON_PHY_XG_SFP_STA, &v);
 		if (ret)
 			return ret;
@@ -57,8 +63,21 @@ int airoha_pon_phy_read_sync(struct airoha_pon_phy *p, bool *synced, bool *los)
 		return 0;
 	}
 
-	/* GPON and 1G-EPON share the GEPON CSR block. */
-	if (p->mode == AIROHA_PON_GPON || p->mode == AIROHA_PON_EPON_1G) {
+	/* 1G-EPON reports sync via GEPON PHYSTA1[20:18] == 6; GPON via PHYRX_STATUS[3:0] == 0xa. */
+	if (p->mode == AIROHA_PON_EPON_1G) {
+		ret = airoha_pon_phy_dig_read(p, AIROHA_PON_PHY_GEPON_PHYSTA1, &v);
+		if (ret)
+			return ret;
+		*synced = (v & AIROHA_PON_PHY_GEPON_PHYSTA1_RDY_MASK) ==
+			  AIROHA_PON_PHY_GEPON_PHYSTA1_RDY_VAL;
+		ret = airoha_pon_phy_dig_read(p, AIROHA_PON_PHY_GEPON_XPON_STA, &v);
+		if (ret)
+			return ret;
+		*los = (v & AIROHA_PON_PHY_GEPON_XPON_STA_LOS) != 0;
+		return 0;
+	}
+
+	if (p->mode == AIROHA_PON_GPON) {
 		ret = airoha_pon_phy_dig_read(p, AIROHA_PON_PHY_GEPON_PHYRX_STATUS,
 					      &v);
 		if (ret)
@@ -235,8 +254,83 @@ void airoha_pon_phy_sync_work(struct work_struct *work)
 		if (synced && !los) {
 			p->state = AIROHA_PON_PHY_STATE_SYNCED;
 			p->burst_attempts = 0;
+			dev_info(p->dev, "PON PHY mode %u RX sync locked (retries=%u recal=%u)\n",
+				 p->mode, p->sync_retries, p->pma_recal_cnt);
 		} else {
 			p->sync_retries++;
+			if (airoha_pon_phy_mode_is_xepon(p->mode) &&
+			    !los && p->sync_retries >= 100U &&
+			    time_after(jiffies,
+				       p->last_recal_jiffies +
+				       msecs_to_jiffies(AIROHA_PON_PHY_XEPON_RECAL_MS))) {
+				airoha_pon_phy_dig_write(p,
+							 AIROHA_PON_PHY_XEPON_PCS_RX_CTRL_CFG,
+							 0xffffffffU,
+							 AIROHA_XEPON_PCS_RX_DISABLE);
+				airoha_pon_phy_dig_write(p,
+							 AIROHA_PON_PHY_XEPON_PCS_LOGIC_RST,
+							 0xffU, 0);
+				usleep_range(1000, 1500);
+				airoha_pon_phy_pma_recal(p, p->mode);
+				usleep_range(1000, 1500);
+				if (p->link_cfg_valid)
+					airoha_pon_phy_dig_write(
+						p,
+						AIROHA_PON_PHY_XEPON_PCS_SFP_STATUS,
+						0xffffffffU,
+						p->link_cfg.xepon_sfp_status);
+				airoha_pon_phy_dig_write(p,
+							 AIROHA_PON_PHY_XEPON_PCS_LOGIC_RST,
+							 0xffU, 1);
+				usleep_range(1000, 1500);
+				airoha_pon_phy_dig_write(p,
+							 AIROHA_PON_PHY_XEPON_PCS_RX_CTRL_CFG,
+							 0xffffffffU,
+							 AIROHA_XEPON_PCS_RX_ENABLE);
+				p->pma_recal_cnt++;
+				p->last_recal_jiffies = jiffies;
+				dev_info(p->dev,
+					 "10G-EPON PMA recal #%u (gain=%u peak=%u fom=%u)\n",
+					 p->pma_recal_cnt, p->pma_leq_gain,
+					 p->pma_leq_peaking, p->pma_eye_fom);
+			} else if (airoha_pon_phy_mode_is_xg(p->mode) &&
+				   !los && p->sync_retries >= 100U &&
+				   time_after(jiffies,
+					      p->last_recal_jiffies +
+					      msecs_to_jiffies(AIROHA_PON_PHY_XEPON_RECAL_MS))) {
+				u32 sfp_vld = p->link_cfg_valid ?
+					      p->link_cfg.xgpon_sfp_valid_level :
+					      AIROHA_PON_PHY_XG_SFP_VLD_DEFAULT;
+
+				airoha_pon_phy_dig_write(
+					p, AIROHA_PON_PHY_XG_RX_SYNC_CTRL,
+					AIROHA_PON_PHY_XG_RX_SYNC_ENABLE, 0);
+				airoha_pon_phy_dig_write(
+					p, AIROHA_PON_PHY_XG_PHY_RST_N,
+					0x3U, AIROHA_PON_PHY_XG_RST_ASSERT);
+				usleep_range(1000, 1500);
+				airoha_pon_phy_pma_recal(p, p->mode);
+				usleep_range(1000, 1500);
+				airoha_pon_phy_dig_write(
+					p, AIROHA_PON_PHY_XG_SFP_VLD_LEVEL,
+					0xffffffffU, sfp_vld);
+				airoha_pon_phy_dig_write(
+					p, AIROHA_PON_PHY_XG_PHY_RST_N,
+					0x3U, AIROHA_PON_PHY_XG_RST_RELEASE);
+				usleep_range(1000, 1500);
+				airoha_pon_phy_dig_write(
+					p, AIROHA_PON_PHY_XG_RX_SYNC_CTRL,
+					AIROHA_PON_PHY_XG_RX_MODE_MASK |
+					AIROHA_PON_PHY_XG_RX_SYNC_ENABLE,
+					AIROHA_PON_PHY_XG_RX_MODE_XGPON |
+					AIROHA_PON_PHY_XG_RX_SYNC_ENABLE);
+				p->pma_recal_cnt++;
+				p->last_recal_jiffies = jiffies;
+				dev_info(p->dev,
+					 "XG(S)-PON PMA recal #%u (gain=%u peak=%u fom=%u)\n",
+					 p->pma_recal_cnt, p->pma_leq_gain,
+					 p->pma_leq_peaking, p->pma_eye_fom);
+			}
 		}
 		break;
 	case AIROHA_PON_PHY_STATE_SYNCED:
@@ -244,9 +338,13 @@ void airoha_pon_phy_sync_work(struct work_struct *work)
 			p->state = AIROHA_PON_PHY_STATE_SYNC_HUNT;
 			p->sync_retries++;
 		} else {
-			p->state = AIROHA_PON_PHY_STATE_BURST_CAL;
-			p->burst_attempts = 0;
-			p->round_trip_last = 0;
+			/*
+			 * Burst timing / EqD is negotiated dynamically by the
+			 * MAC once OLT PLOAM or MPCP grants arrive; RX frame
+			 * sync is already sufficient to mark the PHY READY.
+			 * Explicit burst_calibrate() remains callable on demand.
+			 */
+			p->state = AIROHA_PON_PHY_STATE_READY;
 		}
 		break;
 	case AIROHA_PON_PHY_STATE_BURST_CAL:
@@ -272,6 +370,9 @@ void airoha_pon_phy_sync_work(struct work_struct *work)
 		if (!synced || los) {
 			p->state = AIROHA_PON_PHY_STATE_SYNC_HUNT;
 			p->sync_retries++;
+			p->last_recal_jiffies = jiffies;
+			dev_warn(p->dev, "PON PHY mode %u RX sync lost (synced=%d los=%d)\n",
+				 p->mode, synced ? 1 : 0, los ? 1 : 0);
 		}
 		break;
 	default:

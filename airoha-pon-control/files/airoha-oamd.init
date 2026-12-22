@@ -11,8 +11,10 @@ start_service() {
 	local x_mode x_loid x_password x_vendor x_sn x_regid x_equipment_id
 	local x_hw_ver x_sw_ver x_fw_ver x_model x_operator x_oui x_versions
 	local x_loid_pad x_chipset_id x_ge_ports x_llid_count
+	local x_huawei_compat x_force_ready x_region_code x_identity_block x_auth_info
 	local enabled netdev mode operator oui versions loid_pad equipment_id
 	local model hw_ver sw_ver fw_ver chipset_id ge_ports llid_count
+	local huawei_compat force_ready region_code identity_block auth_info
 	local loid password sn regid vendor poll oam report
 
 	config_load airoha-xpon
@@ -34,6 +36,11 @@ start_service() {
 	config_get x_chipset_id main chipset_id ""
 	config_get x_ge_ports main ge_ports ""
 	config_get x_llid_count main llid_count ""
+	config_get x_huawei_compat main huawei_compat ""
+	config_get x_force_ready main force_service_ready ""
+	config_get x_region_code main region_code ""
+	config_get x_identity_block main identity_block ""
+	config_get x_auth_info main auth_info ""
 
 	config_load airoha-oamd
 	config_get_bool enabled main enabled 1
@@ -89,6 +96,16 @@ start_service() {
 	[ -n "$ge_ports" ] || config_get ge_ports main ge_ports "4"
 	llid_count="$x_llid_count"
 	[ -n "$llid_count" ] || config_get llid_count main llid_count "1"
+	huawei_compat="$x_huawei_compat"
+	[ -n "$huawei_compat" ] || config_get huawei_compat main huawei_compat "0"
+	force_ready="$x_force_ready"
+	[ -n "$force_ready" ] || config_get force_ready main force_service_ready "0"
+	region_code="$x_region_code"
+	[ -n "$region_code" ] || config_get region_code main region_code ""
+	identity_block="$x_identity_block"
+	[ -n "$identity_block" ] || config_get identity_block main identity_block ""
+	auth_info="$x_auth_info"
+	[ -n "$auth_info" ] || config_get auth_info main auth_info ""
 
 	config_get poll main poll_ms "1000"
 	config_get oam main oam_interval_ms "1000"
@@ -134,6 +151,11 @@ start_service() {
 		[ -n "$chipset_id" ] && printf 'chipset_id=%s\n' "$chipset_id" >> "$AUTH_FILE"
 		[ -n "$ge_ports" ] && printf 'ge_ports=%s\n' "$ge_ports" >> "$AUTH_FILE"
 		[ -n "$llid_count" ] && printf 'llid_count=%s\n' "$llid_count" >> "$AUTH_FILE"
+		[ -n "$huawei_compat" ] && printf 'huawei_compat=%s\n' "$huawei_compat" >> "$AUTH_FILE"
+		[ -n "$force_ready" ] && printf 'force_service_ready=%s\n' "$force_ready" >> "$AUTH_FILE"
+		[ -n "$region_code" ] && printf 'region_code=%s\n' "$region_code" >> "$AUTH_FILE"
+		[ -n "$identity_block" ] && printf 'identity_block=%s\n' "$identity_block" >> "$AUTH_FILE"
+		[ -n "$auth_info" ] && printf 'auth_info=%s\n' "$auth_info" >> "$AUTH_FILE"
 	)
 	chmod 0600 "$AUTH_FILE" 2>/dev/null || true
 

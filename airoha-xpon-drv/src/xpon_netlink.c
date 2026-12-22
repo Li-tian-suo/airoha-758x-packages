@@ -59,6 +59,8 @@ static const struct nla_policy airoha_xpon_policy[AIROHA_XPON_A_MAX + 1] = {
 	[AIROHA_XPON_A_FACTORY_MAC] = { .type = NLA_BINARY,
 					.len = AIROHA_NL_MAC_LEN },
 	[AIROHA_XPON_A_ONU_MAC_OVERRIDE] = { .type = NLA_U8 },
+	[AIROHA_XPON_A_RX_POWER_01UW] = { .type = NLA_U32 },
+	[AIROHA_XPON_A_TX_POWER_01UW] = { .type = NLA_U32 },
 };
 
 static const struct genl_multicast_group airoha_xpon_mcgrps[] = {
@@ -502,6 +504,7 @@ static int xpon_nl_get_bosa(struct sk_buff *skb, struct genl_info *info)
 	struct airoha_bosa_telemetry bt;
 	struct airoha_xpon_dev *p;
 	struct sk_buff *msg;
+	u32 tx_01uw = 0, rx_01uw = 0;
 	void *hdr;
 	int ret;
 
@@ -511,7 +514,7 @@ static int xpon_nl_get_bosa(struct sk_buff *skb, struct genl_info *info)
 		NL_SET_ERR_MSG(info->extack, "xPON device not present");
 		return -ENODEV;
 	}
-	ret = xpon_bosa_telemetry(p, &bt);
+	ret = xpon_bosa_telemetry_01uw(p, &bt, &tx_01uw, &rx_01uw);
 	airoha_xpon_dev_release();
 	if (ret) {
 		xpon_nl_errno(info, ret);
@@ -527,6 +530,8 @@ static int xpon_nl_get_bosa(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u32(msg, AIROHA_XPON_A_BIAS_UA, bt.bias_ua) ||
 	    nla_put_u32(msg, AIROHA_XPON_A_TX_POWER_UW, bt.tx_power_uw) ||
 	    nla_put_u32(msg, AIROHA_XPON_A_RX_POWER_UW, bt.rx_power_uw) ||
+	    nla_put_u32(msg, AIROHA_XPON_A_TX_POWER_01UW, tx_01uw) ||
+	    nla_put_u32(msg, AIROHA_XPON_A_RX_POWER_01UW, rx_01uw) ||
 	    nla_put_u8(msg, AIROHA_XPON_A_TX_DISABLE, bt.tx_disable ? 1 : 0)) {
 		nlmsg_free(msg);
 		return -EMSGSIZE;

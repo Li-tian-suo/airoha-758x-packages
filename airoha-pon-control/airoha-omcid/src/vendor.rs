@@ -123,6 +123,7 @@ impl MeNaming {
             MeKind::EnhancedSecurityCtrl => "Enhanced security control",
             MeKind::OnuDynamicPowerMgmt => "ONU dynamic power management control",
             MeKind::ExtendedVlan => self.extended_vlan,
+            other => other.name(),
         }
     }
 }

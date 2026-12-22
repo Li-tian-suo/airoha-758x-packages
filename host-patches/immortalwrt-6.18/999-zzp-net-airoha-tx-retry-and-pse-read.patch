@@ -1,0 +1,169 @@
+From: Airoha Clean-Room Maintenance <dev@airoha-cleanroom.local>
+Subject: [PATCH] net: airoha: preserve busy TX skb on retry and issue clean PSE read selector
+
+SPDX-License-Identifier: GPL-2.0-only
+
+1. In airoha_dev_xmit(), check TX queue ring capacity and return NETDEV_TX_BUSY
+   before mutating the skb in airoha_get_dsa_tag() or rewriting the TCP checksum
+   field for TSO, so qdisc retries always retransmit an unmodified frame. Also
+   validate header length with pskb_may_pull() in airoha_get_dsa_tag().
+2. In airoha_fe_get_pse_queue_rsv_pages(), issue a clean register write with
+   only the port and queue selectors instead of read-modify-write so write-enable
+   or alternate selector bits from earlier PSE writes do not corrupt reservation
+   reads.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -428,10 +428,10 @@
+ static u32 airoha_fe_get_pse_queue_rsv_pages(struct airoha_eth *eth,
+ 					     u32 port, u32 queue)
+ {
+-	airoha_fe_rmw(eth, REG_FE_PSE_QUEUE_CFG_WR,
+-		      PSE_CFG_PORT_ID_MASK | PSE_CFG_QUEUE_ID_MASK,
+-		      FIELD_PREP(PSE_CFG_PORT_ID_MASK, port) |
+-		      FIELD_PREP(PSE_CFG_QUEUE_ID_MASK, queue));
++	/* Issue a fresh read selector so prior WR_EN/OQRSV_SEL bits stay clear. */
++	airoha_fe_wr(eth, REG_FE_PSE_QUEUE_CFG_WR,
++		     FIELD_PREP(PSE_CFG_PORT_ID_MASK, port) |
++		     FIELD_PREP(PSE_CFG_QUEUE_ID_MASK, queue));
+ 
+ 	return airoha_fe_get(eth, REG_FE_PSE_QUEUE_CFG_VAL,
+ 			     PSE_CFG_OQ_RSV_MASK);
+@@ -3267,7 +3267,7 @@
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+ }
+ 
+-static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
++static int airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct ethhdr *ehdr;
+@@ -3280,8 +3280,11 @@
+ 	if (dev->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
+ 		return 0;
+ 
++	if (!pskb_may_pull(skb, ETH_HLEN + MTK_HDR_LEN))
++		return -EINVAL;
++
+ 	if (skb_cow_head(skb, 0))
+-		return 0;
++		return -ENOMEM;
+ 
+ 	ehdr = (struct ethhdr *)skb->data;
+ 	tag = be16_to_cpu(ehdr->h_proto);
+@@ -3375,65 +3378,33 @@
+ 				   struct net_device *netdev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	u32 nr_frags, tag, msg0, msg1, len;
++	u32 nr_frags, msg0, msg1, len;
+ 	struct airoha_queue_entry *e;
+ 	struct airoha_qdma *qdma;
+ 	struct netdev_queue *txq;
+ 	struct airoha_queue *q;
+ 	LIST_HEAD(tx_list);
+ 	dma_addr_t addr;
+-	int i = 0, qid;
++	int i = 0, qid, tag;
+ 	u16 index;
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
+ 	qdma = rcu_dereference(dev->qdma);
+ 	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+-	tag = airoha_get_dsa_tag(skb, netdev);
+-
+-	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+-			  qid / AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+-			  qid % AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+-	if (skb->ip_summed == CHECKSUM_PARTIAL)
+-		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
+-			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
+-			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+-
+-	/* TSO: fill MSS info in tcp checksum field */
+-	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+-	    skb_shinfo(skb)->gso_size &&
+-	    (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) &&
+-	    skb_transport_offset(skb) + sizeof(struct tcphdr) <=
+-		skb_headlen(skb) &&
+-	    skb_transport_offset(skb) + tcp_hdrlen(skb) <= skb_headlen(skb)) {
+-		__be16 csum;
+-
+-		if (skb_cow_head(skb, 0))
+-			goto error;
+-
+-		csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
+-		tcp_hdr(skb)->check = (__force __sum16)csum;
+-		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TSO_MASK, 1);
+-	}
+-
+-	fport = airoha_get_fe_port(dev);
+-	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G1_MASK, AIROHA_ACNT_G1_DISABLED) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G0_MASK, AIROHA_ACNT_G0_DISABLED);
+ 
+ 	q = &qdma->q_tx[qid];
+ 	if (WARN_ON_ONCE(!q->ndesc))
+ 		goto error;
+ 
+ 	spin_lock_bh(&q->lock);
+ 
+ 	if (q->flushing)
+ 		goto error_unlock;
+ 
++	/* Check TX ring capacity before mutating skb (DSA tag / TSO csum) so
++	 * a NETDEV_TX_BUSY return hands the original frame back to the qdisc.
++	 */
+ 	txq = skb_get_tx_queue(netdev, skb);
+ 	nr_frags = 1 + skb_shinfo(skb)->nr_frags;
+ 
+@@ -3455,6 +3426,44 @@
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 
++	tag = airoha_get_dsa_tag(skb, netdev);
++	if (unlikely(tag < 0))
++		goto error_unlock;
++
++	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++			  qid / AIROHA_NUM_QOS_QUEUES) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++			  qid % AIROHA_NUM_QOS_QUEUES) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, (u32)tag);
++	if (skb->ip_summed == CHECKSUM_PARTIAL)
++		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
++			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
++			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
++
++	/* TSO: fill MSS info in tcp checksum field */
++	if (skb->ip_summed == CHECKSUM_PARTIAL &&
++	    skb_shinfo(skb)->gso_size &&
++	    (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 | SKB_GSO_TCPV6)) &&
++	    skb_transport_offset(skb) + sizeof(struct tcphdr) <=
++		skb_headlen(skb) &&
++	    skb_transport_offset(skb) + tcp_hdrlen(skb) <= skb_headlen(skb)) {
++		__be16 csum;
++
++		if (skb_cow_head(skb, 0))
++			goto error_unlock;
++
++		csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
++		tcp_hdr(skb)->check = (__force __sum16)csum;
++		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TSO_MASK, 1);
++	}
++
++	fport = airoha_get_fe_port(dev);
++	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G1_MASK, AIROHA_ACNT_G1_DISABLED) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G0_MASK, AIROHA_ACNT_G0_DISABLED);
++
+ 	e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
+ 			     list);
+ 	len = skb_headlen(skb);

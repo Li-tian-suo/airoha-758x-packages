@@ -12,6 +12,7 @@ pub mod me;
 pub mod netlink;
 pub mod omci;
 pub mod ploam;
+pub mod security;
 pub mod transport;
 pub mod uapi;
 pub mod vendor;

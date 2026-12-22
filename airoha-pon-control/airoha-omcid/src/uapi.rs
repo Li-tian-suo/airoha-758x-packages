@@ -77,12 +77,15 @@ pub const XPON_A_REG_ID_BYTES: u16 = 32;
 pub const XPON_A_ONU_MAC: u16 = 33;
 pub const XPON_A_FACTORY_MAC: u16 = 34;
 pub const XPON_A_ONU_MAC_OVERRIDE: u16 = 35;
+pub const XPON_A_RX_POWER_01UW: u16 = 36;
+pub const XPON_A_TX_POWER_01UW: u16 = 37;
 
 // xPON events.
 pub const XPON_EVENT_LINE_UP: u32 = 1;
 pub const XPON_EVENT_LINE_DOWN: u32 = 2;
 pub const XPON_EVENT_TCONT_RETIRED: u32 = 3;
 pub const XPON_EVENT_KEY_ROTATED: u32 = 4;
+pub const XPON_EVENT_ALLOC_ASSIGNED: u32 = 5;
 
 // IFC/QoS/NPU/SoC numbers used by the daemon and tests.
 pub const QOS_CMD_GET_IFC_COUNTERS: u8 = 1;

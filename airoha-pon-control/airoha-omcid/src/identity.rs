@@ -66,6 +66,10 @@ pub struct Identity {
     pub disable_enhanced_security: Option<bool>,
     pub omci_psk: Option<[u8; 16]>,
     pub alloc_id_timeout: Option<u32>,
+    /// Enable ALCL/Nokia HGU integrated port layout (VEIP 0xff01, CP 0xffff, ANI-G 0x8001 SR=1).
+    pub alcl_hgu: Option<bool>,
+    /// Enable verbose OMCI per-frame logging (class/instance/mask/result).
+    pub log_verbose: Option<bool>,
     /// WAN/PON MAC address.
     pub mac: Option<[u8; 6]>,
     /// LAN base MAC address.
@@ -202,6 +206,30 @@ impl Identity {
         !self.disable_enhanced_security.unwrap_or(false)
     }
 
+    pub fn alcl_hgu_enabled(&self) -> bool {
+        self.alcl_hgu.unwrap_or(false)
+    }
+
+    pub fn verbose_logging(&self) -> bool {
+        self.log_verbose.unwrap_or(false)
+    }
+
+    /// Return the 4-byte OMCI Vendor ID, dynamically following the first 4 bytes
+    /// of the active 8-byte PON serial number when no explicit override was set.
+    pub fn effective_vendor_id(&self) -> [u8; 4] {
+        if let Some(vendor) = self.vendor_id {
+            if vendor.iter().any(|&b| b != 0) {
+                return vendor;
+            }
+        }
+        if let Some(serial) = self.serial_number {
+            if serial[..4].iter().all(|b| b.is_ascii_graphic()) {
+                return [serial[0], serial[1], serial[2], serial[3]];
+            }
+        }
+        [0u8; 4]
+    }
+
     pub fn merge_from(&mut self, other: &Identity) {
         if other.vendor_id.is_some() {
             self.vendor_id = other.vendor_id;
@@ -268,6 +296,12 @@ impl Identity {
         }
         if other.alloc_id_timeout.is_some() {
             self.alloc_id_timeout = other.alloc_id_timeout;
+        }
+        if other.alcl_hgu.is_some() {
+            self.alcl_hgu = other.alcl_hgu;
+        }
+        if other.log_verbose.is_some() {
+            self.log_verbose = other.log_verbose;
         }
         if other.mac.is_some() {
             self.mac = other.mac;
@@ -588,6 +622,18 @@ impl Identity {
                     return Ok(());
                 }
                 self.alloc_id_timeout = Some(parse_u32(value)?);
+            }
+            "alclhgu" => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                self.alcl_hgu = Some(parse_bool_value(value)?);
+            }
+            "logverbose" | "verbose" => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                self.log_verbose = Some(parse_bool_value(value)?);
             }
             "mac" | "wanmac" | "ponmac" | "boardmac" | "macaddress" | "basemac" => {
                 if value.is_empty() {

@@ -402,7 +402,10 @@ function uw_to_dbm(uw) {
 
 function power_pair(data, prefix) {
 	let dbm = as_number(pick(data, [prefix + '_power_dbm', prefix + '_dbm']));
-	let uw = as_number(pick(data, [prefix + '_power_uw', prefix + '_uw']));
+	const p01 = as_number(pick(data, [prefix + '_power_01uw', prefix + '_01uw']));
+	let uw = (p01 != null && p01 > 0)
+		? (p01 / 10.0)
+		: as_number(pick(data, [prefix + '_power_uw', prefix + '_uw']));
 
 	if (dbm == null && uw == null) {
 		const raw = as_number(pick(data, [prefix + '_power', prefix]));

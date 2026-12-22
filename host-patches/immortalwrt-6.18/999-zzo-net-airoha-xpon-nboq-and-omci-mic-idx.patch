@@ -1,0 +1,64 @@
+From: Airoha Open SoC Team <dev@airoha-open-soc.local>
+Subject: [PATCH] net: airoha: set QDMA1 NBOQ=tcont, OMCI MIC_IDX, and skip OAM CSUM/TSO in xPON TX
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Fix three QDMA1 xPON transmit descriptor defects in airoha_qdma1_tx_xpon()
+that affect non-zero GPON / XG(S)-PON T-CONTs and OMCI enhanced-security
+key rotation:
+1. Program QDMA_ETH_TXMSG_NBOQ_MASK in msg1 with tcont (matching CHAN in
+   msg0) so data traffic on T-CONT 1..31 routes to the assigned MAC queue
+   instead of collapsing onto NBOQ 0.
+2. Allow oam callers to pass the active OMCI integrity key group (OIK 0/1)
+   in bit 7 of qid and map it to QDMA_ETH_TXMSG_MIC_IDX_MASK (bit 30) in
+   msg0, preserving full ABI compatibility with existing qid 0..7 callers.
+3. Guard IP/L4 checksum offload and TSO writes with !oam so raw OMCI/OAM
+   control frames are never corrupted by Ethernet/IP offload hints.
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3600,12 +3600,18 @@ static int airoha_qdma1_tx_xpon(struct s
+ 	LIST_HEAD(tx_list);
+ 	u32 nr_frags, msg0, msg1, len;
+ 	int i = 0, ring;
++	bool mic_idx = false;
+ 	void *data;
+ 	u16 index;
+ 
+ 	if (!skb)
+ 		return -EINVAL;
+ 
++	if (oam && (qid & BIT(7))) {
++		mic_idx = true;
++		qid &= ~BIT(7);
++	}
++
+ 	if (tcont > FIELD_MAX(QDMA_ETH_TXMSG_CHAN_MASK) ||
+ 	    qid > FIELD_MAX(QDMA_ETH_TXMSG_QUEUE_MASK)) {
+ 		dev_kfree_skb_any(skb);
+@@ -3630,13 +3636,14 @@ static int airoha_qdma1_tx_xpon(struct s
+ 	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, tcont) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, qid) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, gem_or_llid) |
+-	       (oam ? QDMA_ETH_TXMSG_OAM_MASK : 0);
+-	if (skb->ip_summed == CHECKSUM_PARTIAL)
++	       (oam ? QDMA_ETH_TXMSG_OAM_MASK : 0) |
++	       (mic_idx ? QDMA_ETH_TXMSG_MIC_IDX_MASK : 0);
++	if (!oam && skb->ip_summed == CHECKSUM_PARTIAL)
+ 		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
+ 			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
+ 			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+ 
+-	if (skb_is_gso(skb)) {
++	if (!oam && skb_is_gso(skb)) {
+ 		if (skb_cow_head(skb, 0)) {
+ 			dev_kfree_skb_any(skb);
+ 			return -ENOMEM;
+@@ -3653,6 +3660,7 @@ static int airoha_qdma1_tx_xpon(struct s
+ 
+ 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, FE_PSE_PORT_GDM2) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, tcont) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G1_MASK, AIROHA_ACNT_G1_DISABLED) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_ACNT_G0_MASK, AIROHA_ACNT_G0_DISABLED) |
+ 	       (nodrop ? QDMA_ETH_TXMSG_NO_DROP : 0);

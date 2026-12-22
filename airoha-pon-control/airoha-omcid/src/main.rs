@@ -203,6 +203,8 @@ fn identity_pairs_from(args: &ParsedArgs) -> Result<Vec<(String, String)>, Error
         ("--disable-enhanced-security", "disable_enhanced_security"),
         ("--omci-psk", "omci_psk"),
         ("--alloc-id-timeout", "alloc_id_timeout"),
+        ("--alcl-hgu", "alcl_hgu"),
+        ("--log-verbose", "log_verbose"),
         ("--reg-id", "reg_id"),
         ("--equipment-id", "equipment_id"),
         ("--operator-id", "operator_id"),
@@ -259,7 +261,7 @@ fn daemon_config(args: &ParsedArgs) -> Result<DaemonConfig, Error> {
         .value("--key-rotate-seconds")
         .map(|value| parse_u32(value, "--key-rotate-seconds"))
         .transpose()?
-        .unwrap_or(3600) as u64;
+        .unwrap_or(0) as u64;
     let poll_ms = args
         .value("--poll-ms")
         .map(|value| parse_u32(value, "--poll-ms"))

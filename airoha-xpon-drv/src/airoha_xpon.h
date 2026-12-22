@@ -120,10 +120,28 @@ struct airoha_xpon_dev {
 	bool epon_admin_up;
 	bool epon_reopen_armed;
 	bool epon_force_reinit;
+	bool epon_burst_wedge;
 	u32 epon_reopen_strikes;
 	u32 epon_reopen_count;
 	u32 epon_fe_reset_count;
+	u32 epon_burst_wedge_recoveries;
 	unsigned long epon_stall_since;
+	/* EPON / 10G-EPON MPCP discovery & hard-IRQ handoff state */
+	atomic_t epon_irq_pending;
+	atomic_t epon_irq2_pending;
+	atomic_t epon_exc_pending;
+	atomic_t epon_reg_state;	/* 0=unreg, 1=registering, 2=registered */
+	atomic_t epon_nack_active;
+	atomic_t epon_unanswered_reqs;
+	atomic64_t epon_disc_gates;
+	atomic64_t epon_reg_reqs;
+	u64 epon_reg_acks;
+	u64 epon_dereg_cnt;
+	u64 epon_nack_cnt;
+	u64 epon_mpcp_tmo_cnt;
+	u16 epon_sync_time;
+	u8 epon_disc_retry;
+	unsigned long epon_nack_until;
 	/* EPON / 10G-EPON registered-state MAC error & FIFO wedge monitor */
 	u64 epon_mac_errs;
 	u64 epon_fifo_overruns;
@@ -141,6 +159,26 @@ struct airoha_xpon_dev {
 	u64 epon_wedge_rx_base;
 	unsigned long epon_wedge_since;
 	unsigned long epon_healthy_since;
+	/* XG(S)-PON activation, EqD, and hardware/AES-CMAC key-exchange state */
+	u32 xg_eqd;
+	u32 xg_pon_tag0;
+	u32 xg_pon_tag1;
+	bool xg_profile_ready;
+	bool xg_keys_ready;
+	u8 xg_key_state;		/* 0=idle, 1=wait_confirm, 2=active */
+	u8 xg_pending_key_idx;		/* 1 or 2 */
+	u8 xg_active_key_idx;		/* 1 or 2 */
+	u8 xg_data_keys[2][16];
+	u8 xg_enc_data_key[16];
+	u8 xg_confirm_digest[16];
+	u64 xg_ploamd_ok;
+	u64 xg_ploamd_rej;
+	u64 xg_sn_req_cnt;
+	u64 xg_sn_sent_cnt;
+	u64 xg_rng_req_cnt;
+	u64 xg_reg_sent_cnt;
+	u64 xg_key_ctrl_cnt;
+	u64 xg_key_rpt_cnt;
 	/* XG(S)-PON O5 RX MBI overrun storm & wedge monitor */
 	u64 xg_mbi_overruns;
 	u64 xg_mbi_window_base;
@@ -154,6 +192,8 @@ struct airoha_xpon_dev {
 	u64 xg_mac_err_count;
 	u32 xg_fifo_err_latched;
 	u32 xg_last_fifo_err;
+	bool xg_fifo_err_masked;
+	u32 xg_fifo_err_storms;
 	bool xg_mbi_overrun_seen;
 	u64 xg_mbi_stall_overrun_base;
 	u64 xg_mbi_stall_rx_base;
@@ -252,6 +292,9 @@ int xpon_tconts_get(struct airoha_xpon_dev *p, struct airoha_xpon_tcont_snapshot
 int xpon_stats_get(struct airoha_xpon_dev *p, struct airoha_xpon_stats_snapshot *out);
 int xpon_key_rotate(struct airoha_xpon_dev *p, u32 requested_slot, u32 *new_slot);
 int xpon_bosa_telemetry(struct airoha_xpon_dev *p, struct airoha_bosa_telemetry *out);
+int xpon_bosa_telemetry_01uw(struct airoha_xpon_dev *p,
+			     struct airoha_bosa_telemetry *out,
+			     u32 *tx_power_01uw, u32 *rx_power_01uw);
 int xpon_bosa_set_tx_disable(struct airoha_xpon_dev *p, bool disable);
 int xpon_tcont_bind(struct airoha_xpon_dev *p, u8 ch, u16 alloc_id,
 		    u16 gem_or_llid, u16 outer_vid, bool valid);
@@ -261,6 +304,12 @@ int xpon_omci_gem_set(struct airoha_xpon_dev *p, u16 gem);
 int xpon_tcont_retire_unlocked(struct airoha_xpon_dev *p, u8 ch, bool remove);
 int xpon_tcont_hw_write_unlocked(struct airoha_xpon_dev *p, u32 ch,
 				 u16 alloc_id, u16 gem, bool valid);
+int xpon_gpon_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
+				 bool valid, bool encrypted);
+int xpon_xg_write_tcont_unlocked(struct airoha_xpon_dev *p, u32 ch,
+				 u16 alloc_id, bool valid);
+int xpon_xg_write_gem_unlocked(struct airoha_xpon_dev *p, u16 gem_id,
+			       bool valid, bool unicast);
 int xpon_drain_begin_unlocked(struct airoha_xpon_dev *p, u32 *active_mask);
 int xpon_drain_finish_unlocked(struct airoha_xpon_dev *p, u32 active_mask);
 int xpon_mac_tx_stop_unlocked(struct airoha_xpon_dev *p);
@@ -268,6 +317,16 @@ void xpon_mac_tx_clear_stop_mode_unlocked(struct airoha_xpon_dev *p, u32 mode);
 void xpon_mac_tx_clear_stop_unlocked(struct airoha_xpon_dev *p);
 int xpon_ppe_evict_once(u8 ch, u32 *evicted);
 int xpon_gem_tbl_init_unlocked(struct airoha_xpon_dev *p);
+
+/* xpon_xgpon.c -- clean-room XG-PON / XGS-PON activation, PLOAM & crypto. */
+void xpon_xg_set_onu_state_unlocked(struct airoha_xpon_dev *p, u32 hw_state);
+void xpon_xg_program_identity_unlocked(struct airoha_xpon_dev *p);
+void xpon_xg_reset_data_keys_unlocked(struct airoha_xpon_dev *p);
+int xpon_xg_program_activation_keys_unlocked(struct airoha_xpon_dev *p);
+int xpon_xg_install_omci_msk_unlocked(struct airoha_xpon_dev *p,
+				      const u8 key[16]);
+void xpon_xg_mac_init_unlocked(struct airoha_xpon_dev *p, u32 mode);
+void xpon_xg_handle_ploamd_unlocked(struct airoha_xpon_dev *p);
 
 /* xpon_netlink.c */
 int xpon_netlink_register(void);

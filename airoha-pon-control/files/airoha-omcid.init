@@ -11,8 +11,8 @@ start_service() {
 	local x_mode x_carrier x_onu_type x_auth_mode x_serial x_onu_mac
 	local x_loid x_password x_reg_id x_vendor x_vendor_profile
 	local x_equipment_id x_hw_ver x_sw_ver x_operator_id
-	local x_omcc_version x_disable_sec x_omci_psk x_alloc_timeout
-	local enabled netdev override profile prefer key_rotate poll keepalive retries mac
+	local x_omcc_version x_disable_sec x_omci_psk x_alloc_timeout x_alcl_hgu x_log_verbose
+	local enabled netdev override profile prefer key_rotate poll keepalive retries mac alcl_hgu log_verbose
 
 	config_load airoha-xpon
 	config_get x_mode main mode "0"
@@ -34,6 +34,8 @@ start_service() {
 	config_get x_disable_sec main disable_enhanced_security "0"
 	config_get x_omci_psk main omci_psk ""
 	config_get x_alloc_timeout main alloc_id_timeout "0"
+	config_get x_alcl_hgu main alcl_hgu ""
+	config_get x_log_verbose main log_verbose ""
 
 	case "$x_mode" in
 	1|2|3) ;;
@@ -53,11 +55,15 @@ start_service() {
 	config_get override main identity_override "/etc/airoha/omci-identity.conf"
 	config_get profile main vendor_profile "auto"
 	config_get prefer main prefer_veip ""
-	config_get key_rotate main key_rotate_seconds "3600"
+	config_get key_rotate main key_rotate_seconds "0"
 	config_get poll main poll_ms "1000"
 	config_get keepalive main keepalive_ms "1000"
 	config_get retries main keepalive_retries "3"
 	config_get mac main omcc_mac ""
+	alcl_hgu="$x_alcl_hgu"
+	[ -n "$alcl_hgu" ] || config_get alcl_hgu main alcl_hgu "0"
+	log_verbose="$x_log_verbose"
+	[ -n "$log_verbose" ] || config_get log_verbose main log_verbose "0"
 
 	if [ -n "$x_vendor_profile" ] && [ "$x_vendor_profile" != "auto" ]; then
 		profile="$x_vendor_profile"
@@ -103,6 +109,8 @@ start_service() {
 		[ -n "$x_password" ] && printf 'loid_password=%s\n' "$x_password" >> "$RUNTIME_IDENTITY"
 		[ -n "$x_reg_id" ] && printf 'reg_id=%s\n' "$x_reg_id" >> "$RUNTIME_IDENTITY"
 		[ -n "$x_alloc_timeout" ] && printf 'alloc_id_timeout=%s\n' "$x_alloc_timeout" >> "$RUNTIME_IDENTITY"
+		[ -n "$alcl_hgu" ] && printf 'alcl_hgu=%s\n' "$alcl_hgu" >> "$RUNTIME_IDENTITY"
+		[ -n "$log_verbose" ] && printf 'log_verbose=%s\n' "$log_verbose" >> "$RUNTIME_IDENTITY"
 		[ -n "$x_onu_mac" ] && printf 'mac=%s\n' "$x_onu_mac" >> "$RUNTIME_IDENTITY"
 	)
 	chmod 0600 "$RUNTIME_IDENTITY" 2>/dev/null || true
