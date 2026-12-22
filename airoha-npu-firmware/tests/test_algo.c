@@ -17,6 +17,7 @@
 #include "algo_tr471.h"
 #include "algo_tcn.h"
 #include "npu_sched.h"
+#include "npu_ppe_compat.h"
 #include "npu_bridge.h"
 #include "npu_shared.h"
 #include "npu_app.h"
@@ -1126,6 +1127,118 @@ static void test_sched_and_tcn(void)
     }
 }
 
+static uint32_t g_ppe1_data[20];
+static uint32_t g_ppe2_data[20];
+static uint32_t g_ppe1_last_ctrl;
+static uint32_t g_ppe2_last_ctrl;
+static uint32_t g_ppe_commits;
+static uint32_t g_ppe_src_entry[20];
+
+static uint32_t mock_ppe_r32(uint32_t addr)
+{
+    (void)addr;
+    return 0u; /* bit 31 clear -> commit complete */
+}
+
+static void mock_ppe_w32(uint32_t addr, uint32_t val)
+{
+    if (addr >= (uint32_t)AIROHA_FE_PPE1_SRAM_DATA &&
+        addr < (uint32_t)AIROHA_FE_PPE1_SRAM_DATA + 80u) {
+        g_ppe1_data[(addr - (uint32_t)AIROHA_FE_PPE1_SRAM_DATA) >> 2] = val;
+    } else if (addr >= (uint32_t)AIROHA_FE_PPE2_SRAM_DATA &&
+               addr < (uint32_t)AIROHA_FE_PPE2_SRAM_DATA + 80u) {
+        g_ppe2_data[(addr - (uint32_t)AIROHA_FE_PPE2_SRAM_DATA) >> 2] = val;
+    } else if (addr == (uint32_t)AIROHA_FE_PPE1_SRAM_CTRL) {
+        g_ppe1_last_ctrl = val;
+        g_ppe_commits++;
+    } else if (addr == (uint32_t)AIROHA_FE_PPE2_SRAM_CTRL) {
+        g_ppe2_last_ctrl = val;
+        g_ppe_commits++;
+    }
+}
+
+static const void *mock_ppe_dma(uint32_t paddr)
+{
+    return (paddr == 0x88001000u) ? (const void *)g_ppe_src_entry : NULL;
+}
+
+static void test_ppe_compat(void)
+{
+    static const struct npu_ppe_host_ops ops = {
+        .mmio_r32 = mock_ppe_r32,
+        .mmio_w32 = mock_ppe_w32,
+        .dma_ptr  = mock_ppe_dma,
+    };
+    struct npu_ppe_mbox_data msg;
+    uint32_t i;
+
+    npu_ppe_compat_set_host_ops(&ops);
+    g_ppe_commits = 0u;
+    for (i = 0u; i < 20u; i++)
+        g_ppe_src_entry[i] = 0xAA000000u | i;
+
+    /* 1. HWNAT_INIT */
+    memset(&msg, 0, sizeof(msg));
+    msg.func_type = NPU_OP_SET;
+    msg.func_id = NPU_PPE_FUNC_HWNAT_INIT;
+    msg.init_info.ppe_type = 3u;
+    msg.init_info.wan_mode = 1u;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(npu_ppe_compat_get_state()->initialized == 1u);
+
+    /* 2. PPE1 80B indirect entry write + commit hash=42 */
+    memset(&msg, 0, sizeof(msg));
+    msg.func_type = NPU_OP_SET;
+    msg.func_id = NPU_PPE_FUNC_API;
+    msg.set_info.func_id = NPU_PPE_API_PPE1_SRAM_SET_ENTRY;
+    msg.set_info.size = 80u;
+    msg.set_info.data = 0x88001000u;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(g_ppe1_data[0] == 0xAA000000u && g_ppe1_data[19] == 0xAA000013u);
+
+    msg.set_info.func_id = NPU_PPE_API_SRAM_SET_VAL;
+    msg.set_info.size = 4u;
+    msg.set_info.data = 42u;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(g_ppe1_last_ctrl == ((42u << 8) | 3u));
+
+    /* 3. PPE2 80B indirect entry write + commit hash=8192+7 (routes to PPE2!) */
+    msg.set_info.func_id = NPU_PPE_API_PPE2_SRAM_SET_ENTRY;
+    msg.set_info.size = 80u;
+    msg.set_info.data = 0x88001000u;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(g_ppe2_data[19] == 0xAA000013u);
+
+    msg.set_info.func_id = NPU_PPE_API_SRAM_SET_VAL;
+    msg.set_info.size = 4u;
+    msg.set_info.data = 8199u;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(g_ppe2_last_ctrl == ((7u << 8) | 3u));
+
+    /* 4. SRAM Reset (16384 entries across PPE1 + PPE2) */
+    g_ppe_commits = 0u;
+    msg.set_info.func_id = NPU_PPE_API_SRAM_RESET_VAL;
+    msg.set_info.size = NPU_PPE_SRAM_TOTAL;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(g_ppe_commits == NPU_PPE_SRAM_TOTAL);
+    CHECK(g_ppe1_data[0] == 0u && g_ppe2_data[19] == 0u);
+
+    /* 5. FLOW_STATS_SETUP returns valid ioremap address */
+    memset(&msg, 0, sizeof(msg));
+    msg.func_type = NPU_OP_SET;
+    msg.func_id = NPU_PPE_FUNC_FLOW_STATS_SETUP;
+    msg.stats_info.foe_stats_addr = 0x91000000u;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(msg.stats_info.npu_stats_addr == 0x91000000u);
+
+    /* 6. HWNAT_DEINIT */
+    memset(&msg, 0, sizeof(msg));
+    msg.func_type = NPU_OP_SET;
+    msg.func_id = NPU_PPE_FUNC_HWNAT_DEINIT;
+    CHECK(npu_ppe_compat_mbox(&msg, sizeof(msg)) == NPU_RPC_OK);
+    CHECK(npu_ppe_compat_get_state()->initialized == 0u);
+}
+
 int main(void)
 {
     test_vxlan();
@@ -1142,6 +1255,7 @@ int main(void)
     test_dpi();
     test_silicon_align_dualpi2_tr471();
     test_sched_and_tcn();
+    test_ppe_compat();
     printf("test_algo: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

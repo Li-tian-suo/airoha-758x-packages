@@ -12,6 +12,7 @@
  * - static plugin registration through the .npu_apps linker section.
  */
 #include "npu_internal.h"
+#include "npu_hw_an7581.h"
 #include "npu_bridge.h"
 #include "npu_shared.h"
 #include "npu_sched.h"
@@ -29,16 +30,49 @@
 #if defined(WIFI_NOWIFI)
 #define NPU_WIFI_PROFILE 0u
 #define NPU_WIFI_NAME "NOWIFI"
-#elif defined(WIFI_MT7991) || defined(WIFI_MT7992) || defined(WIFI_MT7993)
-#define NPU_WIFI_PROFILE 1u /* Eagle RRO/TDMA */
+#elif defined(WIFI_MT7996)
+#define NPU_WIFI_PROFILE 1u /* Eagle HW-RRO v3.0 (MT7996 BE19000) */
 #define NPU_WIFI_NAME "EAGLE"
-#elif defined(WIFI_MT7916) || defined(WIFI_MT7996)
-#define NPU_WIFI_PROFILE 2u /* Kite BA/TDMA */
+#elif defined(WIFI_MT7991) || defined(WIFI_MT7992) || defined(WIFI_MT7993) || defined(WIFI_MT7916)
+#define NPU_WIFI_PROFILE 2u /* Kite HW-RRO v3.1 / BA */
 #define NPU_WIFI_NAME "KITE"
 #else
 #define NPU_WIFI_PROFILE 1u
 #define NPU_WIFI_NAME "EAGLE"
 #endif
+
+/* Weak hooks overridden by airoha-758x-wfo MT7996 backend when WIFI != NOWIFI. */
+__attribute__((weak)) int npu_compat_wifi_mbox(void *buf, uint16_t len)
+{
+    (void)buf;
+    (void)len;
+    return NPU_RPC_FAIL;
+}
+
+__attribute__((weak)) void npu_wfo_hw_boot_init(void)
+{
+}
+
+__attribute__((weak)) int npu_wfo_hw_poll_hart(uint32_t hart_id)
+{
+    (void)hart_id;
+    return 0;
+}
+
+__attribute__((weak)) int npu_wfo_hw_owns_hostadpt(void)
+{
+    return 0;
+}
+
+__attribute__((weak)) void npu_wfo_hw_publish_telem(void *wfo_ctrl_dst)
+{
+    (void)wfo_ctrl_dst;
+}
+
+__attribute__((weak)) uint32_t npu_wfo_hw_compat_ver(void)
+{
+    return 0u;
+}
 
 #define NPU_MAX_APPS_PER_HART 8u
 #define NPU_NOTIFY_ACK_SPINS  500000u
@@ -92,6 +126,19 @@ static uint32_t npu_default_role(uint32_t hart)
     default: return NPU_ROLE_IDLE;
     }
 #else
+#if defined(WIFI_MT7996)
+    switch (hart) {
+    case 0u: return NPU_ROLE_SUPERVISOR; /* Mailbox + TDMA TX-Done FIFO */
+    case 1u: return NPU_ROLE_WFO_RX;     /* RRO / MSDU_PG 5-Ring Refill */
+    case 2u: return NPU_ROLE_WFO_TX;     /* TX Fast (TDMA RX) + Slow Path */
+    case 3u: return NPU_ROLE_WFO_RX;     /* HostADPT Slow-Path Bridge */
+    case 4u: return NPU_ROLE_WFO_TX;     /* TXFREE v3 Token Recycler */
+    case 5u: return NPU_ROLE_WFO_RX;     /* RRO ind_cmd Part 2 -> TDMA TX */
+    case 6u: return NPU_ROLE_WFO_RX;     /* RRO ind_cmd Part 1 -> addr_elem */
+    case 7u: return NPU_ROLE_TUNNEL;     /* NPU Bridge Tunnel + TR-471 */
+    default: return NPU_ROLE_IDLE;
+    }
+#else
     switch (hart) {
     case 0u: return NPU_ROLE_SUPERVISOR;
     case 1u: return NPU_WIFI_PROFILE ? NPU_ROLE_WFO_RX : NPU_ROLE_DPI;
@@ -103,6 +150,7 @@ static uint32_t npu_default_role(uint32_t hart)
     case 7u: return NPU_ROLE_SQM;
     default: return NPU_ROLE_IDLE;
     }
+#endif
 #endif
 }
 
@@ -243,6 +291,25 @@ static int npu_notify_drain(void)
     return drained;
 }
 
+static int npu_dispatch_compat_mbox(uint32_t func, void *buf, uint16_t len)
+{
+    npu_sh.std_mbox_rx_cnt++;
+    switch (func) {
+    case 0u: /* Mainline NPU_FUNC_WIFI */
+        return npu_compat_wifi_mbox(buf, len);
+    case 5u: /* Mainline NPU_FUNC_PPE */
+        npu_sh.ppe_compat_cmds++;
+        return npu_ppe_compat_mbox(buf, len);
+    case 1u: /* Mainline NPU_FUNC_TUNNEL */
+    case 2u: /* Mainline NPU_FUNC_NOTIFY */
+    case 3u: /* Mainline NPU_FUNC_DBA */
+    case 4u: /* Mainline NPU_FUNC_TR471 */
+        return NPU_RPC_OK;
+    default:
+        return NPU_RPC_FAIL;
+    }
+}
+
 NPU_HOT static int npu_poll_mbox(uint32_t hart)
 {
     uintptr_t base = AIROHA_NPU_MBOX_BASE;
@@ -265,12 +332,50 @@ NPU_HOT static int npu_poll_mbox(uint32_t hart)
     len = npu_mmio_r32(base + AIROHA_NPU_MBQ_CTRL1(hart));
     seq = npu_mmio_r32(base + AIROHA_NPU_MBQ_CTRL2(hart));
     argraw = npu_mmio_r32(base + AIROHA_NPU_MBQ_CTRL3(hart)) & 0xFFFFu;
+
+    /*
+     * Dual-ABI dispatch via MBQ_CTRL3 bit 5 (static_buff):
+     *  - Bit 5 == 0: Mainline Linux airoha_npu.c / mt76 / airoha_eth.c
+     *                (handle CTRL2-before-CTRL3 doorbell race when DONE==1,
+     *                 never overwrite offset +8, status 1=OK / 0=ERR)
+     *  - Bit 5 == 1: OpenNPU native RPC (256B airoha_npu_mbox_slot)
+     */
+    if ((argraw & 0x0020u) == 0u) {
+        uint32_t race_spins = 2000u;
+
+        while ((argraw & 0x0002u) != 0u && race_spins-- > 0u)
+            argraw = npu_mmio_r32(base + AIROHA_NPU_MBQ_CTRL3(hart)) & 0xFFFFu;
+    }
+
     arg.raw = (uint16_t)argraw;
     /* Verified AN7581 silicon & mainline MBOX_MSG_FUNC_ID = bits [14:11]. */
     func = arg.bits.func_id;
     npu_sh.mbox_rx_cnt[hart]++;
     npu_sh.last_func[hart] = func;
     npu_sh.last_status[hart] = seq;
+
+    if (!arg.bits.static_buff) {
+        rc = NPU_RPC_FAIL;
+        if (paddr != 0u && (paddr & 3u) == 0u && len <= 256u &&
+            paddr <= 0xBFFFFF00u &&
+            !(paddr >= 0x09000000u && paddr < 0x1e800000u) &&
+            !(paddr >= 0x1ea00000u && paddr < 0x80000000u)) {
+            ptr = NPU_HOST_DMA_XLAT(paddr);
+            npu_fence_r_rw();
+            rc = (uint32_t)npu_dispatch_compat_mbox(func, (void *)ptr,
+                                                    (uint16_t)len);
+            npu_fence_rw_io();
+        }
+        npu_sh.last_status[hart] = seq;
+        reply = (argraw & ~0x001Eu) | (((rc == NPU_RPC_OK) ? 1u : 0u) << 2);
+        if (arg.bits.block_mode) {
+            reply |= 0x0002u;
+            npu_mmio_w32(base + AIROHA_NPU_MBQ_CTRL3(hart), reply);
+        } else {
+            npu_notify_enqueue(hart, reply & ~0x0002u, len);
+        }
+        return 1;
+    }
 
     rc = NPU_RPC_EINVAL;
     if (paddr == 0u || (paddr & 0xFFu) != 0u || len > 256u ||
@@ -483,8 +588,10 @@ NPU_HOT static int npu_poll_packets(uint32_t hart)
     {
         int did = 0;
 
+        int wfo_hostadpt = npu_wfo_hw_owns_hostadpt();
+
         if (hart == npu_lowest_role_hart(NPU_ROLE_TUNNEL)) {
-            if (npu_poll_hostadpt_ring(hart, 0u))
+            if (!wfo_hostadpt && npu_poll_hostadpt_ring(hart, 0u))
                 did = 1;
             if (npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_FRAG))
                 did = 1;
@@ -496,12 +603,13 @@ NPU_HOT static int npu_poll_packets(uint32_t hart)
         if (hart == npu_lowest_role_hart(NPU_ROLE_SQM)) {
             if (npu_poll_bridge_ch(hart, NPU_BRIDGE_CH_WAN_L4S))
                 did = 1;
-            if (npu_lowest_role_hart(NPU_ROLE_M2U) == NPU_HARTS_MAX &&
+            if (!wfo_hostadpt &&
+                npu_lowest_role_hart(NPU_ROLE_M2U) == NPU_HARTS_MAX &&
                 npu_poll_hostadpt_ring(hart, 1u))
                 did = 1;
         }
         if (hart == npu_lowest_role_hart(NPU_ROLE_M2U)) {
-            if (npu_poll_hostadpt_ring(hart, 1u))
+            if (!wfo_hostadpt && npu_poll_hostadpt_ring(hart, 1u))
                 did = 1;
         }
         return did;
@@ -694,16 +802,39 @@ void npu_hart_main(uint32_t hart)
         uint32_t cid = npu_mmio_r32(AIROHA_SCU_BASE + AIROHA_SCU_CHIP_ID_REG);
         uint32_t var = npu_mmio_r32(AIROHA_SCU_BASE + AIROHA_SCU_VARIANT_REG);
 
+        npu_l2c_sram_enable();
+        npu_set_cpu_mhz(npu_detect_pll_mhz());
         npu_sh.chip_family = cid >> 16;
         npu_sh.chip_rev = ((var >> 3) & 0x10u) | (var & 0x0Fu);
         npu_sh.magic = NPU_SHMEM_MAGIC;
         npu_sh.abi_version = NPU_SHMEM_ABI_VERSION;
         npu_sh.active_harts = NPU_ACTIVE_HARTS;
         npu_sh.wifi_profile = NPU_WIFI_PROFILE;
-        npu_printf("[OpenNPU] %s/%s harts=%u chip_id=0x%08x variant=0x%08x\n",
-                   "SOC", NPU_WIFI_NAME, NPU_ACTIVE_HARTS, cid, var);
+        npu_sh.cpu_mhz = npu_cpu_mhz();
+#if defined(SOC_AN7581)
+        npu_sh.l2c_sram_kb = 256u;
+        npu_sh.sram_total_kb = 768u; /* 480 Main + 256 L2C + 32 DSRAM */
+        npu_sh.hw_caps = NPU_HWCAP_L2C_SRAM | NPU_HWCAP_GDMA |
+                         NPU_HWCAP_HW_MUTEX_V2 | NPU_HWCAP_DUAL_ABI |
+                         NPU_HWCAP_PPE_COMPAT | NPU_HWCAP_SCHED_POOL |
+                         NPU_HWCAP_TCN_Q16;
+#else
+        npu_sh.l2c_sram_kb = 0u;
+        npu_sh.sram_total_kb = 288u;
+        npu_sh.hw_caps = NPU_HWCAP_HW_MUTEX_V2 | NPU_HWCAP_DUAL_ABI |
+                         NPU_HWCAP_PPE_COMPAT | NPU_HWCAP_SCHED_POOL |
+                         NPU_HWCAP_TCN_Q16;
+#endif
+        npu_sh.wfo_compat_ver = npu_wfo_hw_compat_ver();
+        if (npu_sh.wfo_compat_ver != 0u)
+            npu_sh.hw_caps |= NPU_HWCAP_MT7996_WFO;
+        npu_printf("[OpenNPU] %s/%s harts=%u clk=%uMHz sram=%uKiB chip_id=0x%08x variant=0x%08x\n",
+                   "SOC", NPU_WIFI_NAME, NPU_ACTIVE_HARTS, npu_cpu_mhz(),
+                   npu_sh.sram_total_kb, cid, var);
         npu_sched_init(NPU_ACTIVE_HARTS);
         npu_tcn_app_init();
+        npu_wfo_hw_boot_init();
+        npu_wfo_hw_publish_telem(&npu_sh.wfo_region[NPU_SHMEM_OFF_WFO_CTRL - NPU_SHMEM_OFF_WFO_SITES]);
     }
 
     npu_rebind_hart_role(hart, npu_default_role(hart));
@@ -740,6 +871,12 @@ void npu_hart_main(uint32_t hart)
 
             t0 = npu_rdmcycle();
             did_work = npu_poll_packets(hart);
+            t1 = npu_rdmcycle();
+            if (did_work)
+                busy_cyc += (t1 - t0);
+
+            t0 = npu_rdmcycle();
+            did_work = npu_wfo_hw_poll_hart(hart);
             t1 = npu_rdmcycle();
             if (did_work)
                 busy_cyc += (t1 - t0);
@@ -784,6 +921,8 @@ void npu_hart_main(uint32_t hart)
                 npu_sh.busy_pct_x10[hart] = pct_x10;
                 npu_sh.busy_cycles_last[hart] = busy_cyc;
                 npu_sh.total_cycles_last[hart] = elapsed;
+                if (hart == 0u)
+                    npu_wfo_hw_publish_telem(&npu_sh.wfo_region[NPU_SHMEM_OFF_WFO_CTRL - NPU_SHMEM_OFF_WFO_SITES]);
                 win_start = now_cyc;
                 busy_cyc = 0u;
             }

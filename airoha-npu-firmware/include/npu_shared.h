@@ -175,7 +175,15 @@ struct npu_shared {
     volatile uint32_t busy_pct_x10[NPU_HARTS_MAX];      /* 0x0380..0x039f: 0..1000 (0.0%..100.0%) */
     volatile uint32_t busy_cycles_last[NPU_HARTS_MAX];  /* 0x03a0..0x03bf */
     volatile uint32_t total_cycles_last[NPU_HARTS_MAX]; /* 0x03c0..0x03df */
-    uint8_t pad0[0x0400 - 0x03e0];
+    /* --- 0x03e0..0x03ff: hardware & Dual-ABI telemetry (zero-breakage extension) --- */
+    volatile uint32_t cpu_mhz;                          /* 0x03e0: detected NPU PLL MHz */
+    volatile uint32_t sram_total_kb;                    /* 0x03e4: total on-chip SRAM KiB */
+    volatile uint32_t l2c_sram_kb;                      /* 0x03e8: 256 when L2C-SRAM active */
+    volatile uint32_t hw_caps;                          /* 0x03ec: NPU_HWCAP_* bitmask */
+    volatile uint32_t std_mbox_rx_cnt;                  /* 0x03f0: Bit5==0 mainline mbox RX */
+    volatile uint32_t ppe_compat_cmds;                  /* 0x03f4: NPU_FUNC_PPE cmds handled */
+    volatile uint32_t wfo_compat_ver;                   /* 0x03f8: e.g. 1111 (0.1111) or 0 */
+    volatile uint32_t hw_reserved;                      /* 0x03fc */
 
     /* --- DBA tables --- */
     struct npu_dba_waterline dba_wl[NPU_DBA_TCONTS];  /* 0x0400..0x05ff */
@@ -208,6 +216,8 @@ _Static_assert(offsetof(struct npu_shared, notify_q) == 0x0180, "ABI");
 _Static_assert(offsetof(struct npu_shared, busy_pct_x10) == 0x0380, "ABI");
 _Static_assert(offsetof(struct npu_shared, busy_cycles_last) == 0x03a0, "ABI");
 _Static_assert(offsetof(struct npu_shared, total_cycles_last) == 0x03c0, "ABI");
+_Static_assert(offsetof(struct npu_shared, cpu_mhz) == 0x03e0, "ABI");
+_Static_assert(offsetof(struct npu_shared, hw_caps) == 0x03ec, "ABI");
 _Static_assert(offsetof(struct npu_shared, dba_wl) == 0x0400, "ABI");
 _Static_assert(offsetof(struct npu_shared, dba_rep) == 0x0600, "ABI");
 _Static_assert(offsetof(struct npu_shared, dba_ctrl) == 0x0a00, "ABI");
@@ -223,6 +233,57 @@ _Static_assert(sizeof(struct npu_shared) == 0x4000, "shared ABI size");
 #define NPU_SHMEM_OFF_WFO_TX_RING   0x2E80u
 #define NPU_SHMEM_OFF_WFO_RX_RING   0x3680u
 #define NPU_SHMEM_OFF_WFO_CTRL      0x3E80u
+
+/* Hardware & Dual-ABI telemetry capability flags (npu_shared.hw_caps at 0x03ec). */
+#define NPU_HWCAP_L2C_SRAM          (1u << 0) /* 256 KiB L2C-as-SRAM (0x1ec0f200=1) */
+#define NPU_HWCAP_GDMA              (1u << 1) /* Hardware GDMA engine (0x1fb30000) */
+#define NPU_HWCAP_HW_MUTEX_V2       (1u << 2) /* 3-reg HW Mutex (0x1ec03000/3180/3200) */
+#define NPU_HWCAP_DUAL_ABI          (1u << 3) /* Bit5==0 mainline + Bit5==1 OpenNPU */
+#define NPU_HWCAP_PPE_COMPAT        (1u << 4) /* Mainline NPU_FUNC_PPE (func_id=5) */
+#define NPU_HWCAP_MT7996_WFO        (1u << 5) /* MT7996 BE19000 HW-RRO v3.0 + TDMA */
+#define NPU_HWCAP_SCHED_POOL        (1u << 6) /* SPSC RT/BG work-stealing scheduler */
+#define NPU_HWCAP_TCN_Q16           (1u << 7) /* Zero-FPU Q16 1D-TCN neural engine */
+
+/* MT7996 BE19000 live WFO telemetry snapshot published at NPU_SHMEM_OFF_WFO_CTRL. */
+#define NPU_WFO_MT7996_TELEM_MAGIC  0x57464F33u /* "WFO3" */
+#define NPU_WFO_STATE_SRAM_READY    (1u << 0)
+#define NPU_WFO_STATE_RRO_ACTIVE    (1u << 1)
+#define NPU_WFO_STATE_TX_ACTIVE     (1u << 2)
+#define NPU_WFO_STATE_SLOW_ACTIVE   (1u << 3)
+#define NPU_WFO_STATE_TXDONE_ACTIVE (1u << 4)
+#define NPU_WFO_STATE_STOP_REQ      (1u << 5)
+
+struct npu_wfo_mt7996_telem {
+    uint32_t magic;             /* +0x00: NPU_WFO_MT7996_TELEM_MAGIC */
+    uint32_t compat_ver;        /* +0x04: e.g. 1111 (0.1111) */
+    uint32_t wifi_profile;      /* +0x08: 1 = Eagle MT7996 */
+    uint32_t state_flags;       /* +0x0c: NPU_WFO_STATE_* */
+    uint32_t rx_buf_free;       /* +0x10 */
+    uint32_t rx_buf_total;      /* +0x14 */
+    uint32_t tx_buf_free;       /* +0x18 */
+    uint32_t tx_buf_total;      /* +0x1c */
+    uint32_t pg_buf_free;       /* +0x20 */
+    uint32_t pg_buf_total;      /* +0x24 */
+    uint32_t rro_ind_cmds;      /* +0x28 */
+    uint32_t rro_msdus_fast;    /* +0x2c */
+    uint32_t rro_msdus_slow;    /* +0x30 */
+    uint32_t rro_ack_sn_writes; /* +0x34 */
+    uint32_t tdma_tx_enq;       /* +0x38 */
+    uint32_t tdma_tx_fast_free; /* +0x3c */
+    uint32_t tdma_tx_ppe_miss;  /* +0x40 */
+    uint32_t tdma_rx_pkts;      /* +0x44 */
+    uint32_t tx_fast_pkts;      /* +0x48 */
+    uint32_t tx_slow_pkts;      /* +0x4c */
+    uint32_t txfree_events;     /* +0x50 */
+    uint32_t txfree_tokens;     /* +0x54 */
+    uint32_t hostadpt_tx_pkts;  /* +0x58 */
+    uint32_t hostadpt_rx_pkts;  /* +0x5c */
+    uint32_t pool_rx_fail;      /* +0x60 */
+    uint32_t pool_tx_fail;      /* +0x64 */
+    uint32_t pool_pg_fail;      /* +0x68 */
+    uint32_t mbox_cmds;         /* +0x6c */
+};
+_Static_assert(sizeof(struct npu_wfo_mt7996_telem) == 112u, "mt7996 telem fits 256B ctrl");
 
 /* Linker-placed packet copy pool (NOLOAD, 16 * 1600 bytes in 480 KiB main SRAM). */
 #define NPU_M2U_POOL_PHYS_ARM       0x1E800000u

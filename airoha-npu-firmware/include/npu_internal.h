@@ -94,10 +94,9 @@ static inline void npu_fence_rw_rw(void)
 }
 
 /*
- * D-cache line maintenance (32-byte stride; rs1 = t0 / x5):
- *   0xFC028073  clean+writeback then invalidate
- *   0xFC228073  invalidate (dirty data discarded)
- * NOTE: custom CSR opcodes are unverified on silicon; bind addr directly to t0.
+ * Verified Andes V5 D-cache line maintenance (64-byte stride; rs1 = t0 / x5):
+ *   0xFC028073  dcache.civa t0 (clean+writeback then invalidate)
+ *   0xFC228073  dcache.iva  t0 (invalidate; dirty data discarded)
  */
 static inline void npu_dcache_inv_line(uintptr_t addr)
 {
@@ -166,5 +165,14 @@ int npu_notify_handle(uint32_t hart_id, void *payload, uint16_t len);
 /* app_tcn.c: MFUNC_TCN pure-integer Q16/Q15 1D-TCN inference & SGD engine. */
 void npu_tcn_app_init(void);
 int  npu_tcn_handle_mbox(uint32_t hart_id, void *payload, uint16_t len);
+
+/* Dual-ABI mainline Linux (Bit 5 == 0) compat & WFO pipeline hooks. */
+int  npu_ppe_compat_mbox(void *buf, uint16_t len);
+int  npu_compat_wifi_mbox(void *buf, uint16_t len);
+void npu_wfo_hw_boot_init(void);
+int  npu_wfo_hw_poll_hart(uint32_t hart_id);
+int  npu_wfo_hw_owns_hostadpt(void);
+void npu_wfo_hw_publish_telem(void *wfo_ctrl_dst);
+uint32_t npu_wfo_hw_compat_ver(void);
 
 #endif /* NPU_INTERNAL_H */

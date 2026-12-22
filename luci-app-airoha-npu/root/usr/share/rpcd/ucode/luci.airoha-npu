@@ -9,6 +9,7 @@ import { glob, popen, access, open } from 'fs';
 import { cursor } from 'uci';
 
 const DPI_OFFLOAD_PROC = '/proc/airoha_dpi/npu_offload';
+const HW_PROC = '/proc/airoha_npu/hw';
 const SCHED_PROC = '/proc/airoha_npu/sched';
 const TCN_PROC = '/proc/airoha_npu/tcn';
 
@@ -33,10 +34,21 @@ const ROLE_NAME_TO_ID = {
 	'tunnel-decap': 11, 'decap': 11
 };
 
+let _cli_checked = false;
+let _cli_cached = null;
+let _caps_cached = null;
+let _has_wifi_cached = null;
+
 function cli_path() {
-	for (let p in CLI_PATHS)
-		if (access(p, 'x'))
+	if (_cli_checked)
+		return _cli_cached;
+	_cli_checked = true;
+	for (let p in CLI_PATHS) {
+		if (access(p, 'x')) {
+			_cli_cached = p;
 			return p;
+		}
+	}
 	return null;
 }
 
@@ -407,9 +419,13 @@ function overview() {
 		return res;
 	}
 
-	res.caps = wrap_run(['caps'], norm_caps);
+	if (_caps_cached == null || !_caps_cached.ok)
+		_caps_cached = wrap_run(['caps'], norm_caps);
+	res.caps = _caps_cached;
 	res.has_npu = (res.caps.ok && res.caps.data != null && (res.caps.data.harts ?? 0) > 0);
-	res.has_wifi = length(glob('/sys/class/ieee80211/phy*') || []) > 0;
+	if (_has_wifi_cached == null)
+		_has_wifi_cached = length(glob('/sys/class/ieee80211/phy*') || []) > 0;
+	res.has_wifi = _has_wifi_cached;
 
 	const hr = run_cli(['npu', 'status']);
 
@@ -468,8 +484,13 @@ function overview() {
 	}
 
 	res.dpi_offload = read_dpi_offload();
+	res.hw = read_proc_kv(HW_PROC);
 	res.sched = read_proc_kv(SCHED_PROC);
 	res.tcn = read_proc_kv(TCN_PROC);
+
+	if (res.hw && res.hw.wifi_profile != null && as_int(res.hw.wifi_profile) > 0 &&
+	    (res.hw.cap_mt7996_wfo == 1 || res.hw.wfo_present == 1))
+		res.wifi_profile = as_int(res.hw.wifi_profile);
 
 	return res;
 }
@@ -540,6 +561,26 @@ function set_power(req) {
 		return { ok: false, error: 'hart must be an integer between 0 and 7' };
 	if (on == null || (on != 0 && on != 1))
 		return { ok: false, error: 'on must be 0 or 1' };
+
+	if (on == 0) {
+		if (hart == 0)
+			return { ok: false, error: 'Supervisor Hart 0 cannot be powered off' };
+		const hw = read_proc_kv(HW_PROC);
+		const safe_raw = hw ? hw.power_off_safe_mask : null;
+		let safe_mask = 0x02;
+		if (safe_raw != null) {
+			const s = trim('' + safe_raw);
+			if (match(s, /^0x[0-9a-fA-F]+$/))
+				safe_mask = int(s);
+			else if (as_int(s) != null)
+				safe_mask = as_int(s);
+		}
+		if ((safe_mask & (1 << hart)) == 0)
+			return {
+				ok: false,
+				error: sprintf('Hart %d hard power-off is blocked on AN758x stepping (BOOT_TRIGGER cannot re-wake Harts 2..7); set role to Off instead', hart)
+			};
+	}
 
 	const r = run_cli(['npu', 'set-power', '' + hart, '' + on]);
 

@@ -728,3 +728,219 @@ msgstr "滚动预测误差 (MAE)"
 
 msgid "Observations %s · Trip > 0.280"
 msgstr "已观测 %s 次 · 熔断阈值 > 0.280"
+
+msgid "Wi-Fi RX / WFO"
+msgstr "Wi-Fi 接收 / WFO"
+
+msgid "Wi-Fi TX / WFO"
+msgstr "Wi-Fi 发送 / WFO"
+
+msgid "Supervisor & TDMA Done"
+msgstr "监督控制 / TDMA 回收"
+
+msgid "RRO Refill (5 Rings)"
+msgstr "RRO 5 环补给"
+
+msgid "WFO TX / TDMA RX"
+msgstr "WFO 发送 / TDMA 接收"
+
+msgid "HostADPT Slow-Path"
+msgstr "HostADPT 慢路径"
+
+msgid "TXFREE v3 Reclaim"
+msgstr "TXFREE v3 令牌回收"
+
+msgid "RRO Part 2 → TDMA TX"
+msgstr "RRO Part2 → TDMA 发送"
+
+msgid "RRO Part 1 (ind_cmd)"
+msgstr "RRO Part1 (ind_cmd)"
+
+msgid "Tunnel / SQM"
+msgstr "隧道 / SQM"
+
+msgid "Wi-Fi 7 hardware offload (HW-RRO v3.0 / FE TDMA)"
+msgstr "Wi-Fi 7 硬件卸载（HW-RRO v3.0 / FE TDMA）"
+
+msgid "Idle Harts 2..7 stay clocked in role Off on AN758x stepping so they remain recoverable and usable by the work-stealing pool."
+msgstr "AN758x 步进下核心 2..7 在角色为「关闭」时保持时钟开启，避免硬件二次唤醒锁死并允许工作窃取池按需复用。"
+
+msgid "Dual-ABI"
+msgstr "双 ABI"
+
+msgid "PCIe WFDMA (MT7996)"
+msgstr "PCIe WFDMA (MT7996)"
+
+msgid "HW-RRO v3.0"
+msgstr "HW-RRO v3.0"
+
+msgid "Dual-HIF Wi-Fi 7 BE19000"
+msgstr "双 HIF Wi-Fi 7 BE19000"
+
+msgid "OpenNPU WFO"
+msgstr "OpenNPU WFO 引擎"
+
+msgid "FE TDMA + HostADPT"
+msgstr "FE TDMA + HostADPT"
+
+msgid "FE / PPE1+2"
+msgstr "FE / PPE1+2"
+
+msgid "32K FOE hardware offload"
+msgstr "32K FOE 双引擎硬件流表"
+
+msgid "Timeouts %s · Dual-ABI"
+msgstr "超时 %s · 双 ABI 兼容"
+
+msgid "%d KiB SRAM · Timeouts %s"
+msgstr "%d KiB 片上 SRAM · 超时 %s"
+
+msgid "Main SRAM"
+msgstr "主 SRAM"
+
+msgid "L2C-SRAM (0x3e880000)"
+msgstr "L2C-SRAM (0x3e880000)"
+
+msgid "Local DSRAM"
+msgstr "本地 DSRAM"
+
+msgid "L2C-SRAM 256 KiB"
+msgstr "L2C-SRAM 256 KiB"
+
+msgid "HW GDMA"
+msgstr "硬件 GDMA"
+
+msgid "HW Mutex v2"
+msgstr "硬件互斥锁 v2"
+
+msgid "Dual-ABI (mt76 + OpenNPU)"
+msgstr "双 ABI（主线 mt76 + OpenNPU）"
+
+msgid "PPE1/2 Compat"
+msgstr "PPE1/2 主线兼容"
+
+msgid "SPSC Pool"
+msgstr "无锁 SPSC 调度池"
+
+msgid "Q16 1D-TCN"
+msgstr "Q16 1D-TCN 神经网络"
+
+msgid "MT7996 WFO %s"
+msgstr "MT7996 WFO %s"
+
+msgid "On-Chip Zero-Wait SRAM (%d KiB)"
+msgstr "片上零等待 SRAM 布局（共 %d KiB）"
+
+msgid "Mainline Mbox RX %s · PPE Compat %s"
+msgstr "主线邮箱接收 %s · PPE 兼容指令 %s"
+
+msgid "Pipeline Active"
+msgstr "管线运行中"
+
+msgid "Standby (Awaiting mt7996e)"
+msgstr "待命（等待 mt7996e 握手）"
+
+msgid "HW-RRO v3.0 ON"
+msgstr "HW-RRO v3.0 开启"
+
+msgid "HW-RRO v3.0 Idle"
+msgstr "HW-RRO v3.0 待机"
+
+msgid "FE TDMA TX/RX ON"
+msgstr "FE TDMA 收发开启"
+
+msgid "FE TDMA Idle"
+msgstr "FE TDMA 待机"
+
+msgid "HostADPT ON"
+msgstr "HostADPT 开启"
+
+msgid "HostADPT Idle"
+msgstr "HostADPT 待机"
+
+msgid "Stop Requested"
+msgstr "已请求安全暂停"
+
+msgid "mt76 Mailbox Cmds: %s"
+msgstr "mt76 主线邮箱指令：%s"
+
+msgid "RX BufID Pool (16K)"
+msgstr "RX 缓冲 ID 池（16K）"
+
+msgid "TX HW Token Pool"
+msgstr "TX 硬件令牌池"
+
+msgid "MSDU_PG Pool (8K)"
+msgstr "MSDU_PG 页池（8K）"
+
+msgid "%s / %s used · %s free"
+msgstr "已用 %s / %s · 空闲 %s"
+
+msgid "RRO v3.0 RX MSDUs"
+msgstr "RRO v3.0 接收帧"
+
+msgid "Fast %s · Slow %s · IND %s · ACK_SN %s"
+msgstr "快路径 %s · 慢路径 %s · IND %s · ACK_SN %s"
+
+msgid "FE TDMA ↔ PPE1/2"
+msgstr "FE TDMA ↔ PPE1/2"
+
+msgid "PPE Hit %s · Miss %s · TDMA RX %s"
+msgstr "PPE 命中 %s · 未命中回流 %s · TDMA 接收 %s"
+
+msgid "Wi-Fi 7 TX Offload"
+msgstr "Wi-Fi 7 发送卸载"
+
+msgid "Fast %s · Slow %s · HostADPT TX %s"
+msgstr "快路径 %s · 慢路径 %s · HostADPT 发送 %s"
+
+msgid "TXFREE v3 Reclaimed"
+msgstr "TXFREE v3 令牌回收"
+
+msgid "Events %s · Pool Drops %s · Slow RX %s"
+msgstr "事件 %s · 池耗尽 %s · 慢路径接收 %s"
+
+msgid "MT7996 WFO firmware active; waiting for live telemetry snapshot from /proc/airoha_npu/hw."
+msgstr "MT7996 WFO 固件已加载，等待 /proc/airoha_npu/hw 上报实时遥测快照。"
+
+msgid "MT7996 (BE19000) Wi-Fi 7 WFO Offload Engine"
+msgstr "MT7996 (BE19000) Wi-Fi 7 WFO 硬件卸载引擎"
+
+msgid "Clean-room HW-RRO v3.0, FE TDMA zero-copy PPE fast-path, and HostADPT slow-path telemetry"
+msgstr "洁净室 HW-RRO v3.0、FE TDMA 零拷贝 PPE 快路径与 HostADPT 慢路径实时遥测"
+
+msgid "Reserved by active MT7996 WFO pipeline"
+msgstr "已被运行中的 MT7996 WFO 管线占用"
+
+msgid "WFO Locked"
+msgstr "WFO 锁定"
+
+msgid "Role locked while MT7996 WFO pipeline is active"
+msgstr "MT7996 WFO 管线运行期间锁定核心角色，防止误改"
+
+msgid "Guarded"
+msgstr "受保护"
+
+msgid "Supervisor Hart 0 cannot be powered off"
+msgstr "核心 0 为监督调度核，禁止关闭电源"
+
+msgid "AN758x stepping cannot re-wake Harts 2..7 after hard power-off; set role to Off instead"
+msgstr "AN758x 步进下核心 2..7 断电后无法二次唤醒，请将角色切换为「关闭」替代"
+
+msgid "Magic 0x4F4E5055 · Dual-ABI"
+msgstr "魔数 0x4F4E5055 · 双 ABI 兼容"
+
+msgid "%d MHz PLL · Active RV32 cores"
+msgstr "%d MHz PLL 主频 · 活跃 RV32 核心"
+
+msgid "On-Chip SRAM"
+msgstr "片上零等待 SRAM"
+
+msgid "L2C %dK"
+msgstr "含 L2C %dK"
+
+msgid "Main+DSRAM"
+msgstr "主 SRAM + DSRAM"
+
+msgid "%s · 256×256 Mbox (TO %s)"
+msgstr "%s · 256×256 邮箱（超时 %s）"

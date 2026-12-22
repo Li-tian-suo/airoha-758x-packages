@@ -66,9 +66,21 @@ struct npu_bridge_desc {
     uint32_t patches[4];
 };
 
-/* Hardware mutex registers (0x1ec03000 + 4 * id, 32 mutexes). */
+/* Hardware mutex registers (0x1ec03000, 32 mutexes).
+ * Verified AN7581 silicon protocol:
+ *  - Request lock: write ((hart_id << 8) | 0x40) to 0x1ec03180 | ((id & 31) << 2)
+ *  - Read status:  read  0x1ec03000 | ((hart_id << 10) & 0xc00) | ((id & 31) << 2)
+ *                  acquired iff bit 16 == 1 and ((val >> 8) & 0xff) == hart_id
+ *  - Release lock: write (hart_id << 8) to 0x1ec03200 | ((hart_id << 10) & 0xc00) | ((id & 31) << 2)
+ */
 #define NPU_HW_MUTEX_COUNT      32u
 #define NPU_HW_MUTEX_REG(id)    (AIROHA_NPU_HW_MUTEX_BASE + ((uint32_t)(id) << 2))
+#define NPU_HW_MUTEX_LOCK_REQ(id) \
+    (AIROHA_NPU_HW_MUTEX_BASE + 0x0180u + (((uint32_t)(id) & 31u) << 2))
+#define NPU_HW_MUTEX_STATUS(id, hart) \
+    (AIROHA_NPU_HW_MUTEX_BASE | (((uint32_t)(hart) << 10) & 0x0C00u) | (((uint32_t)(id) & 31u) << 2))
+#define NPU_HW_MUTEX_UNLOCK(id, hart) \
+    ((AIROHA_NPU_HW_MUTEX_BASE + 0x0200u) | (((uint32_t)(hart) << 10) & 0x0C00u) | (((uint32_t)(id) & 31u) << 2))
 #define NPU_HW_MUTEX_OWNER_NONE 0xFFu
 
 #ifdef __riscv
@@ -118,54 +130,50 @@ static inline void npu_bridge_tx_submit(const struct npu_bridge_desc *d)
 }
 
 /*
- * Acquire hardware mutex @id safely despite the 2-bit hart ID aliasing
- * quirk (harts 4..7 share the same 2-bit hardware ID as harts 0..3):
- * reserve low 16 mutexes for harts 0..3 and high 16 for harts 4..7, or
- * enforce a software full-hart-ID owner tag inside shared SRAM.
+ * Acquire hardware mutex @id using the verified 3-register AN7581 HW mutex
+ * protocol (full 8-bit hart owner tag checked in status bits [15:8] + bit 16
+ * grant bit). Optional @owner_table mirrors ownership for software telemetry.
  */
 static inline int npu_hw_mutex_trylock(uint32_t id, uint32_t hart_id,
                                        volatile uint8_t *owner_table)
 {
-    uintptr_t reg;
     uint32_t val;
+    uint32_t h = hart_id & 0xFFu;
 
     if (id >= NPU_HW_MUTEX_COUNT)
         return 0;
-    /* Prevent paired-hart alias deadlock (hart h vs hart h^4). */
-    if (owner_table && owner_table[id] != NPU_HW_MUTEX_OWNER_NONE &&
-        owner_table[id] != (uint8_t)hart_id &&
-        ((owner_table[id] & 3u) == (hart_id & 3u)))
-        return 0;
-
-    reg = NPU_HW_MUTEX_REG(id);
-    *(volatile uint32_t *)reg = 1u;
+    *(volatile uint32_t *)NPU_HW_MUTEX_LOCK_REQ(id) = (h << 8) | 0x40u;
     __asm__ volatile("fence rw, io" ::: "memory");
-    val = *(volatile uint32_t *)reg;
-    if ((val & 1u) == 0u)
+    val = *(volatile uint32_t *)NPU_HW_MUTEX_STATUS(id, h);
+    if ((val & (1u << 16)) == 0u || ((val >> 8) & 0xFFu) != h)
         return 0;
 
     if (owner_table) {
-        if (owner_table[id] != NPU_HW_MUTEX_OWNER_NONE &&
-            owner_table[id] != (uint8_t)hart_id) {
-            *(volatile uint32_t *)reg = 0u;
-            return 0;
-        }
-        owner_table[id] = (uint8_t)hart_id;
+        owner_table[id] = (uint8_t)h;
         __asm__ volatile("fence rw, rw" ::: "memory");
     }
     return 1;
 }
 
+static inline void npu_hw_mutex_lock(uint32_t id, uint32_t hart_id)
+{
+    while (!npu_hw_mutex_trylock(id, hart_id, (volatile uint8_t *)0)) {
+        __asm__ volatile("nop");
+    }
+}
+
 static inline void npu_hw_mutex_unlock(uint32_t id, uint32_t hart_id,
                                        volatile uint8_t *owner_table)
 {
+    uint32_t h = hart_id & 0xFFu;
+
     if (id >= NPU_HW_MUTEX_COUNT)
         return;
-    if (owner_table && owner_table[id] == (uint8_t)hart_id) {
+    if (owner_table && owner_table[id] == (uint8_t)h) {
         owner_table[id] = NPU_HW_MUTEX_OWNER_NONE;
         __asm__ volatile("fence rw, rw" ::: "memory");
     }
-    *(volatile uint32_t *)NPU_HW_MUTEX_REG(id) = 0u;
+    *(volatile uint32_t *)NPU_HW_MUTEX_UNLOCK(id, h) = (h << 8);
     __asm__ volatile("fence rw, io" ::: "memory");
 }
 #endif /* __riscv */

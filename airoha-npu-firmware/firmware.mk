@@ -17,7 +17,8 @@ SIZE    := $(CROSS_COMPILE)size
 
 BUILD_DIR := build/$(SOC)_$(WIFI)
 SRC_S := src/boot.S
-SRC_C := src/npu_util.c src/npu_core.c src/npu_sched.c src/app_notify.c src/app_dba.c \
+SRC_C := src/npu_util.c src/npu_core.c src/npu_sched.c src/npu_ppe_compat.c \
+         src/app_notify.c src/app_dba.c \
          src/app_tunnel.c src/app_m2u.c src/app_sqm.c src/app_dpi.c \
          src/app_tr471.c src/app_tcn.c src/algo_tunnel.c src/algo_sqm.c src/algo_dba.c \
          src/algo_m2u.c src/algo_dpi.c src/algo_tr471.c src/algo_tcn.c
@@ -25,12 +26,18 @@ INCLUDES := -Iinclude -I../airoha-soc-specs/include
 
 ifeq ($(WIFI),NOWIFI)
 WFO_PLUGIN := stub
+RV32_MAX_BYTES := 49152
 SRC_C += src/app_wfo_stub.c
 else
+RV32_MAX_BYTES := 98304
 WFO_DIR ?= $(firstword $(wildcard ../../airoha-758x-wfo ../airoha-758x-wfo))
-INCLUDES += -I$(WFO_DIR)/include -I$(WFO_DIR)/firmware
+INCLUDES := -I$(WFO_DIR)/include -I$(WFO_DIR)/firmware $(INCLUDES)
 SRC_C += $(WFO_DIR)/firmware/airoha_wfo_app.c $(if $(wildcard $(WFO_DIR)/firmware/algo_wfo.c),$(WFO_DIR)/firmware/algo_wfo.c,src/algo_wfo.c)
-WFO_BACKENDS := $(wildcard $(WFO_DIR)/firmware/backend_*.c)
+ifeq ($(WIFI),MT7996)
+WFO_BACKENDS := $(wildcard $(WFO_DIR)/firmware/backend_mt7996_*.c)
+else
+WFO_BACKENDS := $(filter-out $(WFO_DIR)/firmware/backend_mt7996_%.c,$(wildcard $(WFO_DIR)/firmware/backend_*.c))
+endif
 SRC_C += $(WFO_BACKENDS)
 endif
 
@@ -52,11 +59,14 @@ $(BUILD_DIR)/npu_rv32.elf: $(SRC_C) $(SRC_S) $(wildcard include/*.h) $(wildcard 
 $(BUILD_DIR)/npu_rv32.bin: $(BUILD_DIR)/npu_rv32.elf
 	$(OBJCOPY) -O binary -R .shared_dsram -R .shared_pool -R .npu_sram_work $< $@
 	@sz=$$(stat -c%s $@); \
-	if [ $$sz -ge 49152 ]; then \
-		echo "ERROR: $$sz bytes exceeds the 48 KiB npu_rv32.bin limit" >&2; \
+	if [ $$sz -ge $(RV32_MAX_BYTES) ]; then \
+		echo "ERROR: $$sz bytes exceeds the $(RV32_MAX_BYTES)-byte npu_rv32.bin limit" >&2; \
 		rm -f $@; exit 1; \
 	fi; \
-	echo "npu_rv32.bin: $$sz bytes (< 48 KiB)"
+	echo "npu_rv32.bin: $$sz bytes (< $(RV32_MAX_BYTES) bytes)"
+	@if [ "$(SOC)_$(WIFI)" = "AN7581_MT7996" ]; then \
+		cp $@ $(BUILD_DIR)/en7581_MT7996_npu_rv32.bin; \
+	fi
 
 $(BUILD_DIR)/npu_data.bin: $(BUILD_DIR)/npu_rv32.elf
 	$(OBJCOPY) -O binary -j .shared_dsram $< $@
@@ -66,6 +76,9 @@ $(BUILD_DIR)/npu_data.bin: $(BUILD_DIR)/npu_rv32.elf
 		rm -f $@; exit 1; \
 	fi; \
 	echo "npu_data.bin: $$sz bytes (shared table at 0x1e900000)"
+	@if [ "$(SOC)_$(WIFI)" = "AN7581_MT7996" ]; then \
+		cp $@ $(BUILD_DIR)/en7581_MT7996_npu_data.bin; \
+	fi
 
 # Host-side algorithm tests (no cross toolchain needed).
 test:

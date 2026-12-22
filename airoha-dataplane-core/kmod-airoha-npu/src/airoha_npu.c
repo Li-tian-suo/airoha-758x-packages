@@ -59,8 +59,26 @@
 #define NPU_MBOX_TIMEOUT_US	200000U
 #define NPU_BOOT_TIMEOUT_US	2000000U
 #define NPU_DEFAULT_MISS_LIMIT	5U
-#define NPU_SHMEM_OFF_WIFI_PROFILE	0x7c
+#define NPU_SHMEM_OFF_WIFI_PROFILE	0x7cU
 #define NPU_SHMEM_OFF_BUSY_PCT_X10	0x380U
+#define NPU_SHMEM_OFF_CPU_MHZ		0x3e0U
+#define NPU_SHMEM_OFF_SRAM_TOTAL_KB	0x3e4U
+#define NPU_SHMEM_OFF_L2C_SRAM_KB	0x3e8U
+#define NPU_SHMEM_OFF_HW_CAPS		0x3ecU
+#define NPU_SHMEM_OFF_STD_MBOX_RX	0x3f0U
+#define NPU_SHMEM_OFF_PPE_COMPAT_CMDS	0x3f4U
+#define NPU_SHMEM_OFF_WFO_COMPAT_VER	0x3f8U
+#define NPU_SHMEM_OFF_WFO_CTRL		0x3e80U
+#define NPU_WFO_MT7996_TELEM_MAGIC	0x57464F33U
+
+#define NPU_HWCAP_L2C_SRAM		BIT(0)
+#define NPU_HWCAP_GDMA			BIT(1)
+#define NPU_HWCAP_HW_MUTEX_V2		BIT(2)
+#define NPU_HWCAP_DUAL_ABI		BIT(3)
+#define NPU_HWCAP_PPE_COMPAT		BIT(4)
+#define NPU_HWCAP_MT7996_WFO		BIT(5)
+#define NPU_HWCAP_SCHED_POOL		BIT(6)
+#define NPU_HWCAP_TCN_Q16		BIT(7)
 
 /* Local host->NPU mailbox opcodes understood by the future NPU firmware. */
 #define NPU_OP_SET_ROLE		0x0001U
@@ -411,42 +429,65 @@ static void npu_clock_gate(struct airoha_npu *np, bool gate)
 	if (gate == np->clocks_gated)
 		return;
 
-	/* Verified chip-SCU NPU clock gates (airoha_hw_extra.h): clear to gate. */
-	val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE0);
-	if (gate)
-		val &= ~AIROHA_CHIP_SCU_NPU_CLK_BIT0;
-	else
-		val |= AIROHA_CHIP_SCU_NPU_CLK_BIT0;
-	iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE0);
-
-	val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE1);
-	if (gate)
-		val &= ~AIROHA_CHIP_SCU_NPU_CLK_BIT1;
-	else
-		val |= AIROHA_CHIP_SCU_NPU_CLK_BIT1;
-	iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE1);
-
-	val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE2);
-	if (gate)
-		val &= ~AIROHA_CHIP_SCU_NPU_CLK_BITS2;
-	else
-		val |= AIROHA_CHIP_SCU_NPU_CLK_BITS2;
-	iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE2);
-
-	/* Verified NPU cluster SRAM bank gates: set to power-save. */
-	val = ioread32(np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE0);
-	if (gate)
+	if (gate) {
+		/*
+		 * Power-down order: gate NPU cluster SRAM banks first while
+		 * the cluster bus clock is still running, then gate chip-SCU
+		 * clocks. Reading/writing cluster MMIO after clearing chip-SCU
+		 * clocks stalls the AXI/PBUS bridge on AN7581.
+		 */
+		val = ioread32(np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE0);
 		val |= AIROHA_NPU_CLUSTER_SRAM_MASK0;
-	else
-		val &= ~AIROHA_NPU_CLUSTER_SRAM_MASK0;
-	iowrite32(val, np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE0);
+		iowrite32(val, np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE0);
 
-	val = ioread32(np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE1);
-	if (gate)
+		val = ioread32(np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE1);
 		val |= AIROHA_NPU_CLUSTER_SRAM_MASK1;
-	else
+		iowrite32(val, np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE1);
+		wmb();
+		udelay(10);
+
+		/* Verified chip-SCU NPU clock gates (airoha_hw_extra.h): clear to gate. */
+		val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE0);
+		val &= ~AIROHA_CHIP_SCU_NPU_CLK_BIT0;
+		iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE0);
+
+		val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE1);
+		val &= ~AIROHA_CHIP_SCU_NPU_CLK_BIT1;
+		iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE1);
+
+		val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE2);
+		val &= ~AIROHA_CHIP_SCU_NPU_CLK_BITS2;
+		iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE2);
+		wmb();
+	} else {
+		/*
+		 * Power-up order: enable chip-SCU NPU clocks first and wait
+		 * for the bus clock to settle before clearing cluster SRAM
+		 * power-save masks.
+		 */
+		val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE0);
+		val |= AIROHA_CHIP_SCU_NPU_CLK_BIT0;
+		iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE0);
+
+		val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE1);
+		val |= AIROHA_CHIP_SCU_NPU_CLK_BIT1;
+		iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE1);
+
+		val = ioread32(np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE2);
+		val |= AIROHA_CHIP_SCU_NPU_CLK_BITS2;
+		iowrite32(val, np->chip_scu + AIROHA_CHIP_SCU_NPU_CLK_GATE2);
+		wmb();
+		udelay(10);
+
+		val = ioread32(np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE0);
+		val &= ~AIROHA_NPU_CLUSTER_SRAM_MASK0;
+		iowrite32(val, np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE0);
+
+		val = ioread32(np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE1);
 		val &= ~AIROHA_NPU_CLUSTER_SRAM_MASK1;
-	iowrite32(val, np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE1);
+		iowrite32(val, np->cluster + AIROHA_NPU_CLUSTER_SRAM_GATE1);
+		wmb();
+	}
 
 	np->clocks_gated = gate;
 }
@@ -488,6 +529,8 @@ static int npu_set_power_locked(struct airoha_npu *np, unsigned int h, bool on)
 		np->harts[h].stall = 0;
 		np->powered_mask |= BIT(h);
 	} else {
+		if (h == 0 && (np->powered_mask & ~BIT(0)))
+			return -EBUSY;
 		cfg = ioread32(np->cluster + AIROHA_NPU_BOOT_CONFIG_REG);
 		cfg &= ~(BIT(h) | (0x100U << h));
 		iowrite32(cfg, np->cluster + AIROHA_NPU_BOOT_CONFIG_REG);
@@ -2267,6 +2310,127 @@ static const struct proc_ops npu_tcn_infer_proc_ops = {
 	.proc_lseek = noop_llseek,
 };
 
+static int npu_hw_proc_show(struct seq_file *m, void *v)
+{
+	struct airoha_npu *np = m->private;
+	u32 cpu_mhz, sram_total_kb, l2c_sram_kb, hw_caps;
+	u32 std_mbox_rx, ppe_cmds, wfo_ver, wfo_magic;
+	u32 main_sram_kb, dsram_kb = 32U;
+	const char *prof_name;
+
+	if (!np || !np->shared) {
+		seq_puts(m, "online=0\n");
+		return 0;
+	}
+
+	cpu_mhz = ioread32(np->shared + NPU_SHMEM_OFF_CPU_MHZ);
+	sram_total_kb = ioread32(np->shared + NPU_SHMEM_OFF_SRAM_TOTAL_KB);
+	l2c_sram_kb = ioread32(np->shared + NPU_SHMEM_OFF_L2C_SRAM_KB);
+	hw_caps = ioread32(np->shared + NPU_SHMEM_OFF_HW_CAPS);
+	std_mbox_rx = ioread32(np->shared + NPU_SHMEM_OFF_STD_MBOX_RX);
+	ppe_cmds = ioread32(np->shared + NPU_SHMEM_OFF_PPE_COMPAT_CMDS);
+	wfo_ver = ioread32(np->shared + NPU_SHMEM_OFF_WFO_COMPAT_VER);
+
+	main_sram_kb = (u32)(np->info.l2_size >> 10);
+	if (sram_total_kb == 0U)
+		sram_total_kb = main_sram_kb + l2c_sram_kb + dsram_kb;
+
+	if (np->wifi_profile == 0U)
+		prof_name = "nowifi";
+	else if (np->wifi_profile == 1U)
+		prof_name = (hw_caps & NPU_HWCAP_MT7996_WFO) ?
+			    "mt7996" : "eagle";
+	else if (np->wifi_profile == 2U)
+		prof_name = "mt7992";
+	else
+		prof_name = "custom";
+
+	seq_printf(m, "online=%u\n", npu_hart0_ready(np) ? 1U : 0U);
+	seq_printf(m, "chip_family=0x%04x\n", np->chip_family);
+	seq_printf(m, "chip_rev=%u\n", np->chip_revision);
+	seq_printf(m, "active_harts=%u\n", np->info.active_harts);
+	seq_printf(m, "firmware_bytes=%u\n", np->fw_bytes);
+	seq_printf(m, "wifi_profile=%u\n", np->wifi_profile);
+	seq_printf(m, "wifi_profile_name=%s\n", prof_name);
+	seq_printf(m, "cpu_mhz=%u\n", cpu_mhz);
+	seq_printf(m, "sram_total_kb=%u\n", sram_total_kb);
+	seq_printf(m, "main_sram_kb=%u\n", main_sram_kb);
+	seq_printf(m, "l2c_sram_kb=%u\n", l2c_sram_kb);
+	seq_printf(m, "dsram_kb=%u\n", dsram_kb);
+	seq_printf(m, "hw_caps=0x%08x\n", hw_caps);
+	seq_printf(m, "cap_l2c_sram=%u\n", !!(hw_caps & NPU_HWCAP_L2C_SRAM));
+	seq_printf(m, "cap_gdma=%u\n", !!(hw_caps & NPU_HWCAP_GDMA));
+	seq_printf(m, "cap_hw_mutex_v2=%u\n", !!(hw_caps & NPU_HWCAP_HW_MUTEX_V2));
+	seq_printf(m, "cap_dual_abi=%u\n", !!(hw_caps & NPU_HWCAP_DUAL_ABI));
+	seq_printf(m, "cap_ppe_compat=%u\n", !!(hw_caps & NPU_HWCAP_PPE_COMPAT));
+	seq_printf(m, "cap_mt7996_wfo=%u\n", !!(hw_caps & NPU_HWCAP_MT7996_WFO));
+	seq_printf(m, "cap_sched_pool=%u\n", !!(hw_caps & NPU_HWCAP_SCHED_POOL));
+	seq_printf(m, "cap_tcn_q16=%u\n", !!(hw_caps & NPU_HWCAP_TCN_Q16));
+	seq_printf(m, "std_mbox_rx_cnt=%u\n", std_mbox_rx);
+	seq_printf(m, "ppe_compat_cmds=%u\n", ppe_cmds);
+	seq_printf(m, "wfo_compat_ver=%u\n", wfo_ver);
+	/*
+	 * Hart 0 is the mandatory supervisor; on AN758x stepping, BOOT_TRIGGER=2
+	 * only wakes Hart 1 reliably after hard power-off (use role=off for 2..7).
+	 */
+	seq_puts(m, "power_off_safe_mask=0x02\n");
+
+	wfo_magic = ioread32(np->shared + NPU_SHMEM_OFF_WFO_CTRL);
+	if (wfo_magic == NPU_WFO_MT7996_TELEM_MAGIC) {
+		void __iomem *wb = np->shared + NPU_SHMEM_OFF_WFO_CTRL;
+		u32 sf = ioread32(wb + 0x0cU);
+
+		seq_puts(m, "wfo_present=1\n");
+		seq_printf(m, "wfo_ver=%u\n", ioread32(wb + 0x04U));
+		seq_printf(m, "wfo_state_flags=0x%02x\n", sf);
+		seq_printf(m, "wfo_sram_ready=%u\n", !!(sf & BIT(0)));
+		seq_printf(m, "wfo_rro_active=%u\n", !!(sf & BIT(1)));
+		seq_printf(m, "wfo_tx_active=%u\n", !!(sf & BIT(2)));
+		seq_printf(m, "wfo_slow_active=%u\n", !!(sf & BIT(3)));
+		seq_printf(m, "wfo_txdone_active=%u\n", !!(sf & BIT(4)));
+		seq_printf(m, "wfo_stop_req=%u\n", !!(sf & BIT(5)));
+		seq_printf(m, "wfo_rx_buf_free=%u\n", ioread32(wb + 0x10U));
+		seq_printf(m, "wfo_rx_buf_total=%u\n", ioread32(wb + 0x14U));
+		seq_printf(m, "wfo_tx_buf_free=%u\n", ioread32(wb + 0x18U));
+		seq_printf(m, "wfo_tx_buf_total=%u\n", ioread32(wb + 0x1cU));
+		seq_printf(m, "wfo_pg_buf_free=%u\n", ioread32(wb + 0x20U));
+		seq_printf(m, "wfo_pg_buf_total=%u\n", ioread32(wb + 0x24U));
+		seq_printf(m, "wfo_rro_ind_cmds=%u\n", ioread32(wb + 0x28U));
+		seq_printf(m, "wfo_rro_msdus_fast=%u\n", ioread32(wb + 0x2cU));
+		seq_printf(m, "wfo_rro_msdus_slow=%u\n", ioread32(wb + 0x30U));
+		seq_printf(m, "wfo_rro_ack_sn=%u\n", ioread32(wb + 0x34U));
+		seq_printf(m, "wfo_tdma_tx_enq=%u\n", ioread32(wb + 0x38U));
+		seq_printf(m, "wfo_tdma_fast_free=%u\n", ioread32(wb + 0x3cU));
+		seq_printf(m, "wfo_tdma_ppe_miss=%u\n", ioread32(wb + 0x40U));
+		seq_printf(m, "wfo_tdma_rx_pkts=%u\n", ioread32(wb + 0x44U));
+		seq_printf(m, "wfo_tx_fast_pkts=%u\n", ioread32(wb + 0x48U));
+		seq_printf(m, "wfo_tx_slow_pkts=%u\n", ioread32(wb + 0x4cU));
+		seq_printf(m, "wfo_txfree_events=%u\n", ioread32(wb + 0x50U));
+		seq_printf(m, "wfo_txfree_tokens=%u\n", ioread32(wb + 0x54U));
+		seq_printf(m, "wfo_hadpt_tx_pkts=%u\n", ioread32(wb + 0x58U));
+		seq_printf(m, "wfo_hadpt_rx_pkts=%u\n", ioread32(wb + 0x5cU));
+		seq_printf(m, "wfo_pool_rx_fail=%u\n", ioread32(wb + 0x60U));
+		seq_printf(m, "wfo_pool_tx_fail=%u\n", ioread32(wb + 0x64U));
+		seq_printf(m, "wfo_pool_pg_fail=%u\n", ioread32(wb + 0x68U));
+		seq_printf(m, "wfo_mbox_cmds=%u\n", ioread32(wb + 0x6cU));
+	} else {
+		seq_puts(m, "wfo_present=0\n");
+	}
+	return 0;
+}
+
+static int npu_hw_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, npu_hw_proc_show, pde_data(inode));
+}
+
+static const struct proc_ops npu_hw_proc_ops = {
+	.proc_open    = npu_hw_proc_open,
+	.proc_read    = seq_read,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+
 static void npu_proc_init(struct airoha_npu *np)
 {
 	np->proc_dir = proc_mkdir("airoha_npu", NULL);
@@ -2274,6 +2438,7 @@ static void npu_proc_init(struct airoha_npu *np)
 		dev_warn(np->dev, "failed to create /proc/airoha_npu\n");
 		return;
 	}
+	proc_create_data("hw", 0444, np->proc_dir, &npu_hw_proc_ops, np);
 	proc_create_data("sched", 0644, np->proc_dir, &npu_sched_proc_ops, np);
 	proc_create_data("tcn", 0644, np->proc_dir, &npu_tcn_proc_ops, np);
 	proc_create_data("tcn_infer", 0644, np->proc_dir,
@@ -2337,6 +2502,14 @@ static int npu_probe(struct platform_device *pdev)
 	ret = npu_map_pages(np, pdev);
 	if (ret)
 		goto err_slots;
+
+	/*
+	 * Always ungate chip-SCU NPU clocks and cluster SRAM banks before
+	 * touching any NPU mailbox or shared SRAM MMIO (required on re-bind
+	 * after npu_remove() gated them).
+	 */
+	np->clocks_gated = true;
+	npu_clock_gate(np, false);
 
 	/* Mute the RV32 direct UART (CR_NPU_MIB21) before booting the firmware. */
 	iowrite32(1, np->mbox + AIROHA_NPU_MIB_REG(AIROHA_NPU_MIB_UART_MUTE));

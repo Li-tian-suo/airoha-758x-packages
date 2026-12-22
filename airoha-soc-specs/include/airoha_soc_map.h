@@ -21,20 +21,27 @@
 #define AIROHA_NPU_SHARED_SRAM_SIZE     0x00010000UL
 #define AIROHA_NPU_SHARED_SRAM_SIZE_7581 0x00008000UL
 /* NPU RV32 bus aliases (bit 29 set for SRAM, 0x40000000 for uncached DRAM) */
+#define AIROHA_NPU_L2C_SRAM_BASE        0x1e880000UL /* 256 KiB L2C-as-SRAM (ARM view, AN7581) */
+#define AIROHA_NPU_L2C_SRAM_SIZE        0x00040000UL
 #define AIROHA_NPU_RV32_SRAM_BASE       0x3e800000UL
+#define AIROHA_NPU_RV32_L2C_SRAM_BASE   0x3e880000UL
 #define AIROHA_NPU_RV32_SHARED_BASE     0x3e900000UL
 #define AIROHA_NPU_RV32_DRAM_UNCACHED   0x40000000UL
+#define AIROHA_NPU_RV32_DRAM_CACHED     0x80000000UL
 
-#define AIROHA_NPU_HW_MUTEX_BASE        0x1ec03000UL /* 32 HW mutexes (2-bit hart quirk) */
+#define AIROHA_NPU_BUS_RST_REG          0x1ec00f00UL /* NPU internal bus soft release */
+#define AIROHA_NPU_HW_MUTEX_BASE        0x1ec03000UL /* 32 HW mutexes (status +0x000, lock +0x180, unlock +0x200) */
 #define AIROHA_NPU_DBG_BASE             0x1ec05000UL /* NPUv2 PC/SP/LR debug window */
 #define AIROHA_NPU_CLUSTER_BASE         0x1ec06000UL /* NPUv2 multi-hart boot controller */
 #define AIROHA_NPU_MBOX_BASE            0x1ec0c000UL /* MBQ0..8 + MIB0..31 */
 #define AIROHA_NPU_HOSTADPT_BASE        0x1ec0d000UL /* Host Adapter DMA rings */
 #define AIROHA_NPU_RBUS_BASE            0x1ec0e000UL
+#define AIROHA_NPU_L2C_CTRL_REG         0x1ec0f200UL /* Write 1 to map 256 KiB L2C as SRAM at 0x3e880000 */
 #define AIROHA_NPU_UART_BASE            0x1ec10000UL
 #define AIROHA_NPU_TIMER0_BASE          0x1ec10100UL /* Per-hart timers & WDT */
 #define AIROHA_NPU_TIMER1_BASE          0x1ec10200UL
 #define AIROHA_NPU_SCU_BASE             0x1ec11000UL /* Per-hart clock & SRAM power gating */
+#define AIROHA_NPU_SUBSYS_RST_REG       0x1ec11834UL /* NPU sub-block reset pulse register */
 #define AIROHA_NPU_BRIDGE_BASE          0x1ec12000UL /* Zero-copy NPU Bridge (8ch AN7581 / 4ch AN7583 / 2ch AN7552) */
 
 /* Bus, Flash, SerDes, SCU */
@@ -45,6 +52,7 @@
 #define AIROHA_SNFI_SPI_ECC_BASE        0x1fa12000UL
 #define AIROHA_CHIP_SCU_BASE            0x1fa20000UL
 #define AIROHA_CHIP_SCU_PON_I2C_MODE    0x015cUL     /* Bit 21: PON pad mux (pins 17..20) */
+#define AIROHA_CHIP_SCU_NPU_PLL_REG     0x01fcUL     /* NPU PLL clock selector and divider */
 #define AIROHA_RBUS_SRAM_BASE           0x1fa40000UL
 #define AIROHA_SLM_BASE                 0x1fa60000UL /* Share Link Manager */
 #define AIROHA_ETH_USXGMII_PCS_BASE     0x1fa70000UL
@@ -62,18 +70,39 @@
 #define AIROHA_SCU_RST_CTRL0_REG        0x0830UL
 #define AIROHA_SCU_RST_CTRL1_REG        0x0834UL     /* FE / PON soft reset bits */
 
-/* Frame Engine (FE / PSE), IFC, Dual-PPE, Dual-QDMA, GSW */
+/* General DMA (GDMA) memory copy engine (16B stride per channel, +0x204 done W1C) */
+#define AIROHA_GDMA_BASE                0x1fb30000UL
+#define AIROHA_GDMA_DONE_STS_REG        0x1fb30204UL
+
+/* Frame Engine (FE / PSE), IFC, TDMA, Dual-PPE, Dual-QDMA, GSW */
 #define AIROHA_FE_BASE                  0x1fb50000UL
 #define AIROHA_FE_IFC_BASE              0x1fb50200UL /* 64-TCAM + Dual-LUT Classifier */
 #define AIROHA_FE_VIP_BASE              0x1fb50300UL /* 32-slot VIP packet bypass */
 #define AIROHA_FE_GDM1_BASE             0x1fb50500UL /* Internal MT7530 switch MAC */
+#define AIROHA_FE_TDMA_TX_BASE          0x1fb50800UL /* FE TDMA TX rings (WFO RX -> PPE) */
+#define AIROHA_FE_TDMA_RX_BASE          0x1fb50900UL /* FE TDMA RX rings (PPE -> WFO TX) */
+#define AIROHA_FE_TDMA_GLB_CFG          0x1fb50a04UL
+#define AIROHA_FE_TDMA_INT_STS          0x1fb50a20UL
+#define AIROHA_FE_TDMA_INT_MASK         0x1fb50a28UL
+#define AIROHA_FE_TDMA_DELAY_INT        0x1fb50a2cUL
 #define AIROHA_FE_PPE1_BASE             0x1fb50c00UL /* Primary PPE1 */
+#define AIROHA_FE_PPE1_SRAM_CTRL        0x1fb50f1cUL /* PPE1 indirect SRAM FOE commit */
+#define AIROHA_FE_PPE1_SRAM_DATA        0x1fb50f20UL /* PPE1 80B (20x32b) indirect FOE entry */
+#define AIROHA_FE_TDMA_TXDONE_INFO      0x1fb50fdcUL /* PPE-miss FOE[15:0] | CRSN[20:16] */
+#define AIROHA_FE_TDMA_TXDONE_FIFO      0x1fb50fe0UL /* bit31=empty, bit16=fast_free, [15:0]=buf_id, W bit30=pop */
+#define AIROHA_FE_TDMA_TXDONE_CNT       0x1fb50fe4UL /* [15:0] hardware completion count */
+#define AIROHA_FE_TDMA_TXDONE_CFG       0x1fb50fe8UL /* TX-Done FIFO watermark/config */
 #define AIROHA_FE_GDM2_BASE             0x1fb51500UL /* xPON WAN MAC port */
 #define AIROHA_FE_PPE2_BASE             0x1fb51c00UL /* Secondary PPE2 (AN7581 dual-PPE) */
+#define AIROHA_FE_PPE2_SRAM_CTRL        0x1fb51f1cUL /* PPE2 indirect SRAM FOE commit */
+#define AIROHA_FE_PPE2_SRAM_DATA        0x1fb51f20UL /* PPE2 80B (20x32b) indirect FOE entry */
 #define AIROHA_FE_AC_MIB_BASE           0x1fb52000UL /* Per-group 64-bit flow accounting */
+#define AIROHA_FE_CDM4_TXDONE_ROUTE     0x1fb521f0UL /* CDM4 -> TDMA TX-Done routing */
+#define AIROHA_FE_CDM4_TXDONE_EN        0x1fb52230UL /* CDM4 -> TDMA TX-Done FIFO enable */
 #define AIROHA_FE_GDM4_BASE             0x1fb52500UL /* 2nd external 10G/2.5G MAC (AN7581) */
 
 #define AIROHA_QDMA0_LAN_BASE           0x1fb54000UL /* LAN QDMA (0x2000 window) */
+#define AIROHA_QDMA0_WDMA_RX_EN         0x1fb54710UL /* Bit 31 enables PPE WDMA -> TDMA RX */
 #define AIROHA_QDMA0_TXQ_DEPTH_BASE     0x1fb55100UL /* Live QDMA0 queue depth registers (+0x1100/04) */
 #define AIROHA_QDMA1_WAN_BASE           0x1fb56000UL /* WAN/PON QDMA on AN7581/AN7583 */
 #define AIROHA_QDMA1_TXQ_DEPTH_BASE     0x1fb57100UL /* Live QDMA1 queue depth registers (+0x1100/04) */

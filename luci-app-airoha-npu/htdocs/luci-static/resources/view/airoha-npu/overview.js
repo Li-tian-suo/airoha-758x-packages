@@ -68,8 +68,8 @@ var callTcnReset = rpc.declare({
 var ROLE_LABELS = [
 	_('Off'),
 	_('Supervisor'),
-	_('Wi-Fi RX / WED'),
-	_('Wi-Fi TX + CoDel'),
+	_('Wi-Fi RX / WFO'),
+	_('Wi-Fi TX / WFO'),
 	_('xPON DBA'),
 	_('Tunnel Encap'),
 	_('IPTV M2U'),
@@ -80,6 +80,17 @@ var ROLE_LABELS = [
 	_('Tunnel Decap')
 ];
 
+var MT7996_HART_ROLES = {
+	0: _('Supervisor & TDMA Done'),
+	1: _('RRO Refill (5 Rings)'),
+	2: _('WFO TX / TDMA RX'),
+	3: _('HostADPT Slow-Path'),
+	4: _('TXFREE v3 Reclaim'),
+	5: _('RRO Part 2 → TDMA TX'),
+	6: _('RRO Part 1 (ind_cmd)'),
+	7: _('Tunnel / SQM')
+};
+
 var OFFLOAD_FEATURES = [
 	{ id: 'dpi', role: 9, defaultHart: 1, label: _('DPI & Audit'), desc: _('L7 SNI, HTTP, P2P classification and audit aggregation') },
 	{ id: 'tunnel_decap', role: 11, defaultHart: 2, label: _('Tunnel Decap'), desc: _('VXLAN, SRv6, and MAP-T decapsulation') },
@@ -88,10 +99,48 @@ var OFFLOAD_FEATURES = [
 	{ id: 'tunnel_encap', role: 5, defaultHart: 5, label: _('Tunnel Encap'), desc: _('VXLAN, SRv6, and MAP-T encapsulation') },
 	{ id: 'm2u', role: 6, defaultHart: 6, label: _('IPTV M2U'), desc: _('Multicast-to-unicast replication offload') },
 	{ id: 'sqm_ul', role: 7, defaultHart: 7, label: _('SQM Uplink'), desc: _('WAN FQ-CoDel active queue shaping offload') },
-	{ id: 'wfo', role: 2, defaultHart: 2, label: _('Wi-Fi WFO'), desc: _('Wi-Fi hardware offload RX / WED path'), needsWifi: true }
+	{ id: 'wfo', role: 2, defaultHart: 2, label: _('Wi-Fi WFO'), desc: _('Wi-Fi 7 hardware offload (HW-RRO v3.0 / FE TDMA)'), needsWifi: true }
 ];
 
 var READY_MAGIC = 0x4F4E5055;
+
+function isMt7996Wfo(hw, wp) {
+	if (hw && typeof hw === 'object') {
+		if (Number(hw.cap_mt7996_wfo) === 1 || Number(hw.wfo_present) === 1)
+			return true;
+		if (String(hw.wifi_profile_name || '') === 'mt7996')
+			return true;
+	}
+	return wp === 1 && hw && Number(hw.wfo_compat_ver) > 0;
+}
+
+function isWfoPipelineActive(hw) {
+	return !!(hw && typeof hw === 'object' &&
+		(Number(hw.wfo_rro_active) === 1 || Number(hw.wfo_tx_active) === 1 ||
+		 Number(hw.wfo_slow_active) === 1));
+}
+
+function fmtWfoVer(ver) {
+	if (!isNum(ver) || ver <= 0)
+		return '';
+	return '0.' + String(Math.round(ver));
+}
+
+function formatProfileBadge(hw, wp) {
+	if (isMt7996Wfo(hw, wp)) {
+		var v = hw && isNum(hw.wfo_compat_ver) && hw.wfo_compat_ver > 0
+			? (' ' + fmtWfoVer(hw.wfo_compat_ver))
+			: '';
+		return { text: 'MT7996 BE19000' + v, tone: 'accent' };
+	}
+	if (hw && String(hw.wifi_profile_name || '') === 'mt7992')
+		return { text: 'MT7992 WFO', tone: 'accent' };
+	if (wp === 2)
+		return { text: 'MT7992 WFO', tone: 'accent' };
+	if (wp === 1)
+		return { text: 'Eagle WFO', tone: 'accent' };
+	return { text: 'NOWIFI', tone: '' };
+}
 
 function isNum(v) {
 	return typeof v === 'number' && isFinite(v);
@@ -274,6 +323,7 @@ return view.extend({
 		var lastMagic = null;
 		var lastAppStats = [];
 		var lastDpiOffload = null;
+		var lastHw = null;
 		var lastSched = null;
 		var lastTcn = null;
 		var selftestBusy = false;
@@ -286,12 +336,29 @@ return view.extend({
 		var msgSlot = E('div', {});
 		var topoSlot = E('div', {});
 		var kpiSlot = E('div', {});
+		var wfoSlot = E('div', {});
 		var featSlot = E('div', {});
 		var grid = E('div', { 'class': 'ah-grid ah-grid-4' });
 		var schedSlot = E('div', {});
 		var tcnSlot = E('div', {});
 		var appStatsSlot = E('div', {});
 		var diagSlot = E('div', {});
+
+		function getPowerOffSafeMask() {
+			if (lastHw && lastHw.power_off_safe_mask != null)
+				return parseMaskInt(lastHw.power_off_safe_mask);
+			return 0x02; /* Hart 0 = supervisor; AN758x Harts 2..7 cannot re-wake via BOOT_TRIGGER=2 */
+		}
+
+		function isPowerOffSafe(hart) {
+			if (hart === 0)
+				return false;
+			return (getPowerOffSafeMask() & (1 << hart)) !== 0;
+		}
+
+		function isHartWfoLocked(hart) {
+			return isMt7996Wfo(lastHw, wifiProfile) && hart >= 1 && hart <= 6;
+		}
 
 		function showGlobalMsg(text, tone) {
 			dom.content(msgSlot, text ? ahui.notice(text, tone) : '');
@@ -317,12 +384,16 @@ return view.extend({
 		}
 
 		function setBusy(st, busy) {
+			var rec = st.lastRec;
+			var wfoLocked = isHartWfoLocked(st.hart) && isWfoPipelineActive(lastHw);
+			var pwrBlocked = !rec || typeof rec.clock_on !== 'boolean' ||
+				(rec.clock_on === true && !isPowerOffSafe(st.hart));
 			st.busy = busy;
-			st.applyBtn.disabled = busy;
-			st.resetBtn.disabled = busy;
-			st.testBtn.disabled = busy;
-			st.select.disabled = busy;
-			st.powerBtn.disabled = busy || !st.lastRec || typeof st.lastRec.clock_on !== 'boolean';
+			st.applyBtn.disabled = busy || wfoLocked;
+			st.resetBtn.disabled = busy || st.hart === 0;
+			st.testBtn.disabled = busy || st.hart === 0;
+			st.select.disabled = busy || wfoLocked;
+			st.powerBtn.disabled = busy || pwrBlocked;
 		}
 
 		function setCardMsg(st, text, tone) {
@@ -340,13 +411,21 @@ return view.extend({
 			icon: 'power',
 			onClick: function () {
 				var targets = [];
+				var skippedGuarded = 0;
 				Object.keys(cards).forEach(function (id) {
 					var st = cards[id];
-					if (st.lastRec && st.lastRec.role === 0 && st.lastRec.clock_on === true)
-						targets.push(st);
+					if (st.lastRec && st.lastRec.role === 0 && st.lastRec.clock_on === true) {
+						if (isPowerOffSafe(st.hart))
+							targets.push(st);
+						else
+							skippedGuarded++;
+					}
 				});
 				if (!targets.length) {
-					showGlobalMsg(_('No idle hart has its clock powered on.'), '');
+					if (skippedGuarded > 0)
+						showGlobalMsg(_('Idle Harts 2..7 stay clocked in role Off on AN758x stepping so they remain recoverable and usable by the work-stealing pool.'), '');
+					else
+						showGlobalMsg(_('No idle hart has its clock powered on.'), '');
 					return;
 				}
 				confirmModal(
@@ -384,13 +463,20 @@ return view.extend({
 			var fwText = isNum(lastMagic)
 				? ('FW 0x' + lastMagic.toString(16).toUpperCase())
 				: _('FW Offline');
+			var prof = formatProfileBadge(lastHw, wifiProfile);
 			var badges = [
 				ahui.pill(fwText, magicOk ? 'accent' : (isNum(lastMagic) ? 'warn' : '')),
 				ahui.pill(
 					_('Active Harts') + ' ' + onlineCount + ' / ' + totalCount,
 					onlineCount > 0 ? 'ok' : (totalCount > 0 ? 'warn' : '')
-				)
+				),
+				ahui.pill(prof.text, prof.tone)
 			];
+			if (lastHw && isNum(lastHw.cpu_mhz) && lastHw.cpu_mhz > 0)
+				badges.push(ahui.pill(String(Math.round(lastHw.cpu_mhz)) + ' MHz', 'ok'));
+			if (lastHw && Number(lastHw.cap_dual_abi) === 1)
+				badges.push(ahui.pill(_('Dual-ABI'), 'accent'));
+
 			var chipLabel = formatChipName(lastCaps);
 			var sub = chipLabel
 				? (chipLabel + (lastCaps.revision != null ? ' rev ' + lastCaps.revision : '') + ' OpenNPU RV32 Coprocessor Cluster')
@@ -430,38 +516,250 @@ return view.extend({
 			var magicOk = isNum(lastMagic) && lastMagic === READY_MAGIC;
 			var timeoutText = totalTimeouts != null ? ahui.fmtNum(totalTimeouts) : '-';
 			var qdmaTone = !magicOk ? '' : (totalTimeouts > 0 ? 'warn' : 'ok');
-			dom.content(topoSlot, ahui.card(_('OpenNPU Datapath Pipeline'), [
-				ahui.topologyFlow([
-					{
-						title: _('GDM / xPON'),
-						value: _('MAC Ingress'),
-						sub: _('Optical and Ethernet frames'),
-						tone: 'ok',
-						active: true
-					},
-					{
-						title: _('FE / PPE2'),
-						value: ppePresent ? _('16K SRAM') : _('SW Path'),
-						sub: _('Hardware flow classification'),
-						tone: ppePresent ? 'ok' : 'warn',
-						active: ppePresent
-					},
-					{
-						title: _('OpenNPU Cluster'),
-						value: onlineCount + ' / ' + totalSlots + ' ' + _('Harts'),
-						sub: magicOk ? _('FW 0x4F4E5055 ready') : _('Awaiting firmware ready'),
-						tone: onlineCount > 0 ? 'accent' : 'warn',
-						active: onlineCount > 0
-					},
-					{
-						title: _('QDMA / Host'),
-						value: _('Load %s').format(avgUtilText),
-						sub: _('Timeouts %s · 256×256 ring').format(timeoutText),
-						tone: qdmaTone,
-						active: magicOk
-					}
+			var mt7996 = isMt7996Wfo(lastHw, wifiProfile);
+			var mhzSuffix = (lastHw && isNum(lastHw.cpu_mhz) && lastHw.cpu_mhz > 0)
+				? (' · ' + Math.round(lastHw.cpu_mhz) + ' MHz') : '';
+			var sramTotal = (lastHw && isNum(lastHw.sram_total_kb) && lastHw.sram_total_kb > 0)
+				? Math.round(lastHw.sram_total_kb) : null;
+
+			var flowNodes = mt7996 ? [
+				{
+					title: _('PCIe WFDMA (MT7996)'),
+					value: isWfoPipelineActive(lastHw) ? _('HW-RRO v3.0') : _('Standby'),
+					sub: _('Dual-HIF Wi-Fi 7 BE19000'),
+					tone: isWfoPipelineActive(lastHw) ? 'ok' : '',
+					active: isWfoPipelineActive(lastHw)
+				},
+				{
+					title: _('OpenNPU WFO'),
+					value: onlineCount + ' / ' + totalSlots + ' ' + _('Harts'),
+					sub: _('FE TDMA + HostADPT') + mhzSuffix,
+					tone: onlineCount > 0 ? 'accent' : 'warn',
+					active: onlineCount > 0
+				},
+				{
+					title: _('FE / PPE1+2'),
+					value: ppePresent ? _('16K SRAM') : _('SW Path'),
+					sub: _('32K FOE hardware offload'),
+					tone: ppePresent ? 'ok' : 'warn',
+					active: ppePresent
+				},
+				{
+					title: _('GDM / xPON'),
+					value: _('Load %s').format(avgUtilText),
+					sub: _('Timeouts %s · Dual-ABI').format(timeoutText),
+					tone: qdmaTone,
+					active: magicOk
+				}
+			] : [
+				{
+					title: _('GDM / xPON'),
+					value: _('MAC Ingress'),
+					sub: _('Optical and Ethernet frames'),
+					tone: 'ok',
+					active: true
+				},
+				{
+					title: _('FE / PPE2'),
+					value: ppePresent ? _('16K SRAM') : _('SW Path'),
+					sub: _('Hardware flow classification'),
+					tone: ppePresent ? 'ok' : 'warn',
+					active: ppePresent
+				},
+				{
+					title: _('OpenNPU Cluster'),
+					value: onlineCount + ' / ' + totalSlots + ' ' + _('Harts'),
+					sub: (magicOk ? _('FW 0x4F4E5055 ready') : _('Awaiting firmware ready')) + mhzSuffix,
+					tone: onlineCount > 0 ? 'accent' : 'warn',
+					active: onlineCount > 0
+				},
+				{
+					title: _('QDMA / Host'),
+					value: _('Load %s').format(avgUtilText),
+					sub: sramTotal != null
+						? _('%d KiB SRAM · Timeouts %s').format(sramTotal, timeoutText)
+						: _('Timeouts %s · 256×256 ring').format(timeoutText),
+					tone: qdmaTone,
+					active: magicOk
+				}
+			];
+
+			var cardBody = [ahui.topologyFlow(flowNodes)];
+
+			if (lastHw && Number(lastHw.online) === 1) {
+				var mainKb = isNum(lastHw.main_sram_kb) ? Math.round(lastHw.main_sram_kb) : 480;
+				var l2cKb = isNum(lastHw.l2c_sram_kb) ? Math.round(lastHw.l2c_sram_kb) : 0;
+				var dsramKb = isNum(lastHw.dsram_kb) ? Math.round(lastHw.dsram_kb) : 32;
+				var totKb = Math.max(mainKb + l2cKb + dsramKb, isNum(lastHw.sram_total_kb) ? Math.round(lastHw.sram_total_kb) : 0);
+
+				var sramSegs = [
+					{ label: _('Main SRAM'), value: mainKb, text: mainKb + ' KiB', tone: 'accent' }
+				];
+				if (l2cKb > 0)
+					sramSegs.push({ label: _('L2C-SRAM (0x3e880000)'), value: l2cKb, text: l2cKb + ' KiB', tone: 'ok' });
+				sramSegs.push({ label: _('Local DSRAM'), value: dsramKb, text: dsramKb + ' KiB', tone: 'warn', opacity: 0.85 });
+
+				var capPills = [];
+				if (Number(lastHw.cap_l2c_sram) === 1)
+					capPills.push(ahui.pill(_('L2C-SRAM 256 KiB'), 'ok'));
+				if (Number(lastHw.cap_gdma) === 1)
+					capPills.push(ahui.pill(_('HW GDMA'), 'ok'));
+				if (Number(lastHw.cap_hw_mutex_v2) === 1)
+					capPills.push(ahui.pill(_('HW Mutex v2'), 'ok'));
+				if (Number(lastHw.cap_dual_abi) === 1)
+					capPills.push(ahui.pill(_('Dual-ABI (mt76 + OpenNPU)'), 'accent'));
+				if (Number(lastHw.cap_ppe_compat) === 1)
+					capPills.push(ahui.pill(_('PPE1/2 Compat'), 'accent'));
+				if (Number(lastHw.cap_sched_pool) === 1)
+					capPills.push(ahui.pill(_('SPSC Pool'), 'ok'));
+				if (Number(lastHw.cap_tcn_q16) === 1)
+					capPills.push(ahui.pill(_('Q16 1D-TCN'), 'ok'));
+				if (Number(lastHw.cap_mt7996_wfo) === 1)
+					capPills.push(ahui.pill(_('MT7996 WFO %s').format(fmtWfoVer(lastHw.wfo_compat_ver) || 'v3'), 'accent'));
+
+				var stdMbox = isNum(lastHw.std_mbox_rx_cnt) ? Math.round(lastHw.std_mbox_rx_cnt) : 0;
+				var ppeCmds = isNum(lastHw.ppe_compat_cmds) ? Math.round(lastHw.ppe_compat_cmds) : 0;
+
+				cardBody.push(E('div', {
+					'class': 'ah-stack',
+					style: 'gap:10px;padding:10px 12px;border-radius:8px;background:var(--ah-elevated)'
+				}, [
+					E('div', { 'class': 'ah-between', style: 'flex-wrap:wrap;gap:8px' }, [
+						E('span', { style: 'font-size:12px;font-weight:600;color:var(--ah-text)' },
+							_('On-Chip Zero-Wait SRAM (%d KiB)').format(totKb)),
+						E('span', { 'class': 'ah-mono', style: 'font-size:11.5px;color:var(--ah-text-3)' },
+							_('Mainline Mbox RX %s · PPE Compat %s').format(fmtCount(stdMbox), fmtCount(ppeCmds)))
+					]),
+					ahui.stackedBar(sramSegs, totKb, { legend: true }),
+					capPills.length ? E('div', { 'class': 'ah-row', style: 'gap:6px;flex-wrap:wrap' }, capPills) : ''
+				]));
+			}
+
+			dom.content(topoSlot, ahui.card(_('OpenNPU Datapath Pipeline'), cardBody, { compact: true, icon: 'layers' }));
+		}
+
+		function renderWfoPanel(hw) {
+			if (!isMt7996Wfo(hw, wifiProfile)) {
+				dom.content(wfoSlot, '');
+				return;
+			}
+			var hasTelem = hw && Number(hw.wfo_present) === 1;
+			var verText = fmtWfoVer(hw && (hw.wfo_ver || hw.wfo_compat_ver)) || '0.1111';
+			var active = isWfoPipelineActive(hw);
+
+			var statusPills = [
+				ahui.pill('WFO ' + verText, 'accent'),
+				ahui.pill(active ? _('Pipeline Active') : _('Standby (Awaiting mt7996e)'), active ? 'ok' : ''),
+				ahui.pill(Number(hw && hw.wfo_rro_active) === 1 ? _('HW-RRO v3.0 ON') : _('HW-RRO v3.0 Idle'),
+					Number(hw && hw.wfo_rro_active) === 1 ? 'ok' : ''),
+				ahui.pill(Number(hw && hw.wfo_tx_active) === 1 ? _('FE TDMA TX/RX ON') : _('FE TDMA Idle'),
+					Number(hw && hw.wfo_tx_active) === 1 ? 'ok' : ''),
+				ahui.pill(Number(hw && hw.wfo_slow_active) === 1 ? _('HostADPT ON') : _('HostADPT Idle'),
+					Number(hw && hw.wfo_slow_active) === 1 ? 'ok' : '')
+			];
+			if (Number(hw && hw.wfo_stop_req) === 1)
+				statusPills.push(ahui.pill(_('Stop Requested'), 'warn'));
+
+			var body = [
+				E('div', {
+					'class': 'ah-between',
+					style: 'flex-wrap:wrap;gap:8px;padding:10px 12px;border-radius:8px;background:var(--ah-elevated)'
+				}, [
+					E('div', { 'class': 'ah-row', style: 'gap:6px;flex-wrap:wrap' }, statusPills),
+					E('span', { 'class': 'ah-mono', style: 'font-size:11.5px;color:var(--ah-text-2)' },
+						_('mt76 Mailbox Cmds: %s').format(fmtCount(hw && hw.wfo_mbox_cmds)))
 				])
-			], { compact: true, icon: 'layers' }));
+			];
+
+			if (hasTelem) {
+				var rxTot = Math.max(1, Number(hw.wfo_rx_buf_total) || 16384);
+				var rxFree = Math.min(rxTot, Math.max(0, Number(hw.wfo_rx_buf_free) || 0));
+				var rxUsed = rxTot - rxFree;
+
+				var txTot = Math.max(1, Number(hw.wfo_tx_buf_total) || 16384);
+				var txFree = Math.min(txTot, Math.max(0, Number(hw.wfo_tx_buf_free) || 0));
+				var txUsed = txTot - txFree;
+
+				var pgTot = Math.max(1, Number(hw.wfo_pg_buf_total) || 8192);
+				var pgFree = Math.min(pgTot, Math.max(0, Number(hw.wfo_pg_buf_free) || 0));
+				var pgUsed = pgTot - pgFree;
+
+				var rxTone = (rxUsed / rxTot) > 0.85 ? 'err' : ((rxUsed / rxTot) > 0.65 ? 'warn' : 'ok');
+				var txTone = (txUsed / txTot) > 0.85 ? 'err' : ((txUsed / txTot) > 0.65 ? 'warn' : 'accent');
+				var pgTone = (pgUsed / pgTot) > 0.85 ? 'err' : ((pgUsed / pgTot) > 0.65 ? 'warn' : 'ok');
+
+				body.push(E('div', { 'class': 'ah-grid ah-grid-3', style: 'gap:12px' }, [
+					ahui.capacityBar(rxUsed, rxTot, {
+						label: _('RX BufID Pool (16K)'),
+						rightText: _('%s / %s used · %s free').format(fmtCount(rxUsed), fmtCount(rxTot), fmtCount(rxFree)),
+						tone: rxTone
+					}),
+					ahui.capacityBar(txUsed, txTot, {
+						label: _('TX HW Token Pool'),
+						rightText: _('%s / %s used · %s free').format(fmtCount(txUsed), fmtCount(txTot), fmtCount(txFree)),
+						tone: txTone
+					}),
+					ahui.capacityBar(pgUsed, pgTot, {
+						label: _('MSDU_PG Pool (8K)'),
+						rightText: _('%s / %s used · %s free').format(fmtCount(pgUsed), fmtCount(pgTot), fmtCount(pgFree)),
+						tone: pgTone
+					})
+				]));
+
+				var rroFast = Number(hw.wfo_rro_msdus_fast) || 0;
+				var rroSlow = Number(hw.wfo_rro_msdus_slow) || 0;
+				var txFast = Number(hw.wfo_tx_fast_pkts) || 0;
+				var txSlow = Number(hw.wfo_tx_slow_pkts) || 0;
+				var failSum = (Number(hw.wfo_pool_rx_fail) || 0) +
+					(Number(hw.wfo_pool_tx_fail) || 0) + (Number(hw.wfo_pool_pg_fail) || 0);
+
+				body.push(ahui.kpiGrid([
+					ahui.kpiCard({
+						label: _('RRO v3.0 RX MSDUs'),
+						value: fmtCount(rroFast + rroSlow),
+						icon: 'activity',
+						sub: _('Fast %s · Slow %s · IND %s · ACK_SN %s').format(
+							fmtCount(rroFast), fmtCount(rroSlow),
+							fmtCount(hw.wfo_rro_ind_cmds), fmtCount(hw.wfo_rro_ack_sn)
+						)
+					}),
+					ahui.kpiCard({
+						label: _('FE TDMA ↔ PPE1/2'),
+						value: fmtCount(hw.wfo_tdma_tx_enq),
+						icon: 'layers',
+						sub: _('PPE Hit %s · Miss %s · TDMA RX %s').format(
+							fmtCount(hw.wfo_tdma_fast_free),
+							fmtCount(hw.wfo_tdma_ppe_miss),
+							fmtCount(hw.wfo_tdma_rx_pkts)
+						)
+					}),
+					ahui.kpiCard({
+						label: _('Wi-Fi 7 TX Offload'),
+						value: fmtCount(txFast + txSlow),
+						icon: 'cpu',
+						sub: _('Fast %s · Slow %s · HostADPT TX %s').format(
+							fmtCount(txFast), fmtCount(txSlow), fmtCount(hw.wfo_hadpt_tx_pkts)
+						)
+					}),
+					ahui.kpiCard({
+						label: _('TXFREE v3 Reclaimed'),
+						value: fmtCount(hw.wfo_txfree_tokens),
+						icon: 'server',
+						sub: _('Events %s · Pool Drops %s · Slow RX %s').format(
+							fmtCount(hw.wfo_txfree_events), fmtCount(failSum), fmtCount(hw.wfo_hadpt_rx_pkts)
+						)
+					})
+				], 4));
+			} else {
+				body.push(E('div', { 'class': 'ah-empty' },
+					_('MT7996 WFO firmware active; waiting for live telemetry snapshot from /proc/airoha_npu/hw.')));
+			}
+
+			dom.content(wfoSlot, ahui.card(_('MT7996 (BE19000) Wi-Fi 7 WFO Offload Engine'), body, {
+				compact: true,
+				icon: 'wifi',
+				subtitle: _('Clean-room HW-RRO v3.0, FE TDMA zero-copy PPE fast-path, and HostADPT slow-path telemetry')
+			}));
 		}
 
 		function renderFeatureStrip(list) {
@@ -479,6 +777,7 @@ return view.extend({
 				var isOn = !!matched;
 				var wifiBlocked = !!f.needsWifi && (wifiProfile == null || wifiProfile === 0);
 				var targetHart = matched ? matched.hart : f.defaultHart;
+				var wfoLocked = isHartWfoLocked(targetHart) && isWfoPipelineActive(lastHw);
 
 				var sw = ahui.toggleSwitch(isOn, function (nextOn) {
 					var nextRole = nextOn ? f.role : 0;
@@ -493,7 +792,7 @@ return view.extend({
 						}
 						refresh();
 					});
-				}, { disabled: wifiBlocked || !list.length });
+				}, { disabled: wifiBlocked || wfoLocked || !list.length });
 
 				return E('div', { 'class': 'ah-card ah-card-compact', style: 'gap:8px;padding:12px 14px' }, [
 					E('div', { 'class': 'ah-between', style: 'gap:8px' }, [
@@ -501,7 +800,7 @@ return view.extend({
 						sw
 					]),
 					E('div', { style: 'font-size:11px;color:var(--ah-text-3);line-height:1.35' },
-						wifiBlocked ? _('Unavailable without Wi-Fi profile') : f.desc),
+						wfoLocked ? _('Reserved by active MT7996 WFO pipeline') : (wifiBlocked ? _('Unavailable without Wi-Fi profile') : f.desc)),
 					E('div', { 'class': 'ah-between', style: 'margin-top:auto' }, [
 						ahui.pill(isOn ? ('Hart ' + targetHart) : _('Off'), isOn ? 'accent' : ''),
 						E('span', { 'class': 'ah-mono', style: 'font-size:11px;color:var(--ah-text-3)' }, 'role ' + f.role)
@@ -610,10 +909,11 @@ return view.extend({
 			}
 			st.select.addEventListener('change', function () {
 				st.selectDirty = true;
+				if (st.applyBtn)
+					st.applyBtn.classList.add('ah-btn-primary');
 			});
 
 			st.applyBtn = ahui.button(_('Apply'), {
-				kind: 'primary',
 				small: true,
 				onClick: function () {
 					if (st.busy) return;
@@ -625,6 +925,8 @@ return view.extend({
 						setBusy(st, false);
 						if (r && r.ok) {
 							st.selectDirty = false;
+							if (st.applyBtn)
+								st.applyBtn.classList.remove('ah-btn-primary');
 							setCardMsg(st, _('Role applied'), 'ok');
 							refresh();
 						} else {
@@ -728,13 +1030,19 @@ return view.extend({
 		function updateCard(st, rec, meta) {
 			st.lastRec = rec;
 			var role = rec.role;
-			dom.content(st.rolePillSlot, ahui.pill(role != null ? roleLabel(role) : _('Unknown'), role > 0 ? 'accent' : ''));
+			var mt7996 = isMt7996Wfo(lastHw, wifiProfile);
+			var roleText = (mt7996 && MT7996_HART_ROLES[rec.hart])
+				? MT7996_HART_ROLES[rec.hart]
+				: (role != null ? roleLabel(role) : _('Unknown'));
+			dom.content(st.rolePillSlot, ahui.pill(roleText, (role > 0 || mt7996) ? 'accent' : ''));
 
 			var statePills = [];
 			if (typeof rec.online === 'boolean')
 				statePills.push(ahui.pill(rec.online ? _('Online') : _('Offline'), rec.online ? 'ok' : 'err'));
 			if (typeof rec.clock_on === 'boolean')
 				statePills.push(ahui.pill(rec.clock_on ? _('Clock On') : _('Clock Off'), rec.clock_on ? 'ok' : ''));
+			if (isHartWfoLocked(rec.hart) && isWfoPipelineActive(lastHw))
+				statePills.push(ahui.pill(_('WFO Locked'), 'accent'));
 			dom.content(st.stateRow, statePills);
 
 			var isActive = rec.online === true && rec.clock_on !== false;
@@ -792,16 +1100,39 @@ return view.extend({
 			if (!st.selectDirty && role != null)
 				st.select.value = String(role);
 
+			var wfoLocked = isHartWfoLocked(rec.hart) && isWfoPipelineActive(lastHw);
+			st.select.disabled = st.busy || wfoLocked;
+			st.applyBtn.disabled = st.busy || wfoLocked;
+			st.resetBtn.disabled = st.busy || rec.hart === 0;
+			st.testBtn.disabled = st.busy || rec.hart === 0;
+			if (wfoLocked) {
+				st.select.setAttribute('title', _('Role locked while MT7996 WFO pipeline is active'));
+			} else {
+				st.select.removeAttribute('title');
+			}
+
+			var powerBlocked = typeof rec.clock_on !== 'boolean' ||
+				(rec.clock_on === true && !isPowerOffSafe(rec.hart));
+			var powerLabel = !rec.clock_on
+				? _('On')
+				: (isPowerOffSafe(rec.hart) ? _('Off') : _('Guarded'));
 			dom.content(st.powerBtn, [
 				ahui.icon('power', 13),
-				document.createTextNode(rec.clock_on ? _('Off') : _('On'))
+				document.createTextNode(powerLabel)
 			]);
-			st.powerBtn.disabled = st.busy || typeof rec.clock_on !== 'boolean';
+			st.powerBtn.disabled = st.busy || powerBlocked;
+			if (rec.hart === 0) {
+				st.powerBtn.setAttribute('title', _('Supervisor Hart 0 cannot be powered off'));
+			} else if (rec.clock_on === true && !isPowerOffSafe(rec.hart)) {
+				st.powerBtn.setAttribute('title', _('AN758x stepping cannot re-wake Harts 2..7 after hard power-off; set role to Off instead'));
+			} else {
+				st.powerBtn.removeAttribute('title');
+			}
 		}
 
 		function ensureCards(list, hartMeta) {
 			var ids = list.map(function (h) { return String(h.hart); });
-			var key = ids.join(',') + '|' + String(wifiProfile);
+			var key = ids.join(',') + '|' + String(wifiProfile) + '|' + String(isMt7996Wfo(lastHw, wifiProfile));
 			if (key !== lastKey) {
 				lastKey = key;
 				cards = {};
@@ -1327,6 +1658,7 @@ return view.extend({
 				dom.content(alertSlot, ahui.notice(_('SoC control CLI (airoha-soc-ctl) is not installed. NPU telemetry and controls are unavailable.'), 'warn'));
 				dom.content(topoSlot, '');
 				dom.content(kpiSlot, '');
+				dom.content(wfoSlot, '');
 				dom.content(featSlot, '');
 				dom.content(grid, '');
 				dom.content(schedSlot, '');
@@ -1342,6 +1674,7 @@ return view.extend({
 			lastMagic = isNum(res.ready_magic) ? res.ready_magic : null;
 			lastAppStats = Array.isArray(res.app_stats) ? res.app_stats : [];
 			lastDpiOffload = (res.dpi_offload && typeof res.dpi_offload === 'object') ? res.dpi_offload : null;
+			lastHw = (res.hw && typeof res.hw === 'object') ? res.hw : null;
 			lastSched = (res.sched && typeof res.sched === 'object') ? res.sched : null;
 			lastTcn = (res.tcn && typeof res.tcn === 'object') ? res.tcn : null;
 			var magicOk = isNum(lastMagic) && lastMagic === READY_MAGIC;
@@ -1396,25 +1729,43 @@ return view.extend({
 			renderHeader(onlineCount, totalSlots);
 			renderTopology(onlineCount, totalSlots, avgUtilText, totalTimeouts);
 
+			var sramKb = (lastHw && isNum(lastHw.sram_total_kb) && lastHw.sram_total_kb > 0)
+				? Math.round(lastHw.sram_total_kb) : null;
+			var l2cKb = (lastHw && isNum(lastHw.l2c_sram_kb) && lastHw.l2c_sram_kb > 0)
+				? Math.round(lastHw.l2c_sram_kb) : 0;
+			var mhzVal = (lastHw && isNum(lastHw.cpu_mhz) && lastHw.cpu_mhz > 0)
+				? Math.round(lastHw.cpu_mhz) : null;
+			var dualAbi = lastHw && Number(lastHw.cap_dual_abi) === 1;
+			var fwSub = magicOk
+				? (dualAbi ? _('Magic 0x4F4E5055 · Dual-ABI') : _('Magic 0x4F4E5055 verified'))
+				: _('Awaiting ready magic');
+
 			dom.content(kpiSlot, ahui.kpiGrid([
 				ahui.kpiCard({
 					label: _('Online Harts'),
 					value: onlineCount,
 					unit: '/ ' + totalSlots,
 					icon: 'cpu',
-					sub: _('Active RV32 coprocessor cores')
+					sub: mhzVal != null
+						? _('%d MHz PLL · Active RV32 cores').format(mhzVal)
+						: _('Active RV32 coprocessor cores')
 				}),
 				ahui.kpiCard({
 					label: _('Clean-Room Firmware'),
 					value: fwBytes != null ? ahui.fmtBytes(fwBytes) : '-',
 					icon: 'layers',
-					sub: magicOk ? _('Magic 0x4F4E5055 verified') : _('Awaiting ready magic')
+					sub: fwSub
 				}),
 				ahui.kpiCard({
-					label: _('Mailbox Slot Pool'),
-					value: '256 × 256',
+					label: sramKb != null ? _('On-Chip SRAM') : _('Mailbox Slot Pool'),
+					value: sramKb != null ? (sramKb + ' KiB') : '256 × 256',
 					icon: 'server',
-					sub: _('Timeouts') + ': ' + (totalTimeouts != null ? ahui.fmtNum(totalTimeouts) : '-')
+					sub: sramKb != null
+						? _('%s · 256×256 Mbox (TO %s)').format(
+							l2cKb > 0 ? _('L2C %dK').format(l2cKb) : _('Main+DSRAM'),
+							totalTimeouts != null ? ahui.fmtNum(totalTimeouts) : '-'
+						)
+						: (_('Timeouts') + ': ' + (totalTimeouts != null ? ahui.fmtNum(totalTimeouts) : '-'))
 				}),
 				ahui.kpiCard({
 					label: _('Cluster Load'),
@@ -1424,6 +1775,7 @@ return view.extend({
 				})
 			], 4));
 
+			renderWfoPanel(lastHw);
 			renderFeatureStrip(list);
 			renderScheduler(lastSched, list);
 			renderTcnEngine(lastTcn);
@@ -1454,13 +1806,34 @@ return view.extend({
 			}
 		}
 
+		var NPU_CACHE_KEY = 'ah_npu_ov_v1';
+		var refreshInFlight = null;
+
 		function refresh() {
-			return callSafe(callOverview).then(apply);
+			if (refreshInFlight)
+				return refreshInFlight;
+			refreshInFlight = callSafe(callOverview).then(function (res) {
+				if (res && !res.__rpcError)
+					ahui.cacheSet(NPU_CACHE_KEY, res);
+				apply(res);
+			}).finally(function () {
+				refreshInFlight = null;
+			});
+			return refreshInFlight;
 		}
 
 		renderHeader(0, 8);
+		var cachedNpu = ahui.cacheGet(NPU_CACHE_KEY, 300000);
+		if (cachedNpu) {
+			try { apply(cachedNpu); } catch (e) {}
+		}
 		refresh();
-		poll.add(refresh, 3);
+		poll.add(function () {
+			if (typeof document !== 'undefined' && document.hidden)
+				return;
+			return refresh();
+		}, 3);
+		ahui.onVisible(function () { refresh(); });
 
 		return ahui.page([
 			headerSlot,
@@ -1468,6 +1841,7 @@ return view.extend({
 			msgSlot,
 			topoSlot,
 			kpiSlot,
+			wfoSlot,
 			featSlot,
 			grid,
 			schedSlot,
