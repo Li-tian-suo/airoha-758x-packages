@@ -1,0 +1,15 @@
+--- a/ponwrt_flow_gate.uc
++++ b/ponwrt_flow_gate.uc
+@@ -156,8 +156,10 @@
+ 	if (!eq_keys(expr,['match']) || !eq_keys(expr.match,['left','op','right']) ||
+ 	    expr.match.op!='!=' || !eq_keys(expr.match.left,['ct'])) return false;
+ 	let ct=expr.match.left.ct;
+-	if(!eq_keys(ct,['key','family','dir']) || ct.key!='saddr' ||
+-	   ct.family!=(family==4?'ip':'ip6') || ct.dir!=dir) return false;
++	let fam = family==4?'ip':'ip6';
++	let traditional = eq_keys(ct,['key','family','dir']) && ct.key=='saddr' && ct.family==fam;
++	let nft117 = eq_keys(ct,['key','dir']) && ct.key==fam+' saddr';
++	if ((!traditional && !nft117) || ct.dir!=dir) return false;
+ 	let raw=expr.match.right, set;
+ 	if(type(raw)=='string') set=[raw];
+ 	else if(eq_keys(raw,['set']) && type(raw.set)=='array') set=raw.set;

@@ -1,0 +1,20 @@
+--- a/native_transaction.uc
++++ b/native_transaction.uc
+@@ -119,7 +119,7 @@
+ 		if(r.comment==s.tag4)n4++;
+ 		else if(r.comment==s.tag6)n6++;
+ 		else if(s.bridge!=null&&r.comment==s.bridge.tag)nb++;
+-        else if(type(r.comment)=='string'&&match(r.comment,/^ponwrt-qos-compat-(?:v[46]-|bridge-)/))foreign=true;
++        else if(type(r.comment)=='string'&&match(r.comment,/^ponwrt-qos-compat-(v[46]-|bridge-)/))foreign=true;
+ 	}
+ 	return {n4,n6,nb,foreign};
+ }
+@@ -135,7 +135,7 @@
+ function ensure_no_txn_rules(doc) {
+ 	for(let x in doc.nftables) {
+ 		let r=x.rule;
+-		require(type(r)!='object'||type(r.comment)!='string'||!match(r.comment,/^ponwrt-qos-compat-(?:v[46](?:-|$)|bridge-)/),'EXISTING_SCOPED_TRANSACTION');
++		require(type(r)!='object'||type(r.comment)!='string'||!match(r.comment,/^ponwrt-qos-compat-(v[46](-|$)|bridge-)/),'EXISTING_SCOPED_TRANSACTION');
+ 	}
+ }
+ 
