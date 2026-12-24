@@ -514,15 +514,22 @@ void dpi_reset_stats_all(void)
 	}
 }
 
-static bool dpi_tuple_from_key(const struct dpi_tuple_key *key,
-			       struct nf_conntrack_tuple *tuple);
-static void dpi_update_ct_mark_by_key(const struct dpi_tuple_key *key,
-				      u32 set_bits, u32 clear_bits);
+static void dpi_update_ct_mark_for_flow(const struct dpi_flow_entry *fe, u32 set_bits, u32 clear_bits);
+
+static void dpi_flow_free_rcu(struct rcu_head *head)
+{
+	struct dpi_flow_entry *fe = container_of(head, struct dpi_flow_entry,
+						 release_rcu);
+
+	nf_ct_put(fe->ct);
+	kfree(fe);
+}
 
 static void dpi_flow_remove_locked(struct dpi_flow_entry *fe)
 {
 	hlist_del(&fe->hnode);
-	kfree(fe);
+	/* Drop the CT reference outside dpi_flow_lock; drain callbacks on unload. */
+	call_rcu(&fe->release_rcu, dpi_flow_free_rcu);
 	if (dpi_flow_count > 0)
 		dpi_flow_count--;
 }
@@ -540,10 +547,10 @@ void dpi_clear_all_flows(void)
 			/*
 			 * Clear DPI_MARK_DONE on non-blocked entries so a later
 			 * block-rule commit + offload flush re-inspects resumed flows.
-			 * Blocked flows retain their DPI_MARK_BLOCKED_VAL epoch in ct->mark.
+			 * Blocked flows retain their DPI_MARK_BLOCKED_VAL epoch in private CT state.
 			 */
 			if (!(fe->flags & DPI_FFLAG_ANY_BLOCKED))
-				dpi_update_ct_mark_by_key(&fe->key, 0, DPI_MARK_DONE);
+				dpi_update_ct_mark_for_flow(fe, 0, DPI_MARK_DONE);
 			dpi_flow_remove_locked(fe);
 		}
 	}
@@ -552,77 +559,35 @@ void dpi_clear_all_flows(void)
 	spin_unlock_bh(&dpi_flow_lock);
 }
 
-static bool dpi_tuple_from_key(const struct dpi_tuple_key *key,
-			       struct nf_conntrack_tuple *tuple)
+bool dpi_ct_supported_zone(const struct nf_conn *ct)
 {
-	memset(tuple, 0, sizeof(*tuple));
-	tuple->dst.protonum = key->proto;
-	tuple->dst.dir = IP_CT_DIR_ORIGINAL;
-	tuple->src.u.all = key->sport;
-	tuple->dst.u.all = key->dport;
-	if (key->family == AF_INET) {
-		tuple->src.l3num = NFPROTO_IPV4;
-		tuple->src.u3.ip = key->ip.v4.src;
-		tuple->dst.u3.ip = key->ip.v4.dst;
-		return true;
-	}
-	if (key->family == AF_INET6) {
-		tuple->src.l3num = NFPROTO_IPV6;
-		tuple->src.u3.in6 = key->ip.v6.src;
-		tuple->dst.u3.in6 = key->ip.v6.dst;
-		return true;
-	}
-	return false;
+	const struct nf_conntrack_zone *zone;
+
+	if (!ct || nf_ct_net(ct) != &init_net)
+		return false;
+	zone = nf_ct_zone(ct);
+	return nf_ct_zone_id(zone, IP_CT_DIR_ORIGINAL) == NF_CT_DEFAULT_ZONE_ID &&
+	       nf_ct_zone_id(zone, IP_CT_DIR_REPLY) == NF_CT_DEFAULT_ZONE_ID;
 }
 
-static bool dpi_ct_exists_by_key(const struct dpi_tuple_key *key)
+static bool dpi_flow_ct_live(const struct dpi_flow_entry *fe)
 {
-	struct nf_conntrack_tuple tuple;
-	struct nf_conntrack_tuple_hash *h;
-
-	if (!dpi_tuple_from_key(key, &tuple))
-		return false;
-	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
-	if (!h)
-		return false;
-	nf_ct_put(nf_ct_tuplehash_to_ctrack(h));
-	return true;
+	return fe->ct && nf_ct_is_confirmed(fe->ct) && !nf_ct_is_dying(fe->ct);
 }
 
-static bool dpi_ct_is_offloaded_by_key(const struct dpi_tuple_key *key)
+static bool dpi_flow_ct_offloaded(const struct dpi_flow_entry *fe)
 {
-	struct nf_conntrack_tuple tuple;
-	struct nf_conntrack_tuple_hash *h;
-	struct nf_conn *ct;
-	bool offloaded;
-
-	if (!dpi_tuple_from_key(key, &tuple))
-		return false;
-	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
-	if (!h)
-		return false;
-	ct = nf_ct_tuplehash_to_ctrack(h);
-	offloaded = test_bit(IPS_OFFLOAD_BIT, &ct->status);
-	nf_ct_put(ct);
-	return offloaded;
+	return dpi_flow_ct_live(fe) && test_bit(IPS_OFFLOAD_BIT, &fe->ct->status);
 }
 
-static void dpi_update_ct_mark_by_key(const struct dpi_tuple_key *key,
-				      u32 set_bits, u32 clear_bits)
+/* Operate only on the exact referenced connection, never re-resolve a
+ * five-tuple which may already have been reused by a new connection.
+ */
+static void dpi_update_ct_mark_for_flow(const struct dpi_flow_entry *fe,
+					u32 set_bits, u32 clear_bits)
 {
-	struct nf_conntrack_tuple tuple;
-	struct nf_conntrack_tuple_hash *h;
-	struct nf_conn *ct;
-
-	if (!dpi_tuple_from_key(key, &tuple))
-		return;
-	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
-	if (!h)
-		return;
-	ct = nf_ct_tuplehash_to_ctrack(h);
-	if (ct)
-		dpi_ct_mark_update(ct, set_bits, clear_bits);
-	nf_ct_put(ct);
+	if (dpi_flow_ct_live(fe))
+		dpi_ct_mark_update(fe->ct, set_bits, clear_bits);
 }
 
 static bool dpi_ruleset_removed_blocks(const struct dpi_ruleset *old_rs,
@@ -688,38 +653,11 @@ static bool dpi_ruleset_removed_blocks(const struct dpi_ruleset *old_rs,
 	return false;
 }
 
-struct dpi_ct_sweep_ctx {
-	u8 cur_epoch;
-	bool clear_stale_blocked;
-	bool clear_done;
-};
-
-/*
- * Invoked under nf_conntrack bucket spinlock by nf_ct_iterate_cleanup_net().
- * Must never acquire dpi_flow_lock; performs only lock-free cmpxchg ct->mark
- * sanitization and always returns 0 so no conntrack entries are deleted.
- */
-static int dpi_ct_rebind_sweep_cb(struct nf_conn *ct, void *data)
-{
-#ifdef CONFIG_NF_CONNTRACK_MARK
-	const struct dpi_ct_sweep_ctx *ctx = data;
-	u32 mark = READ_ONCE(ct->mark);
-
-	if (ctx->clear_stale_blocked && dpi_ct_is_blocked_mark(mark) &&
-	    dpi_ct_blocked_epoch(mark) != ctx->cur_epoch)
-		dpi_ct_mark_update(ct, 0, DPI_MARK_BLOCKED_MASK);
-	if (ctx->clear_done && (mark & DPI_MARK_DONE))
-		dpi_ct_mark_update(ct, 0, DPI_MARK_DONE);
-#endif
-	return 0;
-}
-
 /* Re-evaluate active flows' audit/rate-limit group and block state after an atomic ruleset commit. */
 void dpi_rebind_flows_ruleset(const struct dpi_ruleset *old_rs,
 			      const struct dpi_ruleset *rs)
 {
 	bool blocks_removed;
-	bool old_had_blocks;
 	bool new_has_blocks;
 	u8 cur_epoch;
 	u32 bkt, i;
@@ -727,7 +665,6 @@ void dpi_rebind_flows_ruleset(const struct dpi_ruleset *old_rs,
 	if (!rs)
 		return;
 
-	old_had_blocks = dpi_ruleset_has_blocks(old_rs);
 	new_has_blocks = dpi_ruleset_has_blocks(rs);
 	blocks_removed = dpi_ruleset_removed_blocks(old_rs, rs);
 
@@ -926,8 +863,8 @@ void dpi_rebind_flows_ruleset(const struct dpi_ruleset *old_rs,
 				fe->flags |= DPI_FFLAG_BLOCKED;
 				fe->flags &= ~DPI_FFLAG_DONE;
 				fe->cos = DPI_COS_BLOCK;
-				/* Stamp current block epoch in ct->mark and clear DPI_MARK_DONE */
-				dpi_update_ct_mark_by_key(&fe->key,
+				/* Stamp current block epoch in private CT state and clear DPI_MARK_DONE */
+				dpi_update_ct_mark_for_flow(fe,
 							  DPI_MARK_BLOCKED_VAL(cur_epoch),
 							  DPI_MARK_BLOCKED_MASK);
 			} else if (was_blocked) {
@@ -938,7 +875,7 @@ void dpi_rebind_flows_ruleset(const struct dpi_ruleset *old_rs,
 				if (fe->flags & DPI_FFLAG_MAC_BLOCKED) {
 					fe->flags &= ~DPI_FFLAG_DONE;
 					fe->cos = DPI_COS_BLOCK;
-					dpi_update_ct_mark_by_key(&fe->key,
+					dpi_update_ct_mark_for_flow(fe,
 								  DPI_MARK_BLOCKED_VAL(cur_epoch),
 								  DPI_MARK_BLOCKED_MASK);
 				} else {
@@ -956,40 +893,20 @@ void dpi_rebind_flows_ruleset(const struct dpi_ruleset *old_rs,
 					} else {
 						fe->flags &= ~DPI_FFLAG_COS_VALID;
 					}
-					dpi_update_ct_mark_by_key(&fe->key, set_bits, clear_bits);
+					dpi_update_ct_mark_for_flow(fe, set_bits, clear_bits);
 				}
 			} else if (blocks_removed && (fe->flags & DPI_FFLAG_MAC_BLOCKED)) {
 				/* Keep active MAC-blocked flows synced to the cycled block epoch */
-				dpi_update_ct_mark_by_key(&fe->key,
+				dpi_update_ct_mark_for_flow(fe,
 							  DPI_MARK_BLOCKED_VAL(cur_epoch),
 							  DPI_MARK_BLOCKED_MASK);
 			}
 		}
 	}
+	/* Keep unresolved evicted blocks until all blocking policies are removed. */
+	dpi_ct_state_sweep(cur_epoch, new_has_blocks || READ_ONCE(dpi_blocked_mac_count),
+			   new_has_blocks);
 	spin_unlock_bh(&dpi_flow_lock);
-
-	/*
-	 * Sweep conntrack table lock-freely outside dpi_flow_lock:
-	 *  - On block removal: clear any stale evicted DPI_MARK_BLOCKED marks
-	 *    from older epochs immediately so 7-epoch wraparound can never
-	 *    resurrect a previously unblocked idle flow.
-	 *  - On 0 -> >0 blocks transition: clear stale DPI_MARK_DONE marks
-	 *    (e.g. stamped when dpi=0/audit=0) so pre-existing flows evaluate
-	 *    newly enabled port bsig rules after offload flush.
-	 */
-	if (blocks_removed || (!old_had_blocks && new_has_blocks)) {
-		struct dpi_ct_sweep_ctx sweep = {
-			.cur_epoch = cur_epoch,
-			.clear_stale_blocked = blocks_removed,
-			.clear_done = (!old_had_blocks && new_has_blocks),
-		};
-		struct nf_ct_iter_data iter_data = {
-			.net = &init_net,
-			.data = &sweep,
-		};
-
-		nf_ct_iterate_cleanup_net(dpi_ct_rebind_sweep_cb, &iter_data);
-	}
 }
 
 static struct dpi_blocked_mac_entry *dpi_find_blocked_mac_locked(const u8 *mac)
@@ -1015,7 +932,7 @@ void dpi_set_blocked_macs(const u8 (*macs)[6], u32 count)
 	struct dpi_blocked_mac_entry next[DPI_MAX_BLOCKED_MACS];
 	u32 next_cnt = 0;
 	u32 i, j, bkt;
-	bool old_had_macs, new_has_macs;
+	bool new_has_macs, active_app_blocks;
 	bool any_added = false, any_removed = false;
 	u8 cur_epoch;
 
@@ -1023,7 +940,6 @@ void dpi_set_blocked_macs(const u8 (*macs)[6], u32 count)
 		count = DPI_MAX_BLOCKED_MACS;
 
 	spin_lock_bh(&dpi_flow_lock);
-	old_had_macs = (dpi_blocked_mac_count > 0);
 	for (i = 0; i < count; i++) {
 		bool dup = false;
 		struct dpi_blocked_mac_entry *prev;
@@ -1084,13 +1000,13 @@ void dpi_set_blocked_macs(const u8 (*macs)[6], u32 count)
 				if (now_mblk) {
 					fe->flags |= DPI_FFLAG_MAC_BLOCKED;
 					fe->flags &= ~DPI_FFLAG_DONE;
-					dpi_update_ct_mark_by_key(&fe->key,
+					dpi_update_ct_mark_for_flow(fe,
 								  DPI_MARK_BLOCKED_VAL(cur_epoch),
 								  DPI_MARK_BLOCKED_MASK);
 				} else if (was_mblk) {
 					fe->flags &= ~DPI_FFLAG_MAC_BLOCKED;
 					if (fe->flags & DPI_FFLAG_BLOCKED) {
-						dpi_update_ct_mark_by_key(&fe->key,
+						dpi_update_ct_mark_for_flow(fe,
 									  DPI_MARK_BLOCKED_VAL(cur_epoch),
 									  DPI_MARK_BLOCKED_MASK);
 					} else {
@@ -1105,31 +1021,22 @@ void dpi_set_blocked_macs(const u8 (*macs)[6], u32 count)
 						if ((fe->flags & DPI_FFLAG_COS_VALID) && fe->cos <= 7)
 							set_bits |= DPI_MARK_COS_VALID |
 								    ((u32)(fe->cos & 0x7) << DPI_MARK_COS_SHIFT);
-						dpi_update_ct_mark_by_key(&fe->key, set_bits, DPI_MARK_BLOCKED_MASK);
+						dpi_update_ct_mark_for_flow(fe, set_bits, DPI_MARK_BLOCKED_MASK);
 					}
 				} else if (any_removed && (fe->flags & DPI_FFLAG_BLOCKED)) {
-					dpi_update_ct_mark_by_key(&fe->key,
+					dpi_update_ct_mark_for_flow(fe,
 								  DPI_MARK_BLOCKED_VAL(cur_epoch),
 								  DPI_MARK_BLOCKED_MASK);
 				}
 			}
 		}
 	}
+	/* A MAC update invalidates cached state, but must not clear other block policies. */
+	rcu_read_lock();
+	active_app_blocks = dpi_ruleset_has_blocks(rcu_dereference(dpi_active_rs));
+	rcu_read_unlock();
+	dpi_ct_state_sweep(cur_epoch, new_has_macs || active_app_blocks, new_has_macs || active_app_blocks);
 	spin_unlock_bh(&dpi_flow_lock);
-
-	if (any_removed || (!old_had_macs && new_has_macs)) {
-		struct dpi_ct_sweep_ctx sweep = {
-			.cur_epoch = cur_epoch,
-			.clear_stale_blocked = any_removed,
-			.clear_done = (!old_had_macs && new_has_macs),
-		};
-		struct nf_ct_iter_data iter_data = {
-			.net = &init_net,
-			.data = &sweep,
-		};
-
-		nf_ct_iterate_cleanup_net(dpi_ct_rebind_sweep_cb, &iter_data);
-	}
 	if (any_added || any_removed)
 		nf_flow_table_cleanup(NULL);
 }
@@ -1817,15 +1724,7 @@ static bool dpi_meter_pkt(const u8 *mac, bool host_active, u8 grp,
 static void dpi_teardown_limited_flows(u32 grp_mask, bool match_hosts)
 {
 	u32 bkt;
-	struct dpi_ct_sweep_ctx sweep = {
-		.cur_epoch = 0,
-		.clear_stale_blocked = false,
-		.clear_done = true,
-	};
-	struct nf_ct_iter_data iter_data = {
-		.net = &init_net,
-		.data = &sweep,
-	};
+	bool keep_blocked;
 
 	if (!grp_mask && !match_hosts)
 		return;
@@ -1848,17 +1747,15 @@ static void dpi_teardown_limited_flows(u32 grp_mask, bool match_hosts)
 				hit = true;
 			if (hit) {
 				fe->flags &= ~DPI_FFLAG_DONE;
-				dpi_update_ct_mark_by_key(&fe->key, 0, DPI_MARK_DONE);
+				dpi_update_ct_mark_for_flow(fe, 0, DPI_MARK_DONE);
 			}
 		}
 	}
+	rcu_read_lock();
+	keep_blocked = dpi_ruleset_has_blocks(rcu_dereference(dpi_active_rs)) || READ_ONCE(dpi_blocked_mac_count);
+	rcu_read_unlock();
+	dpi_ct_state_sweep(READ_ONCE(dpi_block_epoch), keep_blocked, true);
 	spin_unlock_bh(&dpi_flow_lock);
-
-	/*
-	 * Strip DPI_MARK_DONE across conntrack lock-freely so evicted flows or
-	 * flows offloaded before MAC/group capture re-enter CPU once and bind.
-	 */
-	nf_ct_iterate_cleanup_net(dpi_ct_rebind_sweep_cb, &iter_data);
 	nf_flow_table_cleanup(NULL);
 }
 
@@ -1877,7 +1774,7 @@ u32 dpi_tuple_hash(const struct dpi_tuple_key *key)
 	return jhash(key, sizeof(*key), dpi_hash_seed);
 }
 
-struct dpi_flow_entry *dpi_flow_lookup_locked(const struct dpi_tuple_key *key, u32 hash)
+static struct dpi_flow_entry *dpi_flow_lookup_tuple_locked(const struct dpi_tuple_key *key, u32 hash)
 {
 	struct dpi_flow_entry *fe;
 	u32 bkt = hash & (DPI_FLOW_HASH_BUCKETS - 1);
@@ -1886,6 +1783,27 @@ struct dpi_flow_entry *dpi_flow_lookup_locked(const struct dpi_tuple_key *key, u
 		if (fe->hash == hash && memcmp(&fe->key, key, sizeof(*key)) == 0)
 			return fe;
 	}
+	return NULL;
+}
+
+struct dpi_flow_entry *dpi_flow_lookup_locked(const struct dpi_tuple_key *key,
+						u32 hash, struct nf_conn *ct)
+{
+	struct dpi_flow_entry *fe;
+
+	if (!dpi_ct_supported_zone(ct) || nf_ct_is_dying(ct))
+		return NULL;
+	fe = dpi_flow_lookup_tuple_locked(key, hash);
+	if (!fe || fe->ct == ct)
+		return fe;
+
+	/* Do not let an old entry's classification survive CT reuse. For
+	 * two simultaneous unconfirmed CTs, do not replace the existing
+	 * one: the new packet remains unclassified until confirmation.
+	 */
+	if (nf_ct_is_dying(fe->ct) ||
+	    (!nf_ct_is_confirmed(fe->ct) && nf_ct_is_confirmed(ct)))
+		dpi_flow_remove_locked(fe);
 	return NULL;
 }
 
@@ -1975,18 +1893,21 @@ static void dpi_flow_evict_one_locked(u32 start_bkt)
 
 	if (oldest) {
 		if (!(oldest->flags & DPI_FFLAG_BLOCKED))
-			dpi_update_ct_mark_by_key(&oldest->key, 0, DPI_MARK_DONE);
+			dpi_update_ct_mark_for_flow(oldest, 0, DPI_MARK_DONE);
 		dpi_flow_remove_locked(oldest);
 	}
 }
 
-struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u32 hash)
+struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u32 hash, struct nf_conn *ct)
 {
-	struct dpi_flow_entry *fe = dpi_flow_lookup_locked(key, hash);
+	struct dpi_flow_entry *fe = dpi_flow_lookup_locked(key, hash, ct);
 	u32 bkt = hash & (DPI_FLOW_HASH_BUCKETS - 1);
 
 	if (fe)
 		return fe;
+	if (!dpi_ct_supported_zone(ct) || nf_ct_is_dying(ct) ||
+	    dpi_flow_lookup_tuple_locked(key, hash))
+		return NULL;
 
 	if (dpi_flow_count >= DPI_MAX_FLOWS) {
 		dpi_flow_evict_one_locked(bkt);
@@ -1997,6 +1918,8 @@ struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u
 	fe = kzalloc(sizeof(*fe), GFP_ATOMIC);
 	if (!fe)
 		return NULL;
+	nf_conntrack_get(&ct->ct_general);
+	fe->ct = ct;
 	fe->key = *key;
 	fe->hash = hash;
 	fe->cos = DPI_COS_AUDIT;
@@ -2006,22 +1929,6 @@ struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u
 	hlist_add_head(&fe->hnode, &dpi_flow_ht[bkt]);
 	dpi_flow_count++;
 	return fe;
-}
-
-void dpi_ct_mark_update(struct nf_conn *ct, u32 set_bits, u32 clear_bits)
-{
-#ifdef CONFIG_NF_CONNTRACK_MARK
-	u32 old, want;
-
-	set_bits &= DPI_MARK_MASK;
-	clear_bits &= DPI_MARK_MASK;
-	old = READ_ONCE(ct->mark);
-	do {
-		want = (old & ~clear_bits) | set_bits;
-		if (want == old)
-			break;
-	} while (!try_cmpxchg(&ct->mark, &old, want));
-#endif
 }
 
 static bool dpi_extract_l4_payload(struct sk_buff *skb, u8 *proto_out,
@@ -2538,13 +2445,13 @@ static bool dpi_p2p_swarm_observe_locked(const struct dpi_p2p_ep_key *ep,
 	return false;
 }
 
-static bool dpi_flow_wants_webrtc_ext(const struct dpi_tuple_key *key, u32 khash)
+static bool dpi_flow_wants_webrtc_ext(const struct dpi_tuple_key *key, u32 khash, struct nf_conn *ct)
 {
 	struct dpi_flow_entry *fe;
 	bool want = false;
 
 	spin_lock_bh(&dpi_flow_lock);
-	fe = dpi_flow_lookup_locked(key, khash);
+	fe = dpi_flow_lookup_locked(key, khash, ct);
 	if (fe && fe->source == DPI_SRC_NONE && fe->app_slot == 0 && !fe->host[0] &&
 	    (fe->p2p_flags & (DPI_P2P_STUN | DPI_P2P_DTLS_HS)) &&
 	    !(fe->p2p_flags & DPI_P2P_SRTP))
@@ -2705,18 +2612,24 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 
 	ct = nf_ct_get(skb, &ctinfo);
-	if (!ct || ctinfo == IP_CT_UNTRACKED)
+	if (!ct || ctinfo == IP_CT_UNTRACKED || !dpi_ct_supported_zone(ct) || nf_ct_is_dying(ct))
 		return NF_ACCEPT;
 
 	ot = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
 	if (ot->dst.protonum != IPPROTO_TCP && ot->dst.protonum != IPPROTO_UDP)
 		return NF_ACCEPT;
 
-#ifdef CONFIG_NF_CONNTRACK_MARK
-	mark = READ_ONCE(ct->mark);
-#endif
+	if (!dpi_ct_state_admit(ct, &mark)) {
+		bool enforce;
+		rcu_read_lock();
+		rs = rcu_dereference(dpi_active_rs);
+		enforce = qos_enabled || dpi_ruleset_has_blocks(rs) ||
+			READ_ONCE(dpi_blocked_mac_count) || rate_grp_mask || host_lim_cnt > 0;
+		rcu_read_unlock();
+		return enforce ? NF_DROP : NF_ACCEPT;
+	}
 	/*
-	 * Persistent O(1) block check via ct->mark (survives dpi_flow_ht eviction
+	 * Persistent O(1) block check via private CT state (survives dpi_flow_ht eviction
 	 * and clear_flows). Tracked flows update per-app/per-group stats via fe;
 	 * evicted flows stay dropped only while their stamped block epoch matches
 	 * dpi_block_epoch so selective unblocking never blackholes evicted flows.
@@ -2752,7 +2665,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 
 			spin_lock_bh(&dpi_flow_lock);
 			{
-				struct dpi_flow_entry *bfe = dpi_flow_lookup_locked(&key, khash);
+				struct dpi_flow_entry *bfe = dpi_flow_lookup_locked(&key, khash, ct);
 				u8 cur_epoch = READ_ONCE(dpi_block_epoch);
 
 				if (bfe) {
@@ -2815,7 +2728,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 			khash = dpi_tuple_hash(&key);
 			spin_lock_bh(&dpi_flow_lock);
 			{
-				struct dpi_flow_entry *mfe = dpi_flow_lookup_locked(&key, khash);
+				struct dpi_flow_entry *mfe = dpi_flow_lookup_locked(&key, khash, ct);
 				struct dpi_blocked_mac_entry *bm = NULL;
 
 				if (has_m_mac)
@@ -2903,7 +2816,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 
 			spin_lock_bh(&dpi_flow_lock);
 			{
-				struct dpi_flow_entry *bfe = dpi_flow_lookup_locked(&key, khash);
+				struct dpi_flow_entry *bfe = dpi_flow_lookup_locked(&key, khash, ct);
 				bool gen_stale = (READ_ONCE(dpi_active_gen) != manual_rs_gen);
 				bool m_limited;
 
@@ -2991,7 +2904,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 			khash = dpi_tuple_hash(&key);
 			spin_lock_bh(&dpi_flow_lock);
 			{
-				struct dpi_flow_entry *dfe = dpi_flow_lookup_locked(&key, khash);
+				struct dpi_flow_entry *dfe = dpi_flow_lookup_locked(&key, khash, ct);
 
 				if (dfe) {
 					if (dfe->audit_grp > 0 && dfe->audit_grp <= DPI_AUDIT_GRP_MAX)
@@ -3116,7 +3029,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 
 		spin_lock_bh(&dpi_flow_lock);
 		{
-			struct dpi_flow_entry *bfe = dpi_flow_lookup_locked(&key, khash);
+			struct dpi_flow_entry *bfe = dpi_flow_lookup_locked(&key, khash, ct);
 			bool bfe_limited;
 
 			if (bfe) {
@@ -3217,7 +3130,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 
 		if (key.proto == IPPROTO_UDP && ct_pkts <= DPI_P2P_EXT_MAX_PKTS &&
 		    want_bt && !is_exempt && !is_manual_flow && !res.blocked &&
-		    dpi_flow_wants_webrtc_ext(&key, khash)) {
+		    dpi_flow_wants_webrtc_ext(&key, khash, ct)) {
 			atomic64_inc(&dpi_st.pkts_inspected);
 			local_bh_disable();
 			scratch = this_cpu_ptr(dpi_scratch_buf);
@@ -3290,7 +3203,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 	/* Update flow cache + compute PPS + decide classification/audit/offload release */
 	spin_lock_bh(&dpi_flow_lock);
 	{
-		struct dpi_flow_entry *fe = dpi_flow_upsert_locked(&key, khash);
+		struct dpi_flow_entry *fe = dpi_flow_upsert_locked(&key, khash, ct);
 		unsigned long now = jiffies;
 		u32 cur_pps = 0;
 		bool rs_stale = (rs_gen != dpi_active_gen);
@@ -3802,7 +3715,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 		}
 
 		/*
-		 * Perform ct->mark updates while still holding dpi_flow_lock so
+		 * Perform private-state updates while still holding dpi_flow_lock so
 		 * dpi_rebind_flows_ruleset() and dpi_forward_hook() are strictly
 		 * serialized on DPI_MARK_DONE transitions (lock-free cmpxchg).
 		 */
@@ -3925,6 +3838,10 @@ static void dpi_gc_fn(struct work_struct *work)
 		struct hlist_node *tmp;
 
 		hlist_for_each_entry_safe(fe, tmp, &dpi_flow_ht[bkt], hnode) {
+			if (nf_ct_is_dying(fe->ct)) {
+				dpi_flow_remove_locked(fe);
+				continue;
+			}
 			if (!time_before(fe->last_jiffies, cutoff))
 				continue;
 			/*
@@ -3934,23 +3851,24 @@ static void dpi_gc_fn(struct work_struct *work)
 			 */
 			if ((fe->flags & DPI_FFLAG_ANY_BLOCKED) &&
 			    !time_before(fe->last_jiffies, blocked_cutoff) &&
-			    dpi_ct_exists_by_key(&fe->key))
+			    dpi_flow_ct_live(fe))
 				continue;
 			/*
 			 * Keep actively HW-offloaded flows in dpi_flow_ht so long-lived
 			 * streams retain their audit group mapping if re-offloaded.
 			 */
 			if (!(fe->flags & DPI_FFLAG_ANY_BLOCKED) &&
-			    dpi_ct_is_offloaded_by_key(&fe->key)) {
+			    dpi_flow_ct_offloaded(fe)) {
 				fe->last_jiffies = jiffies;
 				continue;
 			}
 			if (!(fe->flags & DPI_FFLAG_ANY_BLOCKED))
-				dpi_update_ct_mark_by_key(&fe->key, 0, DPI_MARK_DONE);
+				dpi_update_ct_mark_for_flow(fe, 0, DPI_MARK_DONE);
 			dpi_flow_remove_locked(fe);
 		}
 	}
 	spin_unlock_bh(&dpi_flow_lock);
+	dpi_ct_state_reap(false);
 
 	schedule_delayed_work(&dpi_gc_work, msecs_to_jiffies(DPI_GC_INTERVAL_SEC * 1000));
 }
@@ -4064,7 +3982,7 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 						  &tuple);
 			if (h) {
 				struct nf_conn *ct = nf_ct_tuplehash_to_ctrack(h);
-				u32 ctm = READ_ONCE(ct->mark);
+				u32 ctm = (READ_ONCE(ct->mark) & 0x00ffffffU) | dpi_ct_state_peek(ct);
 
 				mwan_id = (u8)((ctm >> 16) & 0xffU);
 				if (mwan_id >= 1U && mwan_id <= 15U) {
@@ -4104,7 +4022,7 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 
 #ifdef CONFIG_NF_CONNTRACK_MARK
 		{
-			u32 ctm = READ_ONCE(ct->mark);
+			u32 ctm = (READ_ONCE(ct->mark) & 0x00ffffffU) | dpi_ct_state_peek(ct);
 
 			mwan_id = (u8)((ctm >> 16) & 0xffU);
 			if (ctm & DPI_MARK_COS_VALID) {
@@ -4119,7 +4037,7 @@ static void dpi_acnt_resolve_flow(const struct airoha_acnt_flow_query *q,
 			struct dpi_flow_entry *fe;
 
 			spin_lock_bh(&dpi_flow_lock);
-			fe = dpi_flow_lookup_locked(&okey, khash);
+			fe = dpi_flow_lookup_locked(&okey, khash, ct);
 			if (fe) {
 				grp = (fe->audit_grp >= 1 &&
 				       fe->audit_grp <= DPI_AUDIT_GRP_MAX) ?
@@ -4373,6 +4291,8 @@ static void __exit airoha_dpi_exit(void)
 	dpi_ruleset_free(old);
 	kfree(old_wan);
 	dpi_clear_all_flows();
+	rcu_barrier();
+	dpi_ct_state_reap(true);
 	vfree(dpi_audit_ring);
 	dpi_audit_ring = NULL;
 	kvfree(dpi_app_ht);

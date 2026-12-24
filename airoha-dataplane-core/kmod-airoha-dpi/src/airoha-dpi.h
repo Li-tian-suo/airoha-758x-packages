@@ -14,7 +14,7 @@
 struct nf_conn;
 
 /*
- * Upper 8 bits of ct->mark (0xff000000) are reserved for DPI/QoS classification,
+ * Private DPI state bit encoding (0xff000000); never write shared ct->mark,
  * leaving lower 24 bits (0x00ffffff), including MultiWAN [23:16], untouched.
  */
 #define DPI_MARK_MASK		0xff000000U
@@ -267,6 +267,8 @@ struct dpi_tuple_key {
 };
 
 struct dpi_flow_entry {
+	struct nf_conn *ct; /* exact referenced connection */
+	struct rcu_head release_rcu;
 	struct hlist_node hnode;
 	struct dpi_tuple_key key;
 	u32 hash;
@@ -494,8 +496,17 @@ void dpi_clear_audit_ring(void);
 void dpi_audit_emit(const struct dpi_tuple_key *key, const u8 *lan_mac,
 		    bool has_mac, u8 cos, u8 source, u8 audit_grp,
 		    u16 app_slot, const char *host, u64 bytes);
-struct dpi_flow_entry *dpi_flow_lookup_locked(const struct dpi_tuple_key *key, u32 hash);
-struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u32 hash);
+struct dpi_flow_entry *dpi_flow_lookup_locked(const struct dpi_tuple_key *key, u32 hash, struct nf_conn *ct);
+struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u32 hash, struct nf_conn *ct);
+bool dpi_ct_supported_zone(const struct nf_conn *ct);
+bool dpi_ct_state_admit(struct nf_conn *ct, u32 *bits);
+u32 dpi_ct_state_peek(struct nf_conn *ct);
+void dpi_ct_state_sweep(u8 epoch, bool keep_blocked, bool clear_done);
+void dpi_ct_state_reap(bool all);
+u32 dpi_ct_state_entries(void);
+u64 dpi_ct_state_dropped_admissions(void);
+void dpi_ct_identity_set(struct nf_conn *ct, const char *id, u8 source, u32 gen);
+bool dpi_ct_identity_get(struct nf_conn *ct, u32 gen, char id[DPI_APP_ID_LEN], u8 *source);
 u32 dpi_tuple_hash(const struct dpi_tuple_key *key);
 void dpi_ct_mark_update(struct nf_conn *ct, u32 set_bits, u32 clear_bits);
 

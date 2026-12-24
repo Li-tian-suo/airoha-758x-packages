@@ -173,6 +173,8 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "audit_ring_count=%u\n", READ_ONCE(dpi_audit_count));
 	seq_printf(m, "audit_ring_cap=%u\n", DPI_AUDIT_RING_SIZE);
 	seq_printf(m, "pkts_inspected=%lld\n", atomic64_read(&dpi_st.pkts_inspected));
+	seq_printf(m, "private_state_entries=%u\n", dpi_ct_state_entries());
+	seq_printf(m, "private_state_admission_failures=%llu\n", (unsigned long long)dpi_ct_state_dropped_admissions());
 	seq_printf(m, "flows_classified=%lld\n", atomic64_read(&dpi_st.flows_classified));
 	seq_printf(m, "sni_hits=%lld\n", atomic64_read(&dpi_st.sni_hits));
 	seq_printf(m, "quic_hits=%lld\n", atomic64_read(&dpi_st.quic_hits));
@@ -831,6 +833,10 @@ static ssize_t reclassify_write(struct file *file, const char __user *ubuf,
 		return -ENOENT;
 
 	ct = nf_ct_tuplehash_to_ctrack(h);
+	{
+		u32 bits;
+		if (!dpi_ct_state_admit(ct, &bits)) { nf_ct_put(ct); return -ENOMEM; }
+	}
 	was_offloaded = test_bit(IPS_OFFLOAD_BIT, &ct->status);
 
 	/* Sync our flow table metadata first so active policy blocks are never bypassed */
@@ -857,7 +863,7 @@ static ssize_t reclassify_write(struct file *file, const char __user *ubuf,
 		}
 		khash = dpi_tuple_hash(&okey);
 		/*
-		 * Perform flow-table update and lock-free ct->mark update together under
+		 * Perform flow-table and private-state update together under
 		 * dpi_flow_lock so a concurrent ruleset commit cannot race DPI_MARK_DONE.
 		 */
 		{
@@ -874,20 +880,18 @@ static ssize_t reclassify_write(struct file *file, const char __user *ubuf,
 			{
 				u32 cur_mark = 0;
 				bool ct_blocked = false;
-#ifdef CONFIG_NF_CONNTRACK_MARK
-				cur_mark = READ_ONCE(ct->mark);
+				cur_mark = dpi_ct_state_peek(ct);
 				ct_blocked = rs_has_blocks &&
 					     dpi_ct_is_blocked_mark(cur_mark) &&
 					     (dpi_ct_blocked_epoch(cur_mark) == READ_ONCE(dpi_block_epoch));
-#endif
-				fe = dpi_flow_lookup_locked(&okey, khash);
+				fe = dpi_flow_lookup_locked(&okey, khash, ct);
 				is_blocked = (fe && (fe->flags & DPI_FFLAG_ANY_BLOCKED)) || ct_blocked;
 
 			if (!is_clear && is_blocked) {
 				/* Never allow reclassify to overwrite or unblock a blocked flow */
 			} else if (!is_clear) {
 				if (!fe)
-					fe = dpi_flow_upsert_locked(&okey, khash);
+					fe = dpi_flow_upsert_locked(&okey, khash, ct);
 				if (!fe) {
 					oom_err = true;
 				} else {
