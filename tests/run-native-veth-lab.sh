@@ -19,7 +19,7 @@ created_nr=0
 serverpid=
 test "$(cat /tmp/sysinfo/board_name)" = fiberhome,hg5585f-ct
 test "$(uname -r)" = 6.18.60
-test "$(apk info -v kernel)" = 'kernel-6.18.60~b5c3e7b676e1943a2384d41d50199f2c-r1'
+test "$(apk info -v | grep '^kernel-')" = 'kernel-6.18.60~b5c3e7b676e1943a2384d41d50199f2c-r1'
 test ! -e /proc/airoha_dpi
 test ! -e "$P"
 test ! -e /sys/module/airoha_dpi
