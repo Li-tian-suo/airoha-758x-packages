@@ -1,0 +1,79 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Root-only, bounded TEST workflow. No automatic start or LuCI write method.
+set -eu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+[ "$(id -u)" = 0 ] || { echo 'Root required' >&2; exit 2; }
+mode="${1:-}"
+case "$mode" in
+ check|test) [ "$#" = 2 ] || exit 2 ;;
+ recover) [ "$#" -le 2 ] || exit 2 ;;
+ *) echo 'Usage: airoha-qos-native check|test JSON; recover [transaction-id]' >&2; exit 2 ;;
+esac
+state=/var/run/airoha-qos-native
+[ ! -L "$state" ] || exit 2
+if [ ! -d "$state" ]; then mkdir -m 700 "$state" || exit 2; fi
+for x in flock timeout setsid ucode; do command -v "$x" >/dev/null || exit 2; done
+# The deployed BusyBox has no stat applet. Use the same native fs API as
+# the controller to verify the fixed directory before opening lock files.
+ucode -e 'import { lstat } from "fs"; let d=lstat("/var/run/airoha-qos-native"); exit(d&&d.type=="directory"&&d.uid==0&&d.gid==0&&(d.mode&511)==448?0:1);' || exit 2
+lock_fd() {
+ tries=0
+ while [ "$tries" -lt 5 ]; do
+  flock -xn "$1" && return 0
+  tries=$((tries+1)); sleep 1
+ done
+ return 1
+}
+[ ! -L "$state/controller.lock" ] && [ ! -L /var/run/fw4.lock ] || exit 2
+# Hold the same fw4 lock as the installed fw4 script, and separately serialize
+# our own bounded transaction. Guarded nft generation handles other writers.
+exec 9>"$state/controller.lock"
+lock_fd 9 || { echo 'Native controller busy' >&2; exit 3; }
+exec 8>/var/run/fw4.lock
+lock_fd 8 || { echo 'fw4 lock busy' >&2; exit 3; }
+export PONWRT_NATIVE_WRAPPER=bounded-v1
+ctl=/usr/libexec/airoha-qos-native-controller.uc
+if [ "$mode" = recover ]; then
+ exec ucode "$ctl" recover "${2:-}"
+fi
+txid="$(tr -d '-' </proc/sys/kernel/random/uuid)"
+case "$txid" in *[!0-9a-f]*|'') exit 2 ;; esac
+[ "${#txid}" = 32 ] || exit 2
+if [ "$mode" = check ]; then
+ exec ucode "$ctl" check "$2" "$txid"
+fi
+# Watchdog is transaction-specific and does not inherit locks. It is installed
+# before any mutation; a delayed wake for a finished or different tx does nothing.
+ready="$state/watchdog-$txid.ready"
+(
+ exec 8>&- 9>&-
+ exec setsid /bin/sh -c '
+  umask 077
+  printf "%s\\n" "$1" > "$2" || exit 1
+  sleep 165
+  rm -f -- "$2"
+  for i in 1 2 3; do
+   /usr/sbin/airoha-qos-native recover "$1" && exit 0
+   sleep 5
+  done
+  exit 1' sh "$txid" "$ready"
+) </dev/null >/dev/null 2>&1 &
+watchdog_ready=0
+for i in 1 2 3; do
+ if [ -f "$ready" ] && [ ! -L "$ready" ] && [ "$(cat "$ready")" = "$txid" ]; then watchdog_ready=1; break; fi
+ sleep 1
+done
+[ "$watchdog_ready" = 1 ] || { echo 'Recovery watchdog unavailable; no changes made.' >&2; exit 3; }
+rm -f -- "$ready"
+# Keep the bounded command foreground. On timeout/normal exit always attempt
+# exact-token recovery while owning both locks; do not remove another scope.
+rc=0
+timeout -k 5 150 ucode "$ctl" test "$2" "$txid" || rc=$?
+if ! ucode "$ctl" recover "$txid" >/dev/null; then
+ echo 'Recovery incomplete; retained root-only journal; run exact recovery.' >&2
+ exit 4
+fi
+exit "$rc"

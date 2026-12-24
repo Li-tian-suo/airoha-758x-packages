@@ -16,6 +16,8 @@ var catalog = rpc.declare({ object:'luci.airoha-qos-compat', method:'catalog', e
 var preview = rpc.declare({ object:'luci.airoha-qos-compat', method:'preview',
 	params:['mac','app_ids','up_kbps','down_kbps'], expect:{'':{}} });
 
+var nativeCheck = rpc.declare({ object:'luci.airoha-qos-compat', method:'native_check', params:['mac','app_ids','up_kbps','down_kbps'], expect:{'':{}} });
+
 function renderPolicy(inv, cat) {
 	var host=E('select', {'class':'cbi-input-select'});
 	var apps=E('select', {'class':'cbi-input-select','multiple':'multiple','size':10});
@@ -58,12 +60,25 @@ function renderPolicy(inv, cat) {
 			]);
 		}).catch(function(e){dom.content(result,E('div',{'class':'alert-message warning'},String(e)));});
 	})},_('校验限速计划'));
+	var fullcheck=E('button',{'class':'btn','click':ui.createHandlerFn(this,function(){
+		var ids=Array.from(apps.selectedOptions).map(function(a){return a.value;}), up=Number(ul.value), down=Number(dl.value);
+		if(!host.value||!ids.length||ids.length>16||ul.value===''||dl.value===''||!Number.isInteger(up)||!Number.isInteger(down)||up<0||down<0||up>10000000||down>10000000||!(up||down)){
+			dom.content(result,E('div',{'class':'alert-message warning'},_('选择设备、应用和有效速率。')));return Promise.resolve();
+		}
+		return nativeCheck(host.value,ids,up,down).then(function(p){
+			dom.content(result,[
+				E('p',{},p.ok?_('代次保护与策略预检通过'):_('原生预检未通过：')+String(p.reason||'')),
+				E('p',{},p.old_offload_snapshot_complete?(p.old_offload_snapshot_zero?_('所选地址 CT/PPE 可见旧流快照为零'):_('所选地址存在旧加速流')):_('旧硬件流快照不完整或尚未验证')),
+				E('div',{'class':'alert-message warning'},_('仅按当前观察地址核对；未启用限速，未证明 IPv6 动态地址或全部硬件路径覆盖。'))
+			]);
+		}).catch(function(e){dom.content(result,E('div',{'class':'alert-message warning'},String(e)));});
+	})},_('原生完整预检（只读）'));
 	return E('div',{'class':'cbi-section'},[
 		E('h3',{},_('应用限速配置预览')),
 		E('p',{},_('仅使用原版特征库中的域名匹配。当前只提供配置校验，不启用策略。')),
 		E('p',{},[E('label',{},_('受管设备 ')),host,' ',refresh]),address,
 		E('p',{},[E('label',{},_('选择应用（最多16个）')),apps]),
-		E('p',{},[E('label',{},_('上行 kbps ')),ul,' ',E('label',{},_('下行 kbps ')),dl,' ',check]),
+		E('p',{},[E('label',{},_('上行 kbps ')),ul,' ',E('label',{},_('下行 kbps ')),dl,' ',check,' ',fullcheck]),
 		result
 	]);
 }

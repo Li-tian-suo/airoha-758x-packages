@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='ponwrt-preview-') as tmp:
  (t/'doc.json').write_text(json.dumps(doc))
  (t/'nft').write_text('#!/bin/sh\ncase "$*" in\n "-j list chain inet fw4 forward") cat "$FIXTURE/doc.json" ;;\n "-c -f -") cat > "$FIXTURE/batch"; test ! -e "$FIXTURE/fail" ;;\n *) exit 32 ;;\nesac\n')
  for x in ('ip','nft'):(t/x).chmod(0o755)
- source=rpc.read_text().replace('/usr/share/airoha-qos-compat/app_signatures.json',str(catalog)).replace('/tmp/dhcp.leases',str(t/'leases'))
+ source=rpc.read_text().replace('/usr/share/airoha-qos-compat/app_signatures.json',str(catalog)).replace('/tmp/dhcp.leases',str(t/'leases')).replace('/usr/sbin/airoha-qos-native',str(t/'controller'))
  source=source[:source.index("return {\n\t'luci.airoha-qos-compat':")]
  runner=t/'preview.uc';runner.write_text(source+"printf('%J\\n',preview(json(ARGV[0])));\n")
  good=dict(mac='02:00:00:00:00:01',app_ids=['04056'],up_kbps=1000,down_kbps=768)
@@ -49,4 +49,14 @@ with tempfile.TemporaryDirectory(prefix='ponwrt-preview-') as tmp:
  assert not run(good)['ok'];assert not (t/'batch').exists()
  doc['nftables'][0]['rule']['expr'].pop();(t/'doc.json').write_text(json.dumps(doc))
  (t/'fail').touch();res=run(good);assert not res['ok'] and not res['ready'] and not res['nft_check'],res
+ # Controller RPC is root-only in device; this fixture uses root-mapped test
+ # namespace. The new preflight may only request the check entry, never test.
+ if os.geteuid()==0:
+  (t/'ubus').write_text('#!/bin/sh\n[ "$*" = "call network.interface.wan status" ] || exit 31\nprintf \'%s\\n\' \'{"up":true,"l3_device":"lan1"}\'\n')
+  (t/'controller').write_text('#!/usr/bin/python3\nimport sys,json,os\nassert sys.argv[1]=="check" and len(sys.argv)==3\nr=json.loads(sys.argv[2]);assert r["mac"]=="02:00:00:00:00:01" and r["ipv4"]==["192.0.2.2"] and r["wan"]=="lan1"\nopen(os.environ["FIXTURE"]+"/checked","w").write("check")\nprint(json.dumps(dict(ok=True,ready=False,reason="GUARDED_CHECK_ONLY",old_offload_snapshot_complete=True,old_offload_snapshot_zero=False)))\n')
+  for x in ('ubus','controller'):(t/x).chmod(0o700)
+  runner.write_text(source+"printf('%J\\n',native_check(json(ARGV[0])));\n")
+  p=run(good);assert p['ok'] and not p['ready'] and p['old_offload_snapshot_complete'] and not p['old_offload_snapshot_zero'],p
+  assert (t/'checked').read_text()=='check';(t/'checked').unlink()
+  assert not run(dict(good,mac='02:00:00:00:00:99'))['ok'] and not (t/'checked').exists()
 print('Native RPC, actual allocator, exact scoped payload, nft check invocation and negative paths PASS (fixture commands)')

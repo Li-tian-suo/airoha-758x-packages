@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
-import { readfile, popen } from 'fs';
+import { readfile, popen, lstat } from 'fs';
 import { inventory } from 'airoha_compat.scope_inventory';
 import { load_app_catalog } from 'airoha_compat.qos_hw';
 import { preview_scoped_app_rate } from 'airoha_compat.ponwrt_policy_plan';
@@ -9,6 +9,7 @@ const STATUS = '/proc/airoha_dpi/status';
 const APPS = '/proc/airoha_dpi/apps';
 const NATIVE_STATUS = '/proc/airoha_dpi_native/status';
 const NATIVE_APPS = '/proc/airoha_dpi_native/apps';
+const CONTROLLER = '/usr/sbin/airoha-qos-native';
 const CATALOG = '/usr/share/airoha-qos-compat/app_signatures.json';
 
 function overview() {
@@ -104,11 +105,44 @@ function preview(args) {
 	if(!plan.nft_check) {plan.ok=false;plan.reason='nft validation failed; no rules applied';}
 	return plan;
 }
+/* Read-only exact scope preflight. This RPC cannot invoke test or recover,
+ * never accepts a batch/command, and returns only aggregate snapshot facts. */
+function native_check(args) {
+	let fail=function(reason){ return {ok:false,ready:false,reason}; };
+	let st=lstat(CONTROLLER);
+	if(!st||st.type!='file'||st.uid!=0||!st.perm.user_exec)return fail('CONTROLLER_NOT_INSTALLED');
+	if(type(args.mac)!='string'||type(args.app_ids)!='array'||!length(args.app_ids)||length(args.app_ids)>16)
+		return fail('INVALID_SELECTION');
+	for(let id in args.app_ids)if(type(id)!='string'||!match(id,/^[a-zA-Z0-9_]{1,40}$/))return fail('INVALID_SELECTION');
+	if(type(args.up_kbps)!='int'||type(args.down_kbps)!='int'||args.up_kbps<0||args.up_kbps>10000000||args.down_kbps<0||args.down_kbps>10000000||!(args.up_kbps||args.down_kbps))return fail('INVALID_SELECTION');
+	let inv=devices(), selected=null;
+	if(!inv.ok)return fail('OWNER_INVENTORY_UNAVAILABLE');
+	for(let h in inv.devices)if(h.mac==args.mac)selected=h;
+	if(!selected||!selected.previewable)return fail('OWNER_INVENTORY_CHANGED');
+	let wan_raw=output(['ubus','call','network.interface.wan','status']),wan;
+	if(wan_raw==null)return fail('WAN_UNAVAILABLE');
+	try {wan=json(wan_raw);}catch(e){return fail('WAN_UNAVAILABLE');}
+	if(type(wan)!='object'||wan.up!==true||type(wan.l3_device)!='string')return fail('WAN_UNAVAILABLE');
+	let req={mac:selected.mac,ipv4:selected.ipv4,ipv6:selected.ipv6,wan:wan.l3_device,
+		app_ids:args.app_ids,up_kbps:args.up_kbps,down_kbps:args.down_kbps,seconds:10,accept_exact_snapshot:true};
+	let p=popen(['timeout','-k','2','25',CONTROLLER,'check',sprintf('%J',req)],'r');
+	if(!p)return fail('CONTROLLER_UNAVAILABLE');
+	let raw=p.read(65537), rc=p.close(), out;
+	if(type(raw)!='string'||length(raw)>65536)return fail('CONTROLLER_CHECK_TIMEOUT_OR_UNAVAILABLE');
+	try{out=json(raw);}catch(e){return fail('CONTROLLER_CHECK_FAILED');}
+	if(type(out)!='object'||out.ready!==false)return fail('CONTROLLER_RESPONSE_INVALID');
+	return {ok:rc==0&&out.ok===true,ready:false,
+		reason:type(out.reason)=='string'&&match(out.reason,/^[A-Z0-9_]{1,100}$/)?out.reason:'CONTROLLER_CHECK_FAILED',
+		old_offload_snapshot_complete:out.old_offload_snapshot_complete===true,
+		old_offload_snapshot_zero:out.old_offload_snapshot_zero===true,
+		snapshot_only:true};
+}
 return {
 	'luci.airoha-qos-compat': {
 		overview: { call: function() { return overview(); } },
 		devices: { call: function() { return devices(); } },
 		catalog: { call: function() { return catalog_options(); } },
-		preview: { args: {mac:'',app_ids:[],up_kbps:0,down_kbps:0}, call: function(req) { return preview(req.args); } }
+		preview: { args: {mac:'',app_ids:[],up_kbps:0,down_kbps:0}, call: function(req) { return preview(req.args); } },
+		native_check: { args: {mac:'',app_ids:[],up_kbps:0,down_kbps:0}, call: function(req) { return native_check(req.args); } }
 	}
 };

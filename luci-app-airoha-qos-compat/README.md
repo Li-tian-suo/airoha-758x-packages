@@ -10,3 +10,6 @@ For the standalone unsigned inspection APK, run the build script in an isolated 
 
 ## Native scoped profile status (r3)
 The read-only view recognises the separately built `airoha_dpi_native` module and distinguishes native, legacy, unloaded and module-conflict states. Native interface readiness, explicit arm flag, gate flag and owner-identity misses are actual kernel counters, not proof of physical enforcement. If both modules are present, refuse mixed counters. No activation RPC or hardware write access is exposed. The scoped module is disarmed by default and requires a separate verified transaction controller.
+
+## Controller preflight (r4)
+The read-only native preflight button uses the installed bounded-test controller's fixed `check` entry only. It rechecks the current owner snapshot, policy compiler, full nft generation and the guarded check-only batch, plus aggregate CT/PPE old-flow snapshot. It does not install gates, load modules or arm limits. The controller package is optional for the older preview.

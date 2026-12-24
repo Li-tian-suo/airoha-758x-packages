@@ -17,7 +17,8 @@ const data={
  overview:{counters:{},apps:[],catalog_count:378},
  devices:{ok:true,devices:[host],complete:false,reason:'Observed only'},
  catalog:{apps:[{id:'04056',name:'Bilibili',domains:6},{id:'01004',name:'Generic port',domains:0}]},
- preview:{ok:true,ready:false,nft_check:true,group:11,rate:{ul_kbps:1000,dl_kbps:768},domains:['bilibili.com'],omitted_port_only_selectors:6,scope:{batch:'fixture only'}}
+ preview:{ok:true,ready:false,nft_check:true,group:11,rate:{ul_kbps:1000,dl_kbps:768},domains:['bilibili.com'],omitted_port_only_selectors:6,scope:{batch:'fixture only'}},
+ native_check:{ok:true,ready:false,old_offload_snapshot_complete:true,old_offload_snapshot_zero:false}
 };
 const rpc={declare(d){assert.equal(d.object,'luci.airoha-qos-compat');return (...args)=>{calls.push([d.method,...args]);return Promise.resolve(data[d.method]);};}};
 const app=new Function('view','rpc','poll','dom','ui','E','_',code)({extend:x=>x},rpc,{add(){}},{content(n,c){n.children=Array.isArray(c)?c:[c];}},{createHandlerFn(_ctx,fn){return fn;}},E,s=>s);
@@ -31,6 +32,8 @@ const app=new Function('view','rpc','poll','dom','ui','E','_',code)({extend:x=>x
  single.value=host.mac;single.events.change();mult.selectedOptions=[mult.children[0]];
  await check.attrs.click();assert.deepEqual(calls.find(c=>c[0]==='preview'),['preview',host.mac,['04056'],1000,768]);
  assert(nodes.some(n=>n.tag==='p'&&n.children.some(c=>typeof c==='string'&&c.includes('nft -c: PASS'))));
- assert(calls.every(c=>['overview','devices','catalog','preview'].includes(c[0])));
+ const full=nodes.find(n=>n.tag==='button'&&n.children.includes('原生完整预检（只读）'));assert(full);await full.attrs.click();
+ assert.deepEqual(calls.find(c=>c[0]==='native_check'),['native_check',host.mac,['04056'],1000,768]);
+ assert(calls.every(c=>['overview','devices','catalog','preview','native_check'].includes(c[0])));
  console.log('LuCI actual load/render/input validation/preview RPC PASS');
 })().catch(e=>{console.error(e);process.exit(1);});

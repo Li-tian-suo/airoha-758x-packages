@@ -17,8 +17,8 @@ function overlap(a,b) {
 	       (length(b)>length(a) && substr(b,length(b)-length(a)-1) == '.'+a);
 }
 
-export function preview_scoped_app_rate(doc, addresses4, addresses6, catalog, oaf, app_ids, ul, dl) {
-	let gate = plan_flow_gate(doc, addresses4, addresses6);
+export function preview_scoped_app_rate(doc, addresses4, addresses6, catalog, oaf, app_ids, ul, dl, txid) {
+	let gate = plan_flow_gate(doc, addresses4, addresses6, txid);
 	if (!gate.ok)
 		return err(gate.reason);
 	if (!rates_ok(ul) || !rates_ok(dl) || !(ul || dl))
