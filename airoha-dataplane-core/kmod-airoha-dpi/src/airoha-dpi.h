@@ -499,6 +499,9 @@ void dpi_audit_emit(const struct dpi_tuple_key *key, const u8 *lan_mac,
 struct dpi_flow_entry *dpi_flow_lookup_locked(const struct dpi_tuple_key *key, u32 hash, struct nf_conn *ct);
 struct dpi_flow_entry *dpi_flow_upsert_locked(const struct dpi_tuple_key *key, u32 hash, struct nf_conn *ct);
 bool dpi_ct_supported_zone(const struct nf_conn *ct);
+int dpi_scope_init(void);
+bool dpi_scope_match_ct(const struct nf_conn *ct);
+unsigned int dpi_scope_count(bool v6);
 bool dpi_ct_state_admit(struct nf_conn *ct, u32 *bits);
 u32 dpi_ct_state_peek(struct nf_conn *ct);
 void dpi_ct_state_sweep(u8 epoch, bool keep_blocked, bool clear_done);

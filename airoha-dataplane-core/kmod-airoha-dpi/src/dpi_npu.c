@@ -69,6 +69,10 @@ static int dpi_npu_acquire(struct dpi_npu_handle *h)
 
 	memset(h, 0, sizeof(*h));
 	h->hart = -1;
+#ifndef AIROHA_QOS_VERIFIED_OPENNPU_RPC
+	/* No validated mailbox ABI with the existing Clanker/98K firmware. */
+	return -EOPNOTSUPP;
+#endif
 
 	h->find_fn = symbol_get(airoha_npu_find_hart_by_role);
 	if (!h->find_fn)

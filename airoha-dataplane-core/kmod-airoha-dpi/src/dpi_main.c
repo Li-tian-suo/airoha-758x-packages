@@ -2498,6 +2498,8 @@ static unsigned int dpi_dns_local_in_hook(void *priv, struct sk_buff *skb,
 	struct dpi_tuple_key key;
 	u8 mac[ETH_ALEN];
 	bool has_mac;
+	enum ip_conntrack_info ctinfo;
+	struct nf_conn *ct;
 
 	if (!READ_ONCE(dpi_cfg.audit_enabled) || !READ_ONCE(dpi_cfg.audit_dns))
 		return NF_ACCEPT;
@@ -2505,6 +2507,9 @@ static unsigned int dpi_dns_local_in_hook(void *priv, struct sk_buff *skb,
 	if (!skb || !state || !state->in || dpi_is_wan_ifname(state->in->name) ||
 	    (skb->dev && dpi_is_wan_ifname(skb->dev->name)) ||
 	    (state->in->flags & IFF_LOOPBACK))
+		return NF_ACCEPT;
+	ct = nf_ct_get(skb, &ctinfo);
+	if (!ct || ctinfo == IP_CT_UNTRACKED || !dpi_scope_match_ct(ct))
 		return NF_ACCEPT;
 
 	local_bh_disable();
@@ -2615,7 +2620,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 
 	ct = nf_ct_get(skb, &ctinfo);
-	if (!ct || ctinfo == IP_CT_UNTRACKED || !dpi_ct_supported_zone(ct) || nf_ct_is_dying(ct))
+	if (!ct || ctinfo == IP_CT_UNTRACKED || !dpi_scope_match_ct(ct))
 		return NF_ACCEPT;
 
 	ot = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
@@ -4166,6 +4171,9 @@ static int __init airoha_dpi_init(void)
 	u32 i;
 	int ret;
 
+	ret = dpi_scope_init();
+	if (ret)
+		return ret;
 	dpi_hash_seed = get_random_u32();
 	for (i = 0; i < DPI_FLOW_HASH_BUCKETS; i++)
 		INIT_HLIST_HEAD(&dpi_flow_ht[i]);

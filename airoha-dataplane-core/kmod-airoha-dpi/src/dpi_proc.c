@@ -174,6 +174,8 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "audit_ring_cap=%u\n", DPI_AUDIT_RING_SIZE);
 	seq_printf(m, "pkts_inspected=%lld\n", atomic64_read(&dpi_st.pkts_inspected));
 	seq_printf(m, "private_state_entries=%u\n", dpi_ct_state_entries());
+	seq_printf(m, "scope_ipv4_count=%u\n", dpi_scope_count(false));
+	seq_printf(m, "scope_ipv6_count=%u\n", dpi_scope_count(true));
 	seq_printf(m, "private_state_admission_failures=%llu\n", (unsigned long long)dpi_ct_state_dropped_admissions());
 	seq_printf(m, "flows_classified=%lld\n", atomic64_read(&dpi_st.flows_classified));
 	seq_printf(m, "sni_hits=%lld\n", atomic64_read(&dpi_st.sni_hits));
@@ -833,6 +835,7 @@ static ssize_t reclassify_write(struct file *file, const char __user *ubuf,
 		return -ENOENT;
 
 	ct = nf_ct_tuplehash_to_ctrack(h);
+	if (!dpi_scope_match_ct(ct)) { nf_ct_put(ct); return -EPERM; }
 	{
 		u32 bits;
 		if (!dpi_ct_state_admit(ct, &bits)) { nf_ct_put(ct); return -ENOMEM; }
