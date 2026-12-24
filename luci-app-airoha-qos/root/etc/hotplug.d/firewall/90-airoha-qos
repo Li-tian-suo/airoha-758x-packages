@@ -1,4 +1,6 @@
 #!/bin/sh
+# Compatibility stage: no automatic hardware or firewall changes.
+exit 0
 # SPDX-License-Identifier: GPL-2.0-only
 # Re-apply mangle chain, host blocks, and DPI flow offload gate after fw4 reload.
 

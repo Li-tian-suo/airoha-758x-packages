@@ -1,4 +1,6 @@
 #!/bin/sh
+# Compatibility stage: no automatic hardware or firewall changes.
+exit 0
 # SPDX-License-Identifier: GPL-2.0-only
 # Re-apply per-port shaping/scheduling when an Airoha Ethernet or PON interface comes up.
 

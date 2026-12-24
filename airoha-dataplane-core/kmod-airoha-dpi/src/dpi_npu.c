@@ -51,7 +51,8 @@ static u32 dpi_npu_pending;
 static struct delayed_work dpi_npu_audit_work;
 static struct delayed_work dpi_npu_sync_work;
 
-static bool npu_offload_enabled = true;
+/* PonWrt Clanker/98K RPC contract not established. */
+static bool npu_offload_enabled = false;
 static bool dpi_npu_stopping;
 
 static u64 host_batches_sent;

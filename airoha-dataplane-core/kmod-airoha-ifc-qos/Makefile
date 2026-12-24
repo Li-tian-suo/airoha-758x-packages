@@ -14,7 +14,7 @@ define KernelPackage/airoha-ifc-qos
   DEPENDS:=@TARGET_airoha
   MAINTAINER:=Airoha Open SoC Clean-Room Project
   FILES:=$(PKG_BUILD_DIR)/airoha_ifc_qos.ko
-  AUTOLOAD:=$(call AutoProbe,airoha_ifc_qos)
+  # No automatic loading in compatibility candidate.
 endef
 
 define KernelPackage/airoha-ifc-qos/description

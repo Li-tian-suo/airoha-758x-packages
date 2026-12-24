@@ -14,7 +14,10 @@
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
+/* Existing PonWrt lacks the optional crysister ACNT bus interface. */
+#if __has_include(<linux/airoha_soc_bus.h>)
 #include <linux/airoha_soc_bus.h>
+#endif
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/tcp.h>

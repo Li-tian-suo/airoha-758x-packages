@@ -14,7 +14,7 @@ define KernelPackage/airoha-dpi
   DEPENDS:=@TARGET_airoha +kmod-nf-conntrack +kmod-nf-flow
   MAINTAINER:=Airoha Open SoC Clean-Room Project
   FILES:=$(PKG_BUILD_DIR)/airoha_dpi.ko
-  AUTOLOAD:=$(call AutoLoad,65,airoha_dpi)
+  # No automatic loading in compatibility candidate.
 endef
 
 define KernelPackage/airoha-dpi/description

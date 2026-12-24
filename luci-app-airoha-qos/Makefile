@@ -24,52 +24,7 @@ define Package/luci-app-airoha-qos/conffiles
 /etc/airoha-qos/app_signatures.json
 endef
 
-define Package/luci-app-airoha-qos/postinst
-#!/bin/sh
-if [ -z "$${IPKG_INSTROOT}" ]; then
-	for f in /usr/bin/airoha-qos-probe \
-		 /usr/share/rpcd/ucode/luci.airoha-qos \
-		 /usr/libexec/airoha-qos-apply \
-		 /usr/libexec/airoha-qos-scheduler \
-		 /usr/libexec/airoha-qos-autorate \
-		 /usr/libexec/airoha-qos-fw4-include \
-		 /usr/libexec/airoha-audit-logger \
-		 /usr/libexec/airoha-audit-syslog \
-		 /etc/init.d/airoha-audit-syslog \
-		 /usr/libexec/airoha-audit-nas \
-		 /etc/init.d/airoha-audit-nas \
-		 /etc/init.d/airoha-qos \
-		 /etc/init.d/airoha-qos-sched \
-		 /etc/hotplug.d/iface/90-airoha-qos \
-		 /etc/hotplug.d/firewall/90-airoha-qos; do
-		[ -f "$$f" ] && chmod 0755 "$$f"
-	done
-	[ -f /etc/config/airoha_audit_nas ] && chmod 0600 /etc/config/airoha_audit_nas
-	for f in qos.uc qos_hw.uc qos_probe.uc audit_event.uc qos_syslog.uc qos_nas.uc; do
-		[ -f "/usr/share/ucode/airoha/$$f" ] && chmod 0644 "/usr/share/ucode/airoha/$$f"
-	done
-	[ -f /usr/share/airoha-qos/app_signatures.json ] && chmod 0644 /usr/share/airoha-qos/app_signatures.json
-	[ -f /usr/share/airoha-qos/custom_oaf.cfg ] && chmod 0644 /usr/share/airoha-qos/custom_oaf.cfg
-	rm -f /usr/libexec/airoha-qos-dpi-apply
-	rm -f /tmp/luci-indexcache.*
-	rm -rf /tmp/luci-modulecache/
-	/etc/init.d/rpcd reload 2>/dev/null || true
-	/etc/init.d/airoha-qos enable 2>/dev/null || true
-	/etc/init.d/airoha-qos reload 2>/dev/null || true
-fi
-exit 0
-endef
 
-define Package/luci-app-airoha-qos/prerm
-#!/bin/sh
-if [ -z "$${IPKG_INSTROOT}" ] && [ "$${PKG_UPGRADE}" != 1 ]; then
-	/etc/init.d/airoha-qos stop 2>/dev/null || true
-	rm -f /etc/nftables.d/90-airoha-qos.nft
-	uci -q delete firewall.airoha_qos && uci commit firewall 2>/dev/null || true
-	/etc/init.d/firewall reload 2>/dev/null || true
-fi
-exit 0
-endef
 
 include $(TOPDIR)/feeds/luci/luci.mk
 
