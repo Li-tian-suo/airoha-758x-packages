@@ -1,0 +1,7 @@
+# Scoped conntrack offload probe
+
+Offline candidate for the PonWrt activation boundary. `airoha-qos-ct-scope-probe ADDRESS` accepts one exact IPv4/global IPv6/ULA address. Two kernel-filtered CT_GET netlink dumps independently match original and reply source, never delete or mutate connections and never print tuple/address data. The tool rejects unsupported, interrupted, truncated, malformed or unfiltered replies (including mismatched source). Success prints aggregate per-direction counts and exits 0 when no IPS_OFFLOAD/IPS_HW_OFFLOAD flags were seen, 1 if any were seen, 2 for wrong input, 3 for incomplete/unverified dump.
+
+Counts are per-direction, not unique totals. An empty snapshot does **not** prove complete device inventory, an active offload admission gate, or vendor PPE state without conntrack. Activation must validate all those separately, including two consecutive complete zero snapshots after the admission gate, with no global flush. This candidate has no service, no execution by LuCI, and does not enable limits.
+
+Source protocol: Linux v6.18 `net/netfilter/nf_conntrack_netlink.c` and `net/netfilter/nf_internals.h` (source filter bit 0 in native endianness); `CTA_STATUS` returns network-endian flags. Native fixture tests cover request shape, response direction/scope, software and hardware bits, interrupted/truncated/duplicate/missing attrs and invalid completion. Hardware and target toolchain verification remain pending.
