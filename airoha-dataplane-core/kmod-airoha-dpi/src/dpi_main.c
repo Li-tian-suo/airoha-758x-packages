@@ -1296,9 +1296,9 @@ void dpi_group_clear_all(void)
 		e->ext_ul_bytes = 0;
 		e->ext_dl_pkts = 0;
 		e->ext_dl_bytes = 0;
+		atomic_and((int)~BIT(g), &dpi_rate_grp_mask);
 		spin_unlock_bh(&e->lock);
 	}
-	atomic_set(&dpi_rate_grp_mask, 0);
 	dpi_hw_acnt_clear_g0_all();
 }
 
@@ -1316,9 +1316,9 @@ void dpi_group_clear_rates(void)
 		e->ul_last_ns = 0;
 		e->dl_tokens = 0;
 		e->dl_last_ns = 0;
+		atomic_and((int)~BIT(g), &dpi_rate_grp_mask);
 		spin_unlock_bh(&e->lock);
 	}
-	atomic_set(&dpi_rate_grp_mask, 0);
 }
 
 void dpi_group_reset_counters(void)
@@ -1395,12 +1395,12 @@ bool dpi_group_set_rate(u8 grp, u32 ul_kbps, u32 dl_kbps)
 		e->dl_tokens = dl_kbps ? dpi_tb_burst(dl_kbps) : 0;
 		e->dl_last_ns = dl_kbps ? now_ns : 0;
 	}
-	spin_unlock_bh(&e->lock);
-
+	/* Publish the mask in the same lock transaction as the rates. */
 	if (ul_kbps > 0 || dl_kbps > 0)
 		atomic_or((int)BIT(grp), &dpi_rate_grp_mask);
 	else
 		atomic_and((int)~BIT(grp), &dpi_rate_grp_mask);
+	spin_unlock_bh(&e->lock);
 
 	return (ul_kbps > 0 || dl_kbps > 0) &&
 	       (old_ul != ul_kbps || old_dl != dl_kbps);
@@ -1611,104 +1611,65 @@ void dpi_host_limits_del(const u8 *mac)
 }
 
 /*
- * Returns:
- *   1 = MAC matched and packet admitted (counters updated; tokens deducted if rate > 0)
- *   0 = MAC not in host_limits table
- *  -1 = MAC matched and packet dropped (drop counter incremented)
+ * Combined host/group transaction. Lock order is host-limit table -> group;
+ * no group-locked path takes the host lock. Evaluate host tokens locally
+ * and commit them only after the group admits the packet. A concurrent
+ * policy reset/removal can no longer receive a refund for an old entry.
  */
-static int dpi_host_meter_pkt(const u8 *mac, bool is_ul, u32 pkt_len)
+static bool dpi_meter_pkt(const u8 *mac, bool host_active, u8 grp,
+			  bool is_ul, u32 pkt_len)
 {
 	struct dpi_host_limit_entry *h;
-	u64 now_ns;
+	u64 tokens, last_ns;
 	u32 kbps;
-	bool ok = true;
+	bool ok;
+
+	if (!host_active || !mac)
+		return dpi_group_meter_pkt(grp, is_ul, pkt_len);
 
 	spin_lock_bh(&dpi_host_lim_lock);
 	h = dpi_host_lim_find_locked(mac);
 	if (!h) {
 		spin_unlock_bh(&dpi_host_lim_lock);
-		return 0;
+		return dpi_group_meter_pkt(grp, is_ul, pkt_len);
 	}
+
 	kbps = is_ul ? h->up_kbps : h->down_kbps;
-	if (kbps > 0) {
-		now_ns = ktime_get_ns();
-		if (is_ul)
-			ok = dpi_tb_consume(&h->tx_tokens, &h->tx_last_ns,
-					    kbps, pkt_len, now_ns);
-		else
-			ok = dpi_tb_consume(&h->rx_tokens, &h->rx_last_ns,
-					    kbps, pkt_len, now_ns);
-		if (!ok) {
-			if (is_ul)
-				h->tx_drops++;
-			else
-				h->rx_drops++;
-			spin_unlock_bh(&dpi_host_lim_lock);
-			return -1;
+	tokens = is_ul ? h->tx_tokens : h->rx_tokens;
+	last_ns = is_ul ? h->tx_last_ns : h->rx_last_ns;
+	ok = dpi_tb_consume(&tokens, &last_ns, kbps, pkt_len, ktime_get_ns());
+	if (!ok) {
+		/* Keep the refill, but do not charge or count a dropped packet. */
+		if (is_ul) {
+			h->tx_tokens = tokens;
+			h->tx_last_ns = last_ns;
+			h->tx_drops++;
+		} else {
+			h->rx_tokens = tokens;
+			h->rx_last_ns = last_ns;
+			h->rx_drops++;
 		}
+		spin_unlock_bh(&dpi_host_lim_lock);
+		return false;
+	}
+
+	/* Hold the same host entry across group admission and credit commit. */
+	if (!dpi_group_meter_pkt(grp, is_ul, pkt_len)) {
+		spin_unlock_bh(&dpi_host_lim_lock);
+		return false;
 	}
 	if (is_ul) {
+		h->tx_tokens = tokens;
+		h->tx_last_ns = last_ns;
 		h->tx_pkts++;
 		h->tx_bytes += pkt_len;
 	} else {
+		h->rx_tokens = tokens;
+		h->rx_last_ns = last_ns;
 		h->rx_pkts++;
 		h->rx_bytes += pkt_len;
 	}
 	spin_unlock_bh(&dpi_host_lim_lock);
-	return 1;
-}
-
-static void dpi_host_refund_pkt(const u8 *mac, bool is_ul, u32 pkt_len)
-{
-	struct dpi_host_limit_entry *h;
-	u32 kbps;
-	u64 burst;
-
-	spin_lock_bh(&dpi_host_lim_lock);
-	h = dpi_host_lim_find_locked(mac);
-	if (h) {
-		kbps = is_ul ? h->up_kbps : h->down_kbps;
-		if (kbps > 0) {
-			burst = dpi_tb_burst(kbps);
-			if (is_ul)
-				h->tx_tokens = min_t(u64, burst, h->tx_tokens + (u64)pkt_len * NSEC_PER_SEC);
-			else
-				h->rx_tokens = min_t(u64, burst, h->rx_tokens + (u64)pkt_len * NSEC_PER_SEC);
-		}
-		if (is_ul) {
-			if (h->tx_pkts > 0)
-				h->tx_pkts--;
-			if (h->tx_bytes >= pkt_len)
-				h->tx_bytes -= pkt_len;
-		} else {
-			if (h->rx_pkts > 0)
-				h->rx_pkts--;
-			if (h->rx_bytes >= pkt_len)
-				h->rx_bytes -= pkt_len;
-		}
-	}
-	spin_unlock_bh(&dpi_host_lim_lock);
-}
-
-static bool dpi_meter_pkt(const u8 *mac, bool host_active, u8 grp,
-			  bool is_ul, u32 pkt_len)
-{
-	bool host_matched = false;
-
-	if (host_active) {
-		int hres = dpi_host_meter_pkt(mac, is_ul, pkt_len);
-
-		if (hres < 0)
-			return false;
-		host_matched = (hres > 0);
-	}
-	if (grp > 0 && grp <= DPI_AUDIT_GRP_MAX) {
-		if (!dpi_group_meter_pkt(grp, is_ul, pkt_len)) {
-			if (host_matched)
-				dpi_host_refund_pkt(mac, is_ul, pkt_len);
-			return false;
-		}
-	}
 	return true;
 }
 

@@ -8,8 +8,8 @@ bucket=s[s.index('static inline u64 dpi_tb_burst('):s.index('bool dpi_grp_is_rat
 skb=(root/'dpi_rate_lab_skb.c').read_text()
 metadata=skb[skb.index('int dpi_rate_charge_metadata('):skb.index('/* This helper is valid')]
 assert s.count('dpi_meter_skb(')==7, 'all six native forwarding call sites plus declaration'
-assert 'h->tx_tokens + (u64)pkt_len * NSEC_PER_SEC' in s
-assert 'h->rx_tokens + (u64)pkt_len * NSEC_PER_SEC' in s
+assert 'dpi_host_refund_pkt(' not in s
+assert 'if (!dpi_group_meter_pkt(grp, is_ul, pkt_len))' in s
 stub=r"""
 #include <assert.h>
 #include <stdbool.h>
