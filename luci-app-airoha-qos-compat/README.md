@@ -7,3 +7,6 @@ Select a currently observed LAN device (MAC, IPv4 and IPv6 snapshot), catalog ap
 The build stages only the upstream pure Ucode compiler/parser into its own namespace, never the original apply service. A separate experimental APK can be built with scripts/build-ponwrt-compat-inspection-apk.py.
 
 For the standalone unsigned inspection APK, run the build script in an isolated root-mapped user namespace or fakeroot so all package metadata is root:root. A normal non-root build intentionally fails. Standard firmware package builds use the OpenWrt package tooling.
+
+## Native scoped profile status (r3)
+The read-only view recognises the separately built `airoha_dpi_native` module and distinguishes native, legacy, unloaded and module-conflict states. Native interface readiness, explicit arm flag, gate flag and owner-identity misses are actual kernel counters, not proof of physical enforcement. If both modules are present, refuse mixed counters. No activation RPC or hardware write access is exposed. The scoped module is disarmed by default and requires a separate verified transaction controller.

@@ -7,10 +7,15 @@ import { preview_scoped_app_rate } from 'airoha_compat.ponwrt_policy_plan';
 
 const STATUS = '/proc/airoha_dpi/status';
 const APPS = '/proc/airoha_dpi/apps';
+const NATIVE_STATUS = '/proc/airoha_dpi_native/status';
+const NATIVE_APPS = '/proc/airoha_dpi_native/apps';
 const CATALOG = '/usr/share/airoha-qos-compat/app_signatures.json';
 
 function overview() {
-	let st = readfile(STATUS);
+	let legacy = readfile(STATUS), native = readfile(NATIVE_STATUS);
+	let conflict = !!legacy && !!native;
+	let st = conflict ? null : (native || legacy);
+	let profile = conflict ? 'conflict' : native ? 'native' : legacy ? 'legacy' : 'unloaded';
 	let values = {};
 	let apps = [];
 	if (st) {
@@ -19,13 +24,14 @@ function overview() {
 			'sni_hits', 'quic_hits', 'oaf_hits', 'private_state_entries',
 			'private_state_admission_failures', 'rate_shadow_seen',
 			'rate_shadow_unknown_identity', 'rate_shadow_down_would_drop_bytes',
+			'native_pair_ready', 'native_armed', 'native_effective', 'native_identity_misses',
 			'rate_shadow_up_would_drop_bytes'];
 		for (let line in split(st, '\n')) {
 			let kv = match(line, /^([a-z_][a-z0-9_]+)=([0-9]+)$/);
 			if (kv && index(allowed, kv[1]) >= 0)
 				values[kv[1]] = kv[2];
 		}
-		for (let line in split(readfile(APPS) || '', '\n')) {
+		for (let line in split(readfile(profile=='native' ? NATIVE_APPS : APPS) || '', '\n')) {
 			let f = split(line, '\t');
 			if (length(f) >= 10 && match(f[0], /^[0-9]+$/) &&
 			    match(f[1], /^[a-zA-Z0-9_]+$/) &&
@@ -48,7 +54,9 @@ function overview() {
 		} catch (e) { }
 	}
 	return { available: !!st, counters: values, apps, catalog_available,
-		catalog_count, catalog_version, physical_enforcement: false,
+		catalog_count, catalog_version, module_profile:profile, module_conflict:conflict,
+		native_kernel_effective:profile=='native' && values.native_pair_ready=='1' && values.native_armed=='1' && values.native_effective=='1',
+		physical_enforcement: false,
 		hardware_telemetry: false, mode: 'read_only' };
 }
 /* All argv arrays are fixed constants; no user string is executed. nft -c

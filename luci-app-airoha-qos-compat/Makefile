@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-airoha-qos-compat
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 LUCI_TITLE:=Airoha QoS - PonWrt compatibility diagnostics
 LUCI_DESCRIPTION:=Native recognition, device inventory and scoped app-rate preview; no activation.

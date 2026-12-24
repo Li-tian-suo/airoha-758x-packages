@@ -21,8 +21,8 @@ with tempfile.TemporaryDirectory(prefix="qos-compat-rpc-") as tmp:
  # Compile actual, unchanged production RPC program.
  subprocess.run([*ucmd,"-c,dynlink=fs","-o",str(t/"compiled.uc"),str(rpc)],check=True)
  # Substitute isolated fixture paths only; execute the same actual parser.
- status=t/"status";apps=t/"apps"
- s=source.replace("/proc/airoha_dpi/status",str(status)).replace("/proc/airoha_dpi/apps",str(apps)).replace("/usr/share/airoha-qos-compat/app_signatures.json",str(catalog))
+ status=t/"status";apps=t/"apps";native=t/"native_status";native_apps=t/"native_apps"
+ s=source.replace("/proc/airoha_dpi/status",str(status)).replace("/proc/airoha_dpi/apps",str(apps)).replace("/proc/airoha_dpi_native/status",str(native)).replace("/proc/airoha_dpi_native/apps",str(native_apps)).replace("/usr/share/airoha-qos-compat/app_signatures.json",str(catalog))
  s=s[:s.index("return {\n\t'luci.airoha-qos-compat':")]+"""printf('%J\\n', overview());\n"""
  f=t/"test.uc";f.write_text(s)
  def run():
@@ -37,4 +37,12 @@ with tempfile.TemporaryDirectory(prefix="qos-compat-rpc-") as tmp:
  assert "invalid_metric" not in res["counters"] and "rate_shadow_seen" not in res["counters"]
  assert res["apps"]==[{"id":"oaf_22002","name":"Bilibili","hits":"3","observed_bytes":"2176"}]
  assert res["hardware_telemetry"] is False and res["physical_enforcement"] is False
+ native.write_text("native_pair_ready=1\nnative_armed=0\nnative_effective=0\nnative_identity_misses=2\n")
+ conflict=run();assert conflict["module_conflict"] and not conflict["available"] and conflict["apps"]==[]
+ status.unlink();native_apps.write_text(apps.read_text())
+ n=run();assert n["module_profile"]=="native" and not n["native_kernel_effective"] and n["counters"]["native_identity_misses"]=="2"
+ native.write_text("native_pair_ready=1\nnative_armed=1\nnative_effective=1\n")
+ n=run();assert n["native_kernel_effective"] and not n["physical_enforcement"]
+ native.write_text("native_pair_ready=0\nnative_armed=1\nnative_effective=1\n")
+ assert not run()["native_kernel_effective"]
 print("Native ucode compile/runtime: catalog 378, absent module, real counter filtering, app rows and no hardware claim PASS")

@@ -67,51 +67,49 @@ function renderPolicy(inv, cat) {
 		result
 	]);
 }
-function value(v) { return v == null ? '��' : String(v); }
+function value(v) { return v == null ? '—' : String(v); }
 
 return view.extend({
 	load: function() { return Promise.all([overview(), devices(), catalog()]); },
 	render: function(data) {
-		var container = E('div'), policy=renderPolicy(data[1],data[2]), page=E('div',{},[container,policy]);
+		var container=E('div'), policy=renderPolicy(data[1],data[2]), page=E('div',{},[container,policy]);
 		function show(d) {
-			var c = d.counters || {};
-			var pairs = [
-				[_('������汾'), d.catalog_version],
-				[_('ԭʼӦ�ÿ���Ŀ'), d.catalog_count],
-				[_('��ǰ������Ӧ��'), c.apps_count],
-				[_('��������'), c.dom_rules],
-				[_('��������'), c.sig_rules],
-				[_('�ѷ�������'), c.flows_classified],
-				[_('TLS SNI ����'), c.sni_hits],
-				[_('QUIC ����'), c.quic_hits],
-				[_('HTTP Host ����'), c.http_hits],
-				[_('��������'), c.oaf_hits],
-				[_('˽�� CT ״̬'), c.private_state_entries],
-				[_('˽��״̬����ʧ��'), c.private_state_admission_failures]
+			var c=d.counters||{};
+			var profiles={native:'原生隔离模块',legacy:'旧兼容模块',unloaded:'未加载',conflict:'模块冲突'};
+			var pairs=[
+				[_('模块'), profiles[d.module_profile]||'未知'],
+				[_('原始特征库版本'), d.catalog_version],
+				[_('原始应用库条目'),d.catalog_count],
+				[_('当前已载入应用'), c.apps_count],
+				[_('域名规则'),c.dom_rules],[_('签名规则'),c.sig_rules],
+				[_('已分类流量'),c.flows_classified],
+				[_('TLS SNI 命中'),c.sni_hits],[_('QUIC 命中'),c.quic_hits],[_('HTTP Host 命中'),c.http_hits],[_('特征命中'),c.oaf_hits],
+				[_('私有连接状态'),c.private_state_entries],[_('私有状态容量失败'),c.private_state_admission_failures]
 			];
-			var rows = [E('tr', { 'class': 'tr table-titles' }, [E('th', { 'class': 'th' }, _('ָ��')), E('th', { 'class': 'th' }, _('ʵ��ֵ'))])];
-			for (var i = 0; i < pairs.length; i++)
-				rows.push(E('tr', { 'class': 'tr' }, [E('td', { 'class': 'td' }, pairs[i][0]), E('td', { 'class': 'td' }, value(pairs[i][1]))]));
-			var apps = [E('tr', { 'class': 'tr table-titles' }, [E('th', {}, _('Ӧ��')), E('th', {}, _('����')), E('th', {}, _('�ѹ۲��ֽ�'))])];
-			(d.apps || []).forEach(function(a) {
-				apps.push(E('tr', { 'class': 'tr' }, [E('td', {}, String(a.name || a.id)), E('td', {}, value(a.hits)), E('td', {}, value(a.observed_bytes))]));
+			if(d.module_profile==='native'){
+				pairs.push([_('接口对有效'), c.native_pair_ready==='1'?'是':c.native_pair_ready==='0'?'否':'未知']);
+				pairs.push([_('内核武装状态'), c.native_armed==='1'?'已武装':c.native_armed==='0'?'未武装':'未知']);
+				pairs.push([_('内核闸门'),d.native_kernel_effective?'打开':'未打开']);
+				pairs.push([_('设备身份不符/未知，跳过处理'), c.native_identity_misses]);
+			}
+			var rows=[E('tr',{'class':'tr table-titles'},[E('th',{'class':'th'},_('指标')),E('th',{'class':'th'},_('实测值'))])];
+			pairs.forEach(function(a){rows.push(E('tr',{'class':'tr'},[E('td',{'class':'td'},a[0]),E('td',{'class':'td'},value(a[1]))]));});
+			var apps=[E('tr',{'class':'tr table-titles'},[E('th',{},_('应用')),E('th',{},_('命中')),E('th',{},_('观察字节'))])];
+			(d.apps||[]).forEach(function(a){
+				apps.push(E('tr',{'class':'tr'},[E('td',{},String(a.name||a.id)),E('td',{},value(a.hits)),E('td',{},value(a.observed_bytes))]));
 			});
-			if (apps.length === 1)
-				apps.push(E('tr', {}, E('td', { 'colspan': 3 }, _('����ʶ����'))));
-			dom.content(container, [
-				E('h2', {}, _('Airoha �������� �� PonWrt ���ݲ���')),
-				E('div', { 'class': 'alert-message warning' }, _('ֻ��������ڡ�����������Ӳ�� QoS ��δ���գ�δ���á�����·�������ƹ�����ͳ�ƣ�δ֪�������㡣')),
-				E('p', {}, d.available ? _('DPI ģ��ɶ�') : _('DPI ģ����δ����')),
-				E('div', { 'class': 'cbi-section' }, E('table', { 'class': 'table' }, rows)),
-				E('h3', {}, _('ʵ��ʶ��Ӧ��')),
-				E('div', { 'class': 'cbi-section' }, E('table', { 'class': 'table' }, apps))
+			if(apps.length===1) apps.push(E('tr',{},E('td',{'colspan':3},_('暂无识别记录'))));
+			dom.content(container,[
+				E('h2',{},_('Airoha 流控 · PonWrt 兼容预览')),
+				E('div',{'class':'alert-message warning'},_('本页面只读统计和校验计划。内核闸门打开不代表现有硬件加速已受控；实际限速须实机验收。')),
+				E('p',{},d.module_conflict?_('同时发现两个模块，拒绝读取混合计数。'):d.available?_('DPI 模块可读'):_('DPI 模块未加载')),
+				E('div',{'class':'cbi-section'},E('table',{'class':'table'},rows)),
+				E('h3',{},_('实际识别应用')),
+				E('div',{'class':'cbi-section'},E('table',{'class':'table'},apps))
 			]);
 		}
-		show(data[0]);
-		poll.add(function() { return overview().then(show); }, 3);
+		show(data[0]);poll.add(function(){return overview().then(show);},3);
 		return page;
 	},
-	handleSaveApply: null,
-	handleSave: null,
-	handleReset: null
+	handleSaveApply:null,handleSave:null,handleReset:null
 });

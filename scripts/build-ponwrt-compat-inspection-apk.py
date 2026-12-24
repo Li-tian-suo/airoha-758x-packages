@@ -9,7 +9,7 @@ pkg=Path(__file__).resolve().parent.parent/'luci-app-airoha-qos-compat'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 env=dict(os.environ,SOURCE_DATE_EPOCH='0')
 def run(*x):return subprocess.check_output([str(v) for v in x],env=env,text=True,stderr=subprocess.STDOUT)
-name='luci-app-airoha-qos-compat';ver='1.0.0-r2'
+name='luci-app-airoha-qos-compat';ver='1.0.0-r3'
 args.out.mkdir(parents=True,exist_ok=True);out=args.out/(name+'-'+ver+'.apk')
 assert not out.exists()
 with tempfile.TemporaryDirectory(prefix=name) as tmp:

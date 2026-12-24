@@ -1,0 +1,7 @@
+# Explicitly scoped PonWrt native DPI module
+
+Independent package `kmod-airoha-dpi-native`, module `airoha_dpi_native`; never autoloaded. The source generator stages the existing port with exact anchors, excludes vendor ACNT/NPU callbacks, removes global flowtable cleanup, binds a single configured LAN/WAN interface pair plus an explicit owner MAC and one or more exact IPv4/IPv6 addresses, defaults to disarmed aggregate application recognition and native metering. On link unregister, admin-down or rename the pair is invalidated until unload/reload. Packets with unproven owner identity or other interfaces/addresses pass without observation; misses are counted. No per-flow audit ring or raw tuple proc export.
+
+Root-only transaction configuration requires a controller-generated 32 lowercase hex transaction ID matching the module parameter; the controller first stages policy while disarmed, reconciles prior CT/PPE acceleration, validates fw4 gate ownership and exact addresses, then explicitly arms. Any policy or rate mutation while armed rejects; token-qualified disarm drains running network hooks first. Kernel readiness/effective flags describe only the internal interlock, not verification of offload paths. Unsupported controls return errors; no global flush. No production controller activation or physical device deployment is provided by this package alone.
+
+The generator requires a fresh output outside the source tree and rejects upstream anchor drift. See compatibility report and tests for current compile/runtime evidence.
