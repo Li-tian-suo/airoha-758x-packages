@@ -73,7 +73,7 @@ export function preview_scoped_app_rate(doc, addresses4, addresses6, catalog, oa
 	if (group < 11 || group > 24 || !rate || rate.ul_kbps != ul || rate.dl_kbps != dl || ap.has_blocks)
 		return err('Upstream group allocation or rate bounds cannot be proven');
 
-	let seen = {};
+	let seen = {}, scoped_lines = ['begin'];
 	for (let line in split(compiled.payload || '', '\n')) {
 		let f = split(line, ' ');
 		if (length(f)<2) continue;
@@ -81,8 +81,10 @@ export function preview_scoped_app_rate(doc, addresses4, addresses6, catalog, oa
 		if (grp != group) continue;
 		if (f[0]=='sig' || f[0]=='bsig' || f[0]=='bdom')
 			return err('Unexpected non-domain rule in selected rate group');
-		if (f[0]=='dom' && length(f)==6 && exists(domains,f[4]))
-			seen[f[4]] = true;
+		if (f[0]!='dom' || length(f)!=6 || !exists(domains,f[4]))
+			return err('Unexpected selected group rule');
+		if (!exists(seen,f[4])) push(scoped_lines,line);
+		seen[f[4]]=true;
 	}
 	if (length(keys(seen)) != length(ds))
 		return err('Some selected domains missing from compiled group');
@@ -90,7 +92,7 @@ export function preview_scoped_app_rate(doc, addresses4, addresses6, catalog, oa
 		ok:true, ready:false, scope:gate,
 		reason:'Preview only; verify existing CT/PPE offload, complete device addresses and physical metering before activation',
 		app_ids:selected_ids, domains:ds, omitted_port_only_selectors:omitted_ports,
-		group, rate, payload:compiled.payload, warnings:compiled.warnings || [],
+		group, rate, payload:join('\n',[...scoped_lines,'commit'])+'\n', warnings:compiled.warnings || [],
 		coverage:'Named domain matches only; no claim of complete application coverage'
 	};
 }

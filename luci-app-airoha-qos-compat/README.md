@@ -1,5 +1,7 @@
-# PonWrt compatibility diagnostics
+# PonWrt compatibility diagnostics and scoped rate preview
 
-A separate read-only, native LuCI entry while the full upstream QoS package is being adapted. It preserves the exact original signature catalog, reports only counters actually exposed by the existing DPI module, and does not claim physical QoS support. No auto-load, init script, hotplug, syslog/NAS exporter, nft commands or mutation RPC. The original full source and frontend remain unchanged in this repository for the eventual port.
+Native LuCI entry using the original 378-entry catalog, upstream group allocator and actual DPI counters. No init, hotplug, configuration writes, system-wide offload cleanup or hardware control. Menu: Network / Smart SQM (PonWrt compatibility).
 
-Menu: Network / Smart SQM (PonWrt compatibility). The firmware's existing LuCI authentication and ACL apply. No new standalone HTTP listener.
+Select a currently observed LAN device (MAC, IPv4 and IPv6 snapshot), catalog applications and separate upstream/downstream rates. The server rejects ambiguous address ownership, unconfirmed leases, port-only apps and unknown firewall shapes. It constructs the scoped rules with the original allocator, sends the generated batch to `nft -c -f -` only, and returns the actual check result. No policy is applied; this is a preview, not a functioning control switch. Privacy-address coverage, existing CT/PPE offload and atomic installation/revert must be validated before activation. No credentials, destination logs or host names are collected by this preview.
+
+The build stages only the upstream pure Ucode compiler/parser into its own namespace, never the original apply service. A separate experimental APK can be built with scripts/build-ponwrt-compat-inspection-apk.py.

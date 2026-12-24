@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
-import { readfile } from 'fs';
+import { readfile, popen } from 'fs';
+import { inventory } from 'airoha_compat.scope_inventory';
+import { load_app_catalog } from 'airoha_compat.qos_hw';
+import { preview_scoped_app_rate } from 'airoha_compat.ponwrt_policy_plan';
 
 const STATUS = '/proc/airoha_dpi/status';
 const APPS = '/proc/airoha_dpi/apps';
@@ -48,8 +51,56 @@ function overview() {
 		catalog_count, catalog_version, physical_enforcement: false,
 		hardware_telemetry: false, mode: 'read_only' };
 }
+/* All argv arrays are fixed constants; no user string is executed. nft -c
+ * validates only, even if the kernel currently has unrelated rules. */
+function output(argv) {
+	let p=popen(argv,'r');
+	if (!p) return null;
+	let raw=p.read('all');
+	let rc=p.close();
+	return rc==0 && type(raw)=='string' ? raw : null;
+}
+function devices() {
+	let raw=output(['ip','neigh','show','dev','br-lan']);
+	if(raw==null) return {ok:false,complete:false,devices:[],reason:'br-lan neighbour read failed'};
+	return inventory(raw,readfile('/tmp/dhcp.leases')||'',time());
+}
+function catalog_options() {
+	let cat=load_app_catalog(CATALOG), apps=[];
+	for(let a in cat.apps)
+		push(apps,{id:a.id,name:a.name||a.id,category:a.cat,domains:length(a.domains||[])});
+	return {apps,version:cat.version};
+}
+function preview(args) {
+	let inv=devices();
+	if(!inv.ok) return {ok:false,ready:false,reason:inv.reason};
+	if(type(args.mac)!='string' || type(args.app_ids)!='array') return {ok:false,ready:false,reason:'Select a managed device and app'};
+	let selected=null;
+	for(let h in inv.devices) if(h.mac==args.mac) selected=h;
+	if(!selected || !selected.previewable) return {ok:false,ready:false,reason:'Device absent or address conflict; refresh inventory'};
+	let raw=output(['nft','-j','list','chain','inet','fw4','forward']), doc;
+	if(raw==null) return {ok:false,ready:false,reason:'Unable to read current forward chain'};
+	try {doc=json(raw);} catch(e){return {ok:false,ready:false,reason:'Invalid nft JSON'};}
+	let plan=preview_scoped_app_rate(doc,selected.ipv4,selected.ipv6,load_app_catalog(CATALOG),'',args.app_ids,args.up_kbps,args.down_kbps);
+	if(!plan.ok) return plan;
+	/* No mutation, no temporary file or shell expansion. The syntax check
+	 * must pass, but never implies old conntrack/PPE entries are cleared. */
+	let p=popen(['nft','-c','-f','-'],'w');
+	let rc=-1, written=null, flushed=false;
+	if(p) {written=p.write(plan.scope.batch);flushed=p.flush();rc=p.close();}
+	plan.nft_check=rc==0 && written==length(plan.scope.batch) && flushed==true;
+	plan.ready=false;
+	plan.device=selected;
+	plan.requires_complete_address_tracking=true;
+	plan.requires_existing_offload_reconciliation=true;
+	if(!plan.nft_check) {plan.ok=false;plan.reason='nft validation failed; no rules applied';}
+	return plan;
+}
 return {
 	'luci.airoha-qos-compat': {
-		overview: { call: function() { return overview(); } }
+		overview: { call: function() { return overview(); } },
+		devices: { call: function() { return devices(); } },
+		catalog: { call: function() { return catalog_options(); } },
+		preview: { args: {mac:'',app_ids:[],up_kbps:0,down_kbps:0}, call: function(req) { return preview(req.args); } }
 	}
 };

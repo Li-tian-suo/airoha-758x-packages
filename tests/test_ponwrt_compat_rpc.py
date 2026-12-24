@@ -13,15 +13,20 @@ assert "write" not in acl["luci-app-airoha-qos-compat"]
 ucode=os.environ.get("UCODE","ucode")
 with tempfile.TemporaryDirectory(prefix="qos-compat-rpc-") as tmp:
  t=Path(tmp)
+ modules=t/"modules"; modules.mkdir()
+ staged=modules/"airoha_compat"
+ subprocess.run(["python3",str(root/"scripts/stage-ponwrt-compat-modules.py"),str(root/"luci-app-airoha-qos/root/usr/share/ucode/airoha"),str(staged)],check=True)
+ (staged/"scope_inventory.uc").write_bytes((pkg/"root/usr/share/ucode/airoha_compat/scope_inventory.uc").read_bytes())
+ ucmd=[ucode,"-L",str(modules)]
  # Compile actual, unchanged production RPC program.
- subprocess.run([ucode,"-c,dynlink=fs","-o",str(t/"compiled.uc"),str(rpc)],check=True)
+ subprocess.run([*ucmd,"-c,dynlink=fs","-o",str(t/"compiled.uc"),str(rpc)],check=True)
  # Substitute isolated fixture paths only; execute the same actual parser.
  status=t/"status";apps=t/"apps"
  s=source.replace("/proc/airoha_dpi/status",str(status)).replace("/proc/airoha_dpi/apps",str(apps)).replace("/usr/share/airoha-qos-compat/app_signatures.json",str(catalog))
  s=s[:s.index("return {\n\t'luci.airoha-qos-compat':")]+"""printf('%J\\n', overview());\n"""
  f=t/"test.uc";f.write_text(s)
  def run():
-  return json.loads(subprocess.check_output([ucode,str(f)],text=True))
+  return json.loads(subprocess.check_output([*ucmd,str(f)],text=True))
  missing=run()
  assert missing["available"] is False and missing["counters"]=={} and missing["apps"]==[]
  assert missing["catalog_count"]==378 and missing["physical_enforcement"] is False

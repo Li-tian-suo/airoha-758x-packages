@@ -7,12 +7,13 @@ pkg=Path(__file__).resolve().parent.parent/'luci-app-airoha-qos-compat'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 env=dict(os.environ,SOURCE_DATE_EPOCH='0')
 def run(*x):return subprocess.check_output([str(v) for v in x],env=env,text=True,stderr=subprocess.STDOUT)
-name='luci-app-airoha-qos-compat';ver='1.0.0-r1'
+name='luci-app-airoha-qos-compat';ver='1.0.0-r2'
 args.out.mkdir(parents=True,exist_ok=True);out=args.out/(name+'-'+ver+'.apk')
 assert not out.exists()
 with tempfile.TemporaryDirectory(prefix=name) as tmp:
  d=Path(tmp)/'root';d.mkdir()
  shutil.copytree(pkg/'root',d,dirs_exist_ok=True)
+ run('python3',pkg.parent/'scripts/stage-ponwrt-compat-modules.py',pkg.parent/'luci-app-airoha-qos/root/usr/share/ucode/airoha',d/'usr/share/ucode/airoha_compat')
  shutil.copytree(pkg/'htdocs',d/'www')
  for p in d.rglob('*'):
   if p.is_file():p.chmod(0o644)
@@ -20,8 +21,8 @@ with tempfile.TemporaryDirectory(prefix=name) as tmp:
  listing.write_text(''.join('/'+str(p.relative_to(d))+'\n' for p in sorted(d.rglob('*')) if p.is_file()))
  assert not (d/'etc').exists()
  meta={'name':name,'version':ver,'arch':'noarch','license':'GPL-2.0-only',
-       'origin':'luci-app-airoha-qos-compat','description':'Read-only PonWrt compatibility view, no hardware control',
-       'depends':'luci-base rpcd-mod-ucode ucode-mod-fs'}
+       'origin':'luci-app-airoha-qos-compat','description':'PonWrt native scoped policy preview, no activation',
+       'depends':'luci-base rpcd-mod-ucode ucode-mod-fs nftables-json'}
  cmd=[args.apk,'mkpkg']
  for k,v in meta.items():cmd+=['--info',f'{k}:{v}']
  cmd+=['--files',d,'--output',out]

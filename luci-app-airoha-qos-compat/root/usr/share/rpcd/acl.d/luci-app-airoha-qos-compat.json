@@ -1,10 +1,13 @@
 {
   "luci-app-airoha-qos-compat": {
-    "description": "Read real Airoha QoS compatibility counters and catalog",
+    "description": "Read native DPI counters, device snapshot and validate scoped app rate preview only",
     "read": {
       "ubus": {
         "luci.airoha-qos-compat": [
-          "overview"
+          "overview",
+          "devices",
+          "catalog",
+          "preview"
         ]
       }
     }
