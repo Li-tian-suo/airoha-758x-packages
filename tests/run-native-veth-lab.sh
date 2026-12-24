@@ -33,7 +33,7 @@ test -z "$(nft -a list chain inet fw4 forward | grep -F "$TAG" || true)"
 test -z "$(nft -a list chain inet fw4 input | grep -F "$TAG" || true)"
 test "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 1
 # Pin the separately built lab module and earlier exact-kernel helper binaries.
-test "$(sha256sum "$D/airoha_dpi_lab.ko" | awk '{print $1}')" = 77c0a3b06bc75c13654f8bf576115cd7f412f3d8c301ff2380460e943db49d32
+test "$(sha256sum "$D/airoha_dpi_lab.ko" | awk '{print $1}')" = 1f896131fc7120ba3023644d5e1862fa6858bf16ba1940696ac2fa9176771010
 test "$(sha256sum "$D/veth.ko" | awk '{print $1}')" = 7aa30baf95678331cca8471af2ee9642669028d3510f92d1fa9c6b738b54ab83
 test "$(sha256sum "$D/lab-udp" | awk '{print $1}')" = 7a04b077ebec8cabd39d5a9d63f7ab7c84a4444ae79866da26b024d688fba5db
 boot_before=$(cat /proc/sys/kernel/random/boot_id)
