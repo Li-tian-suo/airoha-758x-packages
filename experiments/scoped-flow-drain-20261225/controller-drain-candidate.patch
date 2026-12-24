@@ -1,0 +1,392 @@
+--- a/airoha-qos-native-controller/root/usr/share/ucode/airoha_compat/native_transaction.uc
++++ b/airoha-qos-native-controller/root/usr/share/ucode/airoha_compat/native_transaction.uc
+@@ -36,7 +36,8 @@
+ 	}
+ 	require(uint(req.up_kbps)&&req.up_kbps<=10000000&&uint(req.down_kbps)&&req.down_kbps<=10000000&&(req.up_kbps||req.down_kbps),'INVALID_RATES');
+ 	require(uint(req.seconds)&&req.seconds>=10&&req.seconds<=60,'INVALID_TEST_DURATION');
+-	return {mac:req.mac,ipv4:a4,ipv6:a6,wan:req.wan,app_ids:ids,up_kbps:req.up_kbps,down_kbps:req.down_kbps,seconds:req.seconds,accept_exact_snapshot:true};
++	require(req.allow_routed_unbound!==true||req.allow_scope_drain===true,'ROUTED_UNBOUND_REQUIRES_DRAIN');
++	return {mac:req.mac,ipv4:a4,ipv6:a6,wan:req.wan,app_ids:ids,up_kbps:req.up_kbps,down_kbps:req.down_kbps,seconds:req.seconds,accept_exact_snapshot:true,allow_scope_drain:req.allow_scope_drain===true,allow_routed_unbound:req.allow_routed_unbound===true};
+ }
+ 
+ function verify_owner(io,req) {
+@@ -138,10 +139,46 @@
+ 	}
+ }
+ 
++/* Read-only auxiliary TC surface scan. Classful parents and both clsact
++ * directions are checked; shared blocks and malformed dumps fail closed.
++ * Results are observations, not persistent exclusion of future TC changes. */
++export function tc_scope_clear(devs, call) {
++    if(type(devs)!='array'||!length(devs)||length(devs)>32)return false;
++    for(let dev in devs){
++        if(!iface_ok(dev)&&dev!='br-lan')return false;
++        let q=call(['qdisc','show','dev',dev]), c=call(['class','show','dev',dev]);
++        if(type(q)!='array'||type(c)!='array'||length(q)>64||length(c)>64)return false;
++        let parents=['root'];
++        for(let row in [...q,...c]){
++            if(type(row)!='object'||type(row.kind??row.class)!='string')return false;
++            if(exists(row,'ingress_block')||exists(row,'egress_block')||exists(row,'block')||
++                (type(row.options)=='object'&&(exists(row.options,'ingress_block')||exists(row.options,'egress_block')||exists(row.options,'block'))))return false;
++            if(row.kind=='clsact'||row.kind=='ingress'){
++                if(index(parents,'ingress')<0)push(parents,'ingress');
++                if(row.kind=='clsact'&&index(parents,'egress')<0)push(parents,'egress');
++                continue;
++            }
++            let h=row.handle??row.classid;
++            if(type(h)!='string'||!match(h,/^[0-9a-fA-F]{0,4}:[0-9a-fA-F]{0,4}$/)||h==':')return false;
++            if(substr(h,0,1)==':')h='0'+h;
++            if(h!='0:'&&index(parents,h)<0)push(parents,h);
++        }
++        for(let x in parents){
++            let args=['filter','show','dev',dev];
++            if(x=='root'||x=='ingress'||x=='egress')push(args,x);
++            else {push(args,'parent');push(args,x);}
++            let f=call(args);
++            if(type(f)!='array'||length(f)!=0)return false;
++        }
++    }
++    return true;
++}
++
+ export function prepare(io,req,tx,catalog) {
+ 	require(valid_tx(tx),'INVALID_TXID');
+ 	req=validate_request(req);
+ 	require(io.preflight()==true,'TARGET_OR_TOOLS_UNVERIFIED');
++    if(req.allow_routed_unbound)require(io.aux_clear()===true,'AUXILIARY_TC_PATH_UNVERIFIED');
+ 	require(io.load()==null,'EXISTING_TRANSACTION_JOURNAL');
+ 	let boot=io.boot();
+ 	require(valid_boot(boot),'INVALID_BOOT_ID');
+@@ -185,14 +222,32 @@
+ 	   r.matched_bound+r.matched_pending!=r.matched_routed+r.matched_l2)return -1;
+ 	return r.matched_routed||r.matched_l2?0:1;
+ }
+-export function probe_scope(io,req) {
++/* UNB is a hardware learning state, not a forwarding state. Accept its
++ * separately reported presence only for an explicitly scoped routed test
++ * after a patched core proves zero matching software flows and TC surface
++ * is clear. FIN remains active. Unknown active or malformed rows refuse. */
++function ppe_active_zero(r) {
++    if(type(r)!='object'||r.snapshot_only!==true||r.active_snapshot_complete!==true||
++       type(r.complete)!='bool'||!uint(r.banks)||r.banks<1||r.banks>8||
++       !uint(r.entries)||!uint(r.matched_routed)||!uint(r.matched_l2)||!uint(r.matched_bound)||!uint(r.matched_pending)||
++       !uint(r.unresolved)||!uint(r.matched_active)||!uint(r.matched_unbound)||
++       !uint(r.unresolved_active)||!uint(r.unresolved_unbound)||r.unresolved_active!=0||
++       r.unresolved_active+r.unresolved_unbound!=r.unresolved||
++       r.unresolved>r.entries||r.matched_active+r.matched_unbound!=r.matched_routed+r.matched_l2||
++       r.matched_bound+r.matched_pending!=r.matched_routed+r.matched_l2||
++       r.matched_bound>r.matched_active||r.matched_unbound>r.matched_pending||
++       r.matched_routed+r.matched_l2>r.entries)return -1;
++    return r.matched_active?0:1;
++}
++export function probe_scope(io,req,active_only) {
+ 	let busy=false;
+ 	for(let addr in [...req.ipv4,...req.ipv6]) {
+ 		let a=ct_zero(io.ct(addr));
+ 		if(a<0)return {complete:false,zero:false};
+ 		if(!a)busy=true;
+ 	}
+-	let b=ppe_zero(io.ppe(req.mac,[...req.ipv4,...req.ipv6]));
++	let raw=io.ppe(req.mac,[...req.ipv4,...req.ipv6]);
++	let b=active_only===true?ppe_active_zero(raw):ppe_zero(raw);
+ 	if(b<0)return {complete:false,zero:false};
+ 	return {complete:true,zero:!busy&&b==1};
+ }
+@@ -200,12 +255,14 @@
+ 	try {
+ 		let p=prepare(io,req,tx,catalog);
+ 		checked_batch(io,p.gen,p.scope.batch);
+-		let old=probe_scope(io,p.request);
++		let old=probe_scope(io,p.request,false);
++        let active=p.request.allow_routed_unbound?probe_scope(io,p.request,true):null;
+ 		require(io.generation()==p.gen,'NFT_GENERATION_CHANGED');
+ 		verify_owner(io,p.request);
+ 		return {ok:true,ready:false,phase:'checked',ipv4_count:length(p.request.ipv4),ipv6_count:length(p.request.ipv6),
+ 			group:p.plan.group,domain_count:length(p.plan.domains),snapshot_only:true,
+ 			old_offload_snapshot_complete:old.complete,old_offload_snapshot_zero:old.zero,
++            routed_active_diagnostic:active,
+ 			reason:'GUARDED_CHECK_ONLY'};
+ 	} catch(e) { return {ok:false,ready:false,reason:safe_reason(e)}; }
+ }
+@@ -217,25 +274,48 @@
+ 	require(s.gen==gen,'NFT_GENERATION_CHANGED');
+ 	check_gate(s,p.scope);
+ }
++function verify_module(io,p,armed) {
++	let m=io.module();
++	require(type(m)=='object'&&m.present===true&&!m.legacy&&!m.unknown&&m.txid==p.txid&&m.mac==p.request.mac&&m.lan=='br-lan'&&m.wan==p.request.wan&&
++		equal_list(normalize_addresses(m.ipv4,4),p.request.ipv4)&&equal_list(normalize_addresses(m.ipv6,6),p.request.ipv6)&&m.pair_ready===true&&m.armed===armed&&m.effective===armed,'NATIVE_MODULE_STATE_MISMATCH');
++	return m;
++}
++/* Kernel scope drain is opt-in. It preserves the conntrack entry and
++ * marks only matching flows. Exact gate/owner checks bracket every call.
++ * Default mode remains strict. Optional routed-only mode requires additional
++ * zero software/TC evidence and still refuses unknown active PPE rows. */
++function drain_step(io,p,gen,armed,mark) {
++    stable_gate(io,p,gen);
++    let before=verify_module(io,p,armed);
++    require(uint(before.drain_seq),'SCOPED_DRAIN_UNAVAILABLE');
++    require(!mark||!armed,'DRAIN_WHILE_ARMED_REFUSED');
++    require(io.write('config',(mark?'drain_mark=':'drain_query=')+p.txid+'\n')===true,'SCOPED_DRAIN_UNAVAILABLE');
++    let m=verify_module(io,p,armed);
++    require(m.drain_seq==before.drain_seq+1&&m.drain_rc===0&&
++       uint(m.drain_matched)&&uint(m.drain_pending)&&uint(m.drain_hw_live)&&uint(m.drain_teardown)&&
++       uint(m.drain_unsupported)&&!m.drain_unsupported&&m.drain_pending<=m.drain_matched&&
++       m.drain_hw_live<=m.drain_matched&&m.drain_teardown<=m.drain_matched,'SCOPED_DRAIN_UNVERIFIED');
++    stable_gate(io,p,gen);
++    return m.drain_matched==0&&m.drain_hw_live==0&&m.drain_pending==0;
++}
+ function two_zero(io,p,gen) {
+ 	let series=0;
+ 	/* Never delete or flush prior connections. Only wait within bounded window. */
+ 	for(let attempt=0;attempt<8;attempt++) {
+ 		stable_gate(io,p,gen);
+-		let result=probe_scope(io,p.request);
++		let drained=!p.request.allow_scope_drain||drain_step(io,p,gen,false,false);
++        if(p.request.allow_routed_unbound){
++            require(io.aux_clear()===true,'AUXILIARY_TC_PATH_UNVERIFIED');
++            if(!drained){series=0;io.pause();continue;}
++        }
++        let result=probe_scope(io,p.request,p.request.allow_routed_unbound&&drained);
+ 		stable_gate(io,p,gen);
+ 		require(result.complete,'CT_OR_PPE_UNVERIFIED');
+-		series=result.zero?series+1:0;
++		series=result.zero&&drained?series+1:0;
+ 		if(series==2)return;
+ 		io.pause();
+ 	}
+ 	die('OLD_OFFLOAD_STILL_PRESENT');
+-}
+-function verify_module(io,p,armed) {
+-	let m=io.module();
+-	require(type(m)=='object'&&m.present===true&&!m.legacy&&!m.unknown&&m.txid==p.txid&&m.mac==p.request.mac&&m.lan=='br-lan'&&m.wan==p.request.wan&&
+-		equal_list(normalize_addresses(m.ipv4,4),p.request.ipv4)&&equal_list(normalize_addresses(m.ipv6,6),p.request.ipv6)&&m.pair_ready===true&&m.armed===armed&&m.effective===armed,'NATIVE_MODULE_STATE_MISMATCH');
+-	return m;
+ }
+ function verify_rates(io,p) {
+ 	let r=io.rates(p.plan.group), m=verify_module(io,p,false);
+@@ -308,11 +388,16 @@
+ 		let gen=after.gen;
+ 		require(gen!=p.gen,'GATE_GENERATION_NOT_ADVANCED');
+ 		save(io,p,'gate_installed');
+-		two_zero(io,p,gen);
++		if(!p.request.allow_scope_drain)two_zero(io,p,gen);
+ 		save(io,p,'module_attempt');
+ 		require(io.insmod(p.request,p.txid)===true,'NATIVE_MODULE_LOAD_FAILED');
+-		verify_module(io,p,false);
+-		require(io.write('config','audit_enabled=1\n')===true&&io.write('config','audit_quic=1\n')===true,'NATIVE_CONFIG_WRITE_FAILED');
++        verify_module(io,p,false);
++        if(p.request.allow_scope_drain){
++            if(!drain_step(io,p,gen,false,false))
++                drain_step(io,p,gen,false,true);
++            two_zero(io,p,gen);
++        }
++        require(io.write('config','audit_enabled=1\n')===true&&io.write('config','audit_quic=1\n')===true,'NATIVE_CONFIG_WRITE_FAILED');
+ 		require(io.write('rules',p.plan.payload)===true,'NATIVE_RULES_WRITE_FAILED');
+ 		require(io.write('group_stats',sprintf('rate %d %d %d\n',p.plan.group,p.request.up_kbps,p.request.down_kbps))===true,'NATIVE_RATE_WRITE_FAILED');
+ 		verify_rates(io,p);
+@@ -331,8 +416,10 @@
+ 			stable_gate(io,p,gen);
+ 			let m=verify_module(io,p,true);
+ 			require(m.identity_misses==0,'UNKNOWN_DEVICE_IDENTITY');
+-			if((i+1)%10==0||i+1==p.request.seconds){
+-				let z=probe_scope(io,p.request);
++            if(p.request.allow_scope_drain)require(drain_step(io,p,gen,true,false),'SCOPED_FLOW_REAPPEARED');
++			if((i+1)%(p.request.allow_routed_unbound?5:10)==0||i+1==p.request.seconds){
++                if(p.request.allow_routed_unbound)require(io.aux_clear()===true,'AUXILIARY_TC_PATH_UNVERIFIED');
++                let z=probe_scope(io,p.request,p.request.allow_routed_unbound);
+ 				require(z.complete&&z.zero,'ACCELERATED_FLOW_REAPPEARED');
+ 				stable_gate(io,p,gen);
+ 			}
+@@ -340,7 +427,7 @@
+ 		let rates=io.rates(p.plan.group);
+ 		require(type(rates)=='object'&&rates.ok===true&&rates.group==p.plan.group&&rates.active_rates==1&&rates.hw_acnt==0&&rates.up==p.request.up_kbps&&rates.down==p.request.down_kbps,'RATE_CHANGED_DURING_TEST');
+ 		result={ok:true,phase:'bounded_test_finished',group:p.plan.group,rate:rates,
+-			physical_enforcement_proven:false,snapshot_only:true};
++			physical_enforcement_proven:false,snapshot_only:true,routed_unbound_diagnostic:p.request.allow_routed_unbound};
+ 	} catch(e) {why=safe_reason(e);}
+ 	let cleanup=recorded?recover(io,tx):{ok:true,idle:true};
+ 	if(!cleanup.ok)return {ok:false,reason:why||cleanup.reason,cleanup,recovery_required:true};
+--- a/airoha-qos-native-controller/root/usr/libexec/airoha-qos-native-controller.uc
++++ b/airoha-qos-native-controller/root/usr/libexec/airoha-qos-native-controller.uc
+@@ -4,7 +4,7 @@
+ import { readfile, popen, lstat, stat, lsdir, open, rename, unlink } from 'fs';
+ import { inventory } from 'airoha_compat.scope_inventory';
+ import { load_app_catalog } from 'airoha_compat.qos_hw';
+-import { check_only, run_bounded_test, recover } from 'airoha_compat.native_transaction';
++import { check_only, run_bounded_test, recover, tc_scope_clear } from 'airoha_compat.native_transaction';
+ 
+ const STATE='/var/run/airoha-qos-native';
+ const JOURNAL=STATE+'/state.json', TEMP=STATE+'/state.new';
+@@ -123,6 +123,9 @@
+ 	return {present:true,legacy,unknown:false,txid,mac,lan,wan,ipv4:v4?split(v4,','):[],ipv6:v6?split(v6,','):[],
+ 		pair_ready:boolean(s.native_pair_ready),armed:boolean(s.native_armed),effective:boolean(s.native_effective),
+ 		identity_misses:num(s.native_identity_misses),dom_rules:num(s.dom_rules),sig_rules:num(s.sig_rules),
++        drain_seq:num(s.native_drain_seq),drain_rc:num(s.native_drain_rc),drain_matched:num(s.native_drain_matched),
++        drain_pending:num(s.native_drain_pending),drain_hw_live:num(s.native_drain_hw_live),
++        drain_teardown:num(s.native_drain_teardown),drain_unsupported:num(s.native_drain_unsupported),
+ 		audit_enabled:boolean(s.audit_enabled),enabled:boolean(s.enabled),anti_bt:boolean(s.anti_bt),audit_dns:boolean(s.audit_dns)};
+ }
+ function read_rates(group) {
+@@ -161,7 +164,11 @@
+ 	return true;
+ }
+ const io={
+-	preflight,
++    aux_clear:function(){
++        let devs=lsdir('/sys/class/net');
++        return tc_scope_clear(devs,function(args){return object(output(['tc','-j',...args],65536));});
++    },
++    preflight,
+ 	boot:function(){return trimfile('/proc/sys/kernel/random/boot_id',64);},
+ 	owner:function(mac){
+ 		let lan=object(output(['ubus','call','network.interface.lan','status'],65536));
+@@ -193,7 +200,7 @@
+ 	},
+ 	ppe:function(mac,addresses){
+ 		let r=output([PPE,mac,...addresses],2048);
+-		if(r.rc!=0&&r.rc!=1)return null;
++		if(r.rc!=0&&r.rc!=1&&r.rc!=3)return null;
+ 		try{return json(r.raw);}catch(e){return null;}
+ 	},
+ 	module:module_status,
+--- a/tests/test_ponwrt_native_transaction.uc
++++ b/tests/test_ponwrt_native_transaction.uc
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 'use strict';
+-import { check_only, run_bounded_test, recover } from 'airoha_compat.native_transaction';
++import { check_only, run_bounded_test, recover, tc_scope_clear } from 'airoha_compat.native_transaction';
+ import { load_app_catalog } from 'airoha_compat.qos_hw';
+ const catalog=load_app_catalog(ARGV[0]);
+ const TX='0123456789abcdef0123456789abcdef';
+@@ -43,9 +43,10 @@
+ 	if(flags.foreign_module)s.mod={present:true,txid:OTHER};
+ 	if(flags.zero_generation)s.gen=0;
+ 	function mkmod(q,t){return {present:true,txid:t,mac:q.mac,lan:'br-lan',wan:q.wan,ipv4:q.ipv4,ipv6:q.ipv6,pair_ready:true,armed:false,effective:false,
+-		identity_misses:0,dom_rules:0,sig_rules:0,audit_enabled:false,enabled:false,anti_bt:false,audit_dns:false};}
++		drain_seq:0,drain_rc:-95,drain_matched:0,drain_pending:0,drain_hw_live:0,drain_teardown:0,drain_unsupported:0,identity_misses:0,dom_rules:0,sig_rules:0,audit_enabled:false,enabled:false,anti_bt:false,audit_dns:false};}
+ 	let io={
+ 		preflight:function(){return !flags.bad_target;},boot:function(){return boot;},
++        aux_clear:function(){call('aux');return !flags.aux_bad&&!(flags.aux_reappear&&s.mod&&s.mod.armed);},
+ 		owner:function(mac){
+ 			if(flags.changed_owner&&s.mod&&s.mod.armed)return {...s.owner,mac:'02:00:00:00:00:02',previewable:true,lan:'br-lan'};
+ 			return {...s.owner,previewable:true,lan:'br-lan'};
+@@ -74,11 +75,16 @@
+             s.doc=bridge_doc(doc([rule(428,flow)]),null,flags);s.gen++;return true;
+ 		},
+ 		ct:function(a){
+-			call('ct');return {complete:true,snapshot_only:true,original:{entries:1,software:flags.busy_ct?1:0,hardware:0},reply:{entries:1,software:0,hardware:0}};
++			call('ct');return {complete:true,snapshot_only:true,original:{entries:1,software:flags.busy_ct&&!s.drained?1:0,hardware:0},reply:{entries:1,software:0,hardware:0}};
+ 		},
+ 		ppe:function(mac,addresses){
+ 			s.ppe_calls++;call('ppe');
+-			return {complete:!flags.unresolved_ppe,snapshot_only:true,banks:1,entries:2,matched_routed:0,matched_l2:0,matched_bound:0,matched_pending:0,unresolved:flags.unresolved_ppe?1:0};
++			if(flags.unbound_only)return {complete:false,snapshot_only:true,banks:1,entries:3,
++                matched_routed:1,matched_l2:0,matched_bound:0,matched_pending:1,unresolved:1,
++                active_snapshot_complete:!flags.active_unknown,matched_active:flags.active_hit?1:0,
++                matched_unbound:flags.active_hit?0:1,unresolved_active:flags.active_unknown?1:0,
++                unresolved_unbound:flags.active_unknown?0:1};
++            return {complete:!flags.unresolved_ppe,snapshot_only:true,banks:1,entries:2,matched_routed:0,matched_l2:0,matched_bound:0,matched_pending:0,unresolved:flags.unresolved_ppe?1:0};
+ 		},
+ 		module:function(){return s.mod?clone(s.mod):{present:false,legacy:false,unknown:false};},
+ 		insmod:function(q,t){
+@@ -89,6 +95,20 @@
+ 		write:function(node,payload){
+ 			if(!s.mod)return false;
+ 			call(node+':'+split(payload,'\n')[0]);
++            if(node=='config'&&(index(payload,'drain_query=')==0||index(payload,'drain_mark=')==0)){
++                if(flags.drain_unavailable)return false;
++                let mark=index(payload,'drain_mark=')==0;
++                assert(!mark||!s.mod.armed,'drain mark while armed');
++                if(mark)s.drained=true;
++                if(!flags.drain_stale)s.mod.drain_seq++;
++                s.mod.drain_rc=0;
++                s.mod.drain_matched=flags.drain_initial&&!s.drained||flags.drain_reappear&&s.mod.armed?1:0;
++                s.mod.drain_hw_live=s.mod.drain_matched;
++                s.mod.drain_pending=0;
++                s.mod.drain_teardown=mark?s.mod.drain_matched:0;
++                s.mod.drain_unsupported=flags.drain_unsupported?1:0;
++                return true;
++            }
+ 			if(node=='config'&&index(payload,'arm=')==0){
+ 				assert(s.ppe_calls>=4&&s.j.phase=='arm_attempt','arm without snapshots/journal');
+ 				s.mod.armed=true;s.mod.effective=true;return true;
+@@ -147,3 +167,46 @@
+     assert(!t.ok&&t.recovery_required&&!calls_has(f,'config:arm=')&&f.s.j!=null,'partial/changed bridge refusal '+k+sprintf('%J',t));
+ }
+ printf('Dual inet/bridge exact scope and rollback fixtures PASS\n');
++
++function safeclean(f){return f.s.j==null&&f.s.mod==null;}
++let dr={...req,allow_scope_drain:true};
++f=fixture({bridge:true,drain_initial:true,busy_ct:true});t=run_bounded_test(f.io,dr,TX,catalog);
++assert(t.ok&&safeclean(f)&&calls_has(f,'config:drain_mark=')&&calls_has(f,'config:arm='),'exact scoped drain success '+sprintf('%J',t));
++f=fixture({bridge:true,drain_initial:true,busy_ct:true});t=run_bounded_test(f.io,req,TX,catalog);
++assert(!t.ok&&!calls_has(f,'config:drain_mark='),'old mode must never call drain');
++for(let k in ['drain_unavailable','drain_unsupported','drain_stale','unresolved_ppe']){
++    let fl={bridge:true,drain_initial:true};fl[k]=true;
++    f=fixture(fl);t=run_bounded_test(f.io,dr,TX,catalog);
++    assert(!t.ok&&safeclean(f)&&!calls_has(f,'config:arm='),'scope drain refusal '+k+sprintf('%J',t));
++    if(k!='unresolved_ppe')assert(!calls_has(f,'config:drain_mark='),'unsafe mark on failed query '+k);
++}
++f=fixture({bridge:true,drain_initial:true,drain_reappear:true});t=run_bounded_test(f.io,dr,TX,catalog);
++assert(!t.ok&&safeclean(f)&&calls_has(f,'config:arm=')&&calls_has(f,'config:disarm='),'new accelerated flow must abort');
++printf('Optional scoped drain, unavailable/unsupported/stale API, PPE refusal and reappearance rollback PASS\n');
++
++let routed={...dr,allow_routed_unbound:true};
++f=fixture({bridge:true,unbound_only:true,drain_initial:true,busy_ct:true});t=run_bounded_test(f.io,routed,TX,catalog);
++assert(t.ok&&t.routed_unbound_diagnostic&&safeclean(f)&&calls_has(f,'config:arm='),'routed diagnostic success '+sprintf('%J',t));
++f=fixture({bridge:true,unbound_only:true,drain_initial:true});t=run_bounded_test(f.io,dr,TX,catalog);
++assert(!t.ok&&!calls_has(f,'config:arm='),'strict default must refuse unresolved unbound');
++for(let k in ['active_unknown','active_hit','aux_bad','aux_reappear']){
++    let fl={bridge:true,unbound_only:true,drain_initial:true};fl[k]=true;
++    f=fixture(fl);t=run_bounded_test(f.io,routed,TX,catalog);
++    assert(!t.ok&&safeclean(f),'routed refusal '+k+sprintf('%J',t));
++    if(k!='aux_reappear')assert(!calls_has(f,'config:arm='),'unsafe routed arm '+k);
++}
++f=fixture({bridge:true,unbound_only:true});t=run_bounded_test(f.io,{...req,allow_routed_unbound:true},TX,catalog);
++assert(!t.ok&&!calls_has(f,'apply'),'routed mode requires explicit drain');
++let tc_calls=[];
++function tc_fixture(args){
++    push(tc_calls,join(' ',args));
++    if(args[0]=='qdisc')return [{kind:'noqueue',handle:'0:'},{kind:'clsact',handle:'ffff:'}];
++    if(args[0]=='class')return [{kind:'htb',handle:'1:1'}];
++    return [];
++}
++assert(tc_scope_clear(['br-lan'],tc_fixture),'clear TC fixture');
++assert(index(tc_calls,'filter show dev br-lan ingress')>=0&&index(tc_calls,'filter show dev br-lan egress')>=0&&index(tc_calls,'filter show dev br-lan parent 1:1')>=0,'must inspect all class/clsact parents');
++assert(!tc_scope_clear(['br-lan'],function(a){return a[0]=='filter'?[{kind:'flower'}]:tc_fixture(a);}), 'TC filter must refuse');
++assert(!tc_scope_clear(['br-lan'],function(a){return a[0]=='qdisc'?[{kind:'clsact',handle:'ffff:',ingress_block:1}]:tc_fixture(a);}), 'shared block must refuse');
++assert(!tc_scope_clear(['br-lan'],function(a){return a[0]=='class'?null:tc_fixture(a);}), 'TC dump failure must refuse');
++printf('Explicit routed UNB diagnostic, active/TC refusals and shared-block checks PASS\n');
+--- a/scripts/build-ponwrt-native-controller-apk.py
++++ b/scripts/build-ponwrt-native-controller-apk.py
+@@ -10,7 +10,7 @@
+ assert 'AArch64' in run('readelf','-h',a.proc_writer)
+ pkg=Path(__file__).resolve().parent.parent/'airoha-qos-native-controller'
+ a.out.mkdir(parents=True,exist_ok=True)
+-out=a.out/'airoha-qos-native-controller-1.0.0-r2.apk';assert not out.exists()
++out=a.out/'airoha-qos-native-controller-1.0.0-r4.apk';assert not out.exists()
+ with tempfile.TemporaryDirectory(prefix='native-controller-apk-') as tmp:
+  t=Path(tmp);tree=t/'tree';shutil.copytree(pkg/'root',tree)
+  wrapper=tree/'usr/sbin/airoha-qos-native';ctl=tree/'usr/libexec/airoha-qos-native-controller.uc'
+@@ -19,7 +19,7 @@
+  shutil.copyfile(a.proc_writer,helper);helper.chmod(0o700)
+  listing=tree/'lib/apk/packages/airoha-qos-native-controller.list';listing.parent.mkdir(parents=True)
+  listing.write_text(''.join('/'+str(x.relative_to(tree))+'\n' for x in sorted(tree.rglob('*')) if x.is_file()))
+- meta={'name':'airoha-qos-native-controller','version':'1.0.0-r2','arch':'aarch64_cortex-a53','license':'GPL-2.0-only','origin':'airoha-qos-native-controller','description':'Root-only bounded scoped native controller; explicit test only','depends':'libc libgcc1 ucode ucode-mod-fs luci-app-airoha-qos-compat>=1.0.0-r4 kmod-airoha-dpi-native airoha-qos-scope-probe>=1.0.0-r2 airoha-qos-nft-guard'}
++ meta={'name':'airoha-qos-native-controller','version':'1.0.0-r4','arch':'aarch64_cortex-a53','license':'GPL-2.0-only','origin':'airoha-qos-native-controller','description':'Root-only bounded scoped native controller; explicit test only','depends':'libc libgcc1 ucode ucode-mod-fs luci-app-airoha-qos-compat>=1.0.0-r4 kmod-airoha-dpi-native>=6.18.60.1.0.0-r2 airoha-qos-scope-probe>=1.0.0-r3 airoha-qos-nft-guard'}
+  cmd=[a.apk,'mkpkg']
+  for k,v in meta.items():cmd+=['--info',k+':'+v]
+  run(*cmd,'--files',tree,'--output',out)
+--- a/airoha-qos-native-controller/Makefile
++++ b/airoha-qos-native-controller/Makefile
+@@ -2,7 +2,7 @@
+ include $(TOPDIR)/rules.mk
+ PKG_NAME:=airoha-qos-native-controller
+ PKG_VERSION:=1.0.0
+-PKG_RELEASE:=2
++PKG_RELEASE:=4
+ PKG_LICENSE:=GPL-2.0-only
+ PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+ include $(INCLUDE_DIR)/package.mk

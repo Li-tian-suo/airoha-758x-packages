@@ -1,0 +1,76 @@
+--- a/airoha-qos-scope-probe/src/ppe_scope_probe.c
++++ b/airoha-qos-scope-probe/src/ppe_scope_probe.c
+@@ -25,7 +25,7 @@
+ #define ROW_MAXIMUM 131072
+ struct address { int family; unsigned char ip[16]; };
+ struct scope { struct address a[ADDRS]; size_t n; unsigned char mac[6]; };
+-struct result { unsigned rows, routed, l2, bound, pending, unresolved; };
++struct result { unsigned rows, routed, l2, bound, pending, unresolved; unsigned active, unbound, unresolved_active, unresolved_unbound; };
+ 
+ static int hexval(char c)
+ {
+@@ -156,7 +156,7 @@
+ {
+ 	char *save=NULL,*tok=strtok_r(line," \t\r\n",&save),*type,*kind,*state,*v;
+ 	unsigned idx;
+-	bool bound,ports=false,ipv6=false,l2=false,tunnel=false,orig=false,new_tuple=false;
++	bool bound,unbound,ports=false,ipv6=false,l2=false,tunnel=false,orig=false,new_tuple=false;
+ 	bool hit=false,weak=false;
+ 	int family=AF_INET;
+ 	if(!hexstr(tok,5,8))return false;
+@@ -165,6 +165,7 @@
+ 	state=next(&save);
+ 	if(!state)return false;
+ 	bound=!strcmp(state,"BND");
++	unbound=!strcmp(state,"UNB");
+ 	if(!bound&&strcmp(state,"UNB")&&strcmp(state,"FIN"))return false;
+ 	type=next(&save);if(!type)return false;
+ 	if(!strcmp(type,"IPv4")||!strcmp(type,"IPv6")){
+@@ -200,10 +201,17 @@
+ 		return false;
+ 	*seen=true;*last=idx;
+ 	r->rows++;
+-	if(tunnel||weak)r->unresolved++;
++	if(tunnel||weak){
++        r->unresolved++;
++        if(unbound)r->unresolved_unbound++;
++        else r->unresolved_active++;
++    }
+ 	if(hit){
+ 		if(l2)r->l2++;else r->routed++;
+ 		if(bound)r->bound++;else r->pending++;
++        /* FIN is potentially re-learnable: conservatively keep it active.
++         * UNB is only a diagnostic split, never proof of safety. */
++        if(unbound)r->unbound++;else r->active++;
+ 	}
+ 	return true;
+ }
+@@ -291,8 +299,11 @@
+ 	if(!ok||!config_read(after,&m)||n!=m||strcmp(before,after))goto incomplete;
+ 	printf("{\"complete\":%s,\"snapshot_only\":true,\"banks\":%u,\"entries\":%u,"
+ 	       "\"matched_routed\":%u,\"matched_l2\":%u,\"matched_bound\":%u,"
+-	       "\"matched_pending\":%u,\"unresolved\":%u}\n",
+-	       r.unresolved?"false":"true",n,r.rows,r.routed,r.l2,r.bound,r.pending,r.unresolved);
++	       "\"matched_pending\":%u,\"unresolved\":%u,"
++           "\"active_snapshot_complete\":%s,\"matched_active\":%u,\"matched_unbound\":%u,"
++           "\"unresolved_active\":%u,\"unresolved_unbound\":%u}\n",
++           r.unresolved?"false":"true",n,r.rows,r.routed,r.l2,r.bound,r.pending,r.unresolved,
++           r.unresolved_active?"false":"true",r.active,r.unbound,r.unresolved_active,r.unresolved_unbound);
+ 	if(r.unresolved)return 3;
+ 	return r.routed||r.l2?1:0;
+ incomplete:
+--- a/tests/test_ponwrt_ppe_scope_probe.c
++++ b/tests/test_ponwrt_ppe_scope_probe.c
+@@ -24,10 +24,11 @@
+ 	assert(row("00004 BND IPv6 5T orig=2001:0db8:0000:0000:0000:0000:0000:0002:2345->2001:0db8:0001:0000:0000:0000:0000:0002:443 eth=unknown->02:00:00:00:00:bb smac_id=31" META,&s,&r,&last,&seen));
+ 	assert(row("00005 FIN L2B eth=02:00:00:00:00:aa->02:00:00:00:00:01" META,&s,&r,&last,&seen));
+ 	assert(r.rows==5&&r.routed==3&&r.l2==1&&r.bound==3&&r.pending==1&&r.unresolved==0);
++	assert(r.active==4&&r.unbound==0);
+ 	/* Unresolved NAT translation and tunnel formats cannot certify absence. */
+ 	assert(row("00006 UNB IPv4 5T orig=192.0.2.3:100->198.51.100.3:443 new=0.0.0.0:0->0.0.0.0:0 eth=00:00:00:00:00:00->00:00:00:00:00:00" META,&s,&r,&last,&seen));
+ 	assert(row("00007 BND DS-LITE orig=192.0.2.3:100->198.51.100.3:443 new=192.0.2.3:100->198.51.100.3:443 eth=02:00:00:00:00:aa->02:00:00:00:00:bb" META,&s,&r,&last,&seen));
+-	assert(r.unresolved==2);
++	assert(r.unresolved==2&&r.unresolved_active==1&&r.unresolved_unbound==1);
+ 	assert(!row("00007 BND L2B eth=02:00:00:00:00:aa->02:00:00:00:00:bb" META,&s,&r,&last,&seen)); /* duplicate */
+ 	assert(!row("00008 BND UNKNOWN eth=02:00:00:00:00:aa->02:00:00:00:00:bb" META,&s,&r,&last,&seen));
+ 	assert(!row("00008 BND IPv4 5T orig=192.0.2.2:65536->198.51.100.2:443 new=192.0.2.2:123->198.51.100.2:443 eth=02:00:00:00:00:aa->02:00:00:00:00:bb" META,&s,&r,&last,&seen));

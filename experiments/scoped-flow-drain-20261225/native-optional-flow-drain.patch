@@ -1,0 +1,181 @@
+--- a/dpi_scope.c
++++ b/dpi_scope.c
+@@ -8,6 +8,8 @@
+ #include <net/ipv6.h>
+ #include <net/netfilter/nf_conntrack.h>
+ #include "airoha-dpi.h"
++#include "nf_flow_scope.h"
++#include <net/net_namespace.h>
+ 
+ #define DPI_SCOPE_MAX 64
+ static char scope_ipv4[16 * DPI_SCOPE_MAX];
+@@ -145,3 +147,32 @@
+ {
+ 	return v6 ? n6 : n4;
+ }
++
++
++/* Optional, ABI-specific core export. Never fall back to conntrack deletion
++ * or a global cleanup. Only immutable owner addresses are supplied. */
++int dpi_scope_flowtable_drain(int lan, int wan, bool mark,
++                             struct nf_flow_scope_result *res)
++{
++    typeof(&nf_flow_table_scope_drain) fn;
++    struct nf_flow_scope_addr addrs[NF_FLOW_SCOPE_MAX] = {};
++    unsigned int i, n = 0;
++    int ret;
++
++    if (!res || (!n4 && !n6) || n4 + n6 > NF_FLOW_SCOPE_MAX)
++        return -EINVAL;
++    for (i = 0; i < n4; i++) {
++        addrs[n].family = NFPROTO_IPV4;
++        addrs[n++].addr.ip = scoped4[i];
++    }
++    for (i = 0; i < n6; i++) {
++        addrs[n].family = NFPROTO_IPV6;
++        addrs[n++].addr.in6 = scoped6[i];
++    }
++    fn = symbol_get(nf_flow_table_scope_drain);
++    if (!fn)
++        return -EOPNOTSUPP;
++    ret = fn(&init_net, lan, wan, addrs, n, mark, res);
++    symbol_put(nf_flow_table_scope_drain);
++    return ret;
++}
+--- a/dpi_native_pair.h
++++ b/dpi_native_pair.h
+@@ -4,6 +4,8 @@
+ #include <linux/netfilter.h>
+ #include <linux/mutex.h>
+ #include <linux/if_ether.h>
++#include "nf_flow_scope.h"
++struct seq_file;
+ 
+ extern struct mutex dpi_native_control_lock;
+ int dpi_native_pair_init(void);
+@@ -11,6 +13,9 @@
+ bool dpi_native_pair_ready(void);
+ bool dpi_native_armed(void);
+ int dpi_native_arm(const char *txid, bool arm);
++int dpi_native_drain(const char *txid, bool mark);
++void dpi_native_drain_show(struct seq_file *m);
++int dpi_scope_flowtable_drain(int lan, int wan, bool mark, struct nf_flow_scope_result *res);
+ int dpi_native_direction(const struct nf_hook_state *state);
+ const char *dpi_native_wan_name(void);
+ bool dpi_native_owner(bool observed, const u8 *mac);
+--- a/dpi_native_pair.c
++++ b/dpi_native_pair.c
+@@ -6,6 +6,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
+ #include <linux/rtnetlink.h>
++#include <linux/seq_file.h>
+ #include <net/net_namespace.h>
+ #include "airoha-dpi.h"
+ #include "dpi_native_pair.h"
+@@ -27,6 +28,10 @@
+ static u8 owner_mac[ETH_ALEN];
+ static bool ready, armed;
+ static atomic64_t identity_misses = ATOMIC64_INIT(0);
++static struct nf_flow_scope_result drain_last;
++static int drain_ret = -EOPNOTSUPP;
++static u32 drain_seq;
++
+ 
+ bool dpi_native_pair_ready(void)
+ {
+@@ -106,6 +111,39 @@
+ 	return 0;
+ }
+ 
++/* Root-only control proc calls this while disarmed. The user-space
++ * controller must already own both generation-guarded admission gates. */
++int dpi_native_drain(const char *txid, bool mark)
++{
++    lockdep_assert_held(&dpi_native_control_lock);
++    if (!native_gate_token(txid) || strcmp(txid, owner_txid))
++        return -EPERM;
++    if (mark && dpi_native_armed())
++        return -EBUSY;
++    if (!dpi_native_pair_ready())
++        return -ENODEV;
++    if (drain_seq == U32_MAX)
++        return -EOVERFLOW;
++    memset(&drain_last, 0, sizeof(drain_last));
++    drain_ret = dpi_scope_flowtable_drain(READ_ONCE(lan_index),
++                       READ_ONCE(wan_index), mark, &drain_last);
++    drain_seq++;
++    return drain_ret;
++}
++
++void dpi_native_drain_show(struct seq_file *m)
++{
++    mutex_lock(&dpi_native_control_lock);
++    seq_printf(m, "native_drain_seq=%u\n", drain_seq);
++    seq_printf(m, "native_drain_rc=%d\n", drain_ret);
++    seq_printf(m, "native_drain_matched=%u\n", drain_last.matched);
++    seq_printf(m, "native_drain_pending=%u\n", drain_last.pending);
++    seq_printf(m, "native_drain_hw_live=%u\n", drain_last.hw_live);
++    seq_printf(m, "native_drain_teardown=%u\n", drain_last.teardown);
++    seq_printf(m, "native_drain_unsupported=%u\n", drain_last.unsupported);
++    mutex_unlock(&dpi_native_control_lock);
++}
++
+ int dpi_native_direction(const struct nf_hook_state *state)
+ {
+ 	int d;
+--- a/dpi_proc.c
++++ b/dpi_proc.c
+@@ -152,6 +152,7 @@
+ 	seq_printf(m, "native_armed=%u\n", dpi_native_armed());
+ 	seq_printf(m, "native_effective=%u\n", dpi_native_armed() && dpi_native_pair_ready());
+ 	seq_printf(m, "native_identity_misses=%llu\n", (unsigned long long)dpi_native_identity_misses());
++	dpi_native_drain_show(m);
+ 	seq_printf(m, "enabled=%u\n", READ_ONCE(dpi_cfg.enabled) ? 1 : 0);
+ 	seq_printf(m, "anti_bt=%u\n", READ_ONCE(dpi_cfg.anti_bt) ? 1 : 0);
+ 	seq_printf(m, "audit_enabled=%u\n", READ_ONCE(dpi_cfg.audit_enabled) ? 1 : 0);
+@@ -388,6 +389,14 @@
+ 			ret = dpi_native_arm(line + 4, true);
+ 		goto out;
+ 	}
++    if (!strncmp(line, "drain_query=", 12)) {
++        ret = dpi_native_drain(line + 12, false);
++        goto out;
++    }
++    if (!strncmp(line, "drain_mark=", 11)) {
++        ret = dpi_native_drain(line + 11, true);
++        goto out;
++    }
+ 	/* Policy and settings are immutable for an armed transaction. */
+ 	if (dpi_native_armed()) {
+ 		ret = -EBUSY;
+--- /dev/null
++++ b/nf_flow_scope.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _NF_FLOW_SCOPE_H
++#define _NF_FLOW_SCOPE_H
++#include <linux/netfilter.h>
++#include <linux/types.h>
++struct net;
++#define NF_FLOW_SCOPE_MAX 16
++struct nf_flow_scope_addr {
++    u8 family;
++    union nf_inet_addr addr;
++};
++struct nf_flow_scope_result {
++    u32 matched;
++    u32 pending;
++    u32 hw_live;
++    u32 teardown;
++    u32 unsupported;
++};
++/* Caller holds no flowtable locks. Process context only. Scope addresses
++ * must be independently bound to an authorized device by the caller.
++ * Read-only scan if mark=false. No conntrack deletion or table flush.
++ * Counters are observations, not a persistent offload admission policy. */
++int nf_flow_table_scope_drain(struct net *net,
++    int lan_ifindex, int wan_ifindex,
++    const struct nf_flow_scope_addr *addrs, unsigned int n,
++    bool mark, struct nf_flow_scope_result *res);
++#endif
