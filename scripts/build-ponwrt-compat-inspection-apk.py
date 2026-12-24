@@ -3,6 +3,8 @@
 from pathlib import Path
 import argparse, hashlib, os, shutil, subprocess, tempfile
 a=argparse.ArgumentParser();a.add_argument('--apk',required=True,type=Path);a.add_argument('--out',required=True,type=Path);args=a.parse_args()
+if os.geteuid()!=0 or os.getegid()!=0:
+ raise SystemExit('Use an isolated root-mapped user namespace or fakeroot for root:root APK metadata')
 pkg=Path(__file__).resolve().parent.parent/'luci-app-airoha-qos-compat'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 env=dict(os.environ,SOURCE_DATE_EPOCH='0')
@@ -31,6 +33,10 @@ with tempfile.TemporaryDirectory(prefix=name) as tmp:
  run(args.apk,'--allow-untrusted','extract','--no-chown','--destination',ext,out)
  files=lambda x:{str(p.relative_to(x)):sha(p) for p in x.rglob('*') if p.is_file()}
  assert files(d)==files(ext),'APK payload mismatch'
- (args.out/(name+'.adbdump.txt')).write_text(run(args.apk,'adbdump',out))
+ dump=run(args.apk,'adbdump',out)
+ import re
+ owners=re.findall(r'^\s+(?:user|group):\s+(\S+)',dump,re.M)
+ assert owners and set(owners)=={'root'},'APK file ownership is not root:root'
+ (args.out/(name+'.adbdump.txt')).write_text(dump)
  print('APK exact extracted payload: PASS; no daemon or kmod. Unsigned test package.')
  print(sha(out),out)
