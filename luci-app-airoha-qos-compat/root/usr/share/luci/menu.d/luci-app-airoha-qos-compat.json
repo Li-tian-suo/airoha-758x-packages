@@ -1,0 +1,15 @@
+{
+  "admin/network/airoha_qos_compat": {
+    "title": "Smart SQM (PonWrt compatibility)",
+    "order": 57,
+    "action": {
+      "type": "view",
+      "path": "airoha-qos-compat/overview"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-airoha-qos-compat"
+      ]
+    }
+  }
+}

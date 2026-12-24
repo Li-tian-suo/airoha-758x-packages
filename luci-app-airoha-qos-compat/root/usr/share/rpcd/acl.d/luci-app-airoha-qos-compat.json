@@ -1,0 +1,12 @@
+{
+  "luci-app-airoha-qos-compat": {
+    "description": "Read real Airoha QoS compatibility counters and catalog",
+    "read": {
+      "ubus": {
+        "luci.airoha-qos-compat": [
+          "overview"
+        ]
+      }
+    }
+  }
+}

@@ -35,6 +35,7 @@
 #include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_flow_table.h>
 #include "airoha-dpi.h"
+#include "dpi_rate_lab.h"
 #include "airoha_npu_mbox.h"
 
 struct dpi_config dpi_cfg = {
@@ -1045,57 +1046,47 @@ void dpi_set_blocked_macs(const u8 (*macs)[6], u32 count)
 /* Per-group app rate limiter & per-host MAC token-bucket rate limiter    */
 /* ---------------------------------------------------------------------- */
 
+/* Fixed-point credits (nano-bytes) preserve sub-byte refill exactly.
+ * All initialisation and refund paths use the same unit. */
 static inline u64 dpi_tb_burst(u32 kbps)
 {
 	u64 rate_bps = (u64)kbps * 125ULL;
+	u64 bytes = clamp_t(u64, div_u64(rate_bps, 5U), 32768ULL, 2ULL * 1024U * 1024U);
 
-	return clamp_t(u64, div_u64(rate_bps, 5U), 32768ULL, 2ULL * 1024U * 1024U);
+	return bytes * NSEC_PER_SEC;
 }
 
 static bool dpi_tb_consume(u64 *tokens, u64 *last_ns, u32 kbps,
 			   u32 pkt_len, u64 now_ns)
 {
-	u64 rate_bps, burst, delta_ns, added;
+	u64 rate_bps, cap, gap, elapsed, cost;
 
-	if (kbps == 0)
+	if (!kbps)
 		return true;
-
 	rate_bps = (u64)kbps * 125ULL;
-	burst = clamp_t(u64, div_u64(rate_bps, 5U), 32768ULL, 2ULL * 1024U * 1024U);
-
-	if (*last_ns == 0) {
-		*tokens = burst;
-		*last_ns = now_ns;
-	} else if (now_ns > *last_ns) {
-		delta_ns = now_ns - *last_ns;
-		if (delta_ns >= NSEC_PER_SEC) {
-			*tokens = burst;
+	cap = dpi_tb_burst(kbps);
+	cost = (u64)pkt_len * NSEC_PER_SEC;
+	if (!*last_ns) {
+		*tokens = cap;
+		*last_ns = now_ns ? now_ns : 1;
+	} else {
+		*tokens = min_t(u64, *tokens, cap);
+		if (now_ns > *last_ns) {
+			elapsed = now_ns - *last_ns;
+			gap = cap - *tokens;
+			/* Multiply only when the result is bounded by the credit gap. */
+			if (elapsed > div64_u64(gap, rate_bps))
+				*tokens = cap;
+			else
+				*tokens += elapsed * rate_bps;
 			*last_ns = now_ns;
-		} else {
-			/* delta_ns < 1e9 and rate_bps <= 1.25e9 -> product <= 1.25e18 < U64_MAX */
-			added = div_u64(delta_ns * rate_bps, NSEC_PER_SEC);
-			if (added > 0) {
-				if (*tokens + added >= burst) {
-					*tokens = burst;
-					*last_ns = now_ns;
-				} else {
-					*tokens += added;
-					*last_ns += div_u64(added * NSEC_PER_SEC, (u32)rate_bps);
-				}
-			}
 		}
 	}
-
-	if (*tokens >= pkt_len) {
-		*tokens -= pkt_len;
-		return true;
-	}
-	/* Allow an oversized GRO/GSO packet once the bucket is full to avoid stalling. */
-	if (unlikely(pkt_len > burst && *tokens >= burst)) {
-		*tokens = 0;
-		return true;
-	}
-	return false;
+	/* Do not silently bypass a rate for an oversized aggregate. */
+	if (cost > *tokens)
+		return false;
+	*tokens -= cost;
+	return true;
 }
 
 bool dpi_grp_is_rate_limited(u8 grp)
@@ -1680,9 +1671,9 @@ static void dpi_host_refund_pkt(const u8 *mac, bool is_ul, u32 pkt_len)
 		if (kbps > 0) {
 			burst = dpi_tb_burst(kbps);
 			if (is_ul)
-				h->tx_tokens = min_t(u64, burst, h->tx_tokens + pkt_len);
+				h->tx_tokens = min_t(u64, burst, h->tx_tokens + (u64)pkt_len * NSEC_PER_SEC);
 			else
-				h->rx_tokens = min_t(u64, burst, h->rx_tokens + pkt_len);
+				h->rx_tokens = min_t(u64, burst, h->rx_tokens + (u64)pkt_len * NSEC_PER_SEC);
 		}
 		if (is_ul) {
 			if (h->tx_pkts > 0)
@@ -1719,6 +1710,18 @@ static bool dpi_meter_pkt(const u8 *mac, bool host_active, u8 grp,
 		}
 	}
 	return true;
+}
+
+static bool dpi_meter_skb(const u8 *mac, bool host_active, u8 grp,
+			  bool is_ul, const struct sk_buff *skb)
+{
+	u64 charge;
+	bool limited = dpi_grp_is_rate_limited(grp) ||
+		       (host_active && mac && dpi_host_mac_is_limited(mac));
+
+	if (dpi_rate_charge_l3(skb, &charge) || charge > U32_MAX)
+		return !limited;
+	return dpi_meter_pkt(mac, host_active, grp, is_ul, (u32)charge);
 }
 
 static void dpi_teardown_limited_flows(u32 grp_mask, bool match_hosts)
@@ -2877,8 +2880,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 
 		if (!need_l7_inspect) {
 			if (m_lan_in >= 0 && (m_host_lim || (m_grp > 0 && m_grp <= DPI_AUDIT_GRP_MAX))) {
-				if (!dpi_meter_pkt(m_mac, m_host_lim, m_grp,
-						   m_lan_in == 1, skb->len))
+				if (!dpi_meter_skb(m_mac, m_host_lim, m_grp, m_lan_in == 1, skb))
 					return NF_DROP;
 			}
 			if (qos_enabled && (mark & DPI_MARK_COS_VALID))
@@ -2938,11 +2940,10 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 			}
 			if (d_limited) {
 				dpi_ct_mark_update(ct, 0, DPI_MARK_DONE);
-				if (!dpi_meter_pkt(d_mac, d_host_lim, d_grp,
-						   done_lan_in == 1, skb->len))
+				if (!dpi_meter_skb(d_mac, d_host_lim, d_grp, done_lan_in == 1, skb))
 					accepted = false;
 			} else if (d_grp > 0 && d_grp <= DPI_AUDIT_GRP_MAX) {
-				if (!dpi_group_meter_pkt(d_grp, done_lan_in == 1, skb->len))
+				if (!dpi_meter_skb(NULL, false, d_grp, done_lan_in == 1, skb))
 					accepted = false;
 			}
 			if (!accepted)
@@ -3094,8 +3095,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 		}
 		if (fast_metered) {
 			rcu_read_unlock();
-			if (!dpi_meter_pkt(b_meter_mac, bfe_host_lim, bfe_grp,
-					   lan_in == 1, skb->len))
+			if (!dpi_meter_skb(b_meter_mac, bfe_host_lim, bfe_grp, lan_in == 1, skb))
 				return NF_DROP;
 			if (qos_enabled && (mark & DPI_MARK_COS_VALID))
 				skb->priority = (mark & DPI_MARK_COS_MASK) >> DPI_MARK_COS_SHIFT;
@@ -3103,8 +3103,9 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 		}
 		if (re_done) {
 			rcu_read_unlock();
-			if (lan_in >= 0 && bfe_grp > 0 && bfe_grp <= DPI_AUDIT_GRP_MAX)
-				dpi_group_meter_pkt(bfe_grp, lan_in == 1, skb->len);
+			if (lan_in >= 0 && bfe_grp > 0 && bfe_grp <= DPI_AUDIT_GRP_MAX &&
+			    !dpi_meter_skb(NULL, false, bfe_grp, lan_in == 1, skb))
+				return NF_DROP;
 			if (qos_enabled && (mark & DPI_MARK_COS_VALID))
 				skb->priority = (mark & DPI_MARK_COS_MASK) >> DPI_MARK_COS_SHIFT;
 			return NF_ACCEPT;
@@ -3801,8 +3802,7 @@ static unsigned int dpi_forward_hook(void *priv, struct sk_buff *skb,
 	}
 
 	if (lan_in >= 0 && (meter_has_mac || (flow_grp > 0 && flow_grp <= DPI_AUDIT_GRP_MAX))) {
-		if (!dpi_meter_pkt(meter_mac, meter_has_mac, flow_grp,
-				   lan_in == 1, skb->len))
+		if (!dpi_meter_skb(meter_mac, meter_has_mac, flow_grp, lan_in == 1, skb))
 			return NF_DROP;
 	}
 	if (lan_in >= 0 && hw_host_has_mac)

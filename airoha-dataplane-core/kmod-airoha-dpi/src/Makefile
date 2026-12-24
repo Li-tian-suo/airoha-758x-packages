@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m += airoha_dpi.o
-airoha_dpi-y := dpi_main.o dpi_parse.o dpi_proc.o dpi_npu.o dpi_ct_state.o
+airoha_dpi-y := dpi_main.o dpi_parse.o dpi_proc.o dpi_npu.o dpi_ct_state.o dpi_rate_lab_skb.o
 ccflags-y += -Wall
 ifneq ($(wildcard $(src)/../../../airoha-soc-specs/include),)
 ccflags-y += -I$(src)/../../../airoha-soc-specs/include
